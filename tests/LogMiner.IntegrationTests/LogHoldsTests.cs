@@ -99,9 +99,25 @@ public sealed class LogHoldsTests(ITestOutputHelper output)
         At(5, Row("a", 2, 100));
         Assert.Equal(TimeSpan.FromMinutes(6), At(6, Row("a", 6, 100)).HeldLongest);
         At(7);                                                                          // not there three times: released
-        At(8);
-        Assert.Equal(TimeSpan.Zero, At(9).HeldLongest);
+        Assert.Equal(1, At(8).HeldOverLimit);                                           // (counted as the age counts it)
+        var released = At(9);
+        Assert.Equal((TimeSpan.Zero, 0), (released.HeldLongest, released.HeldOverLimit));
         Assert.Equal(TimeSpan.Zero, At(10, Row("a", 6, 100)).HeldLongest);              // starts over
         Assert.Equal("a", At(11, Row("a", 6, 100)).HeldLongestDb);
+    }
+
+    /// <summary>
+    /// The age is the process's: when both pods are new (a rollout, a crash loop) it starts over at 0, however long SQL Server has held the log. The number of
+    /// databases held over the limit is there from a new process's first sample, so a rule can take the hour from Prometheus' history instead.
+    /// </summary>
+    [Fact]
+    public void A_new_process_counts_what_is_held_from_its_first_sample()
+    {
+        var old = new LogHolds(64, null);
+        old.Sample([Row("a", 6, 100), Row("b", 6, 10)], T0);
+        Assert.Equal((TimeSpan.FromMinutes(30), 1), Of(old.Sample([Row("a", 6, 100), Row("b", 6, 10)], T0.AddMinutes(30))));
+        var fresh = new LogHolds(64, null).Sample([Row("a", 6, 100), Row("b", 6, 10)], T0.AddMinutes(31));
+        Assert.Equal((TimeSpan.Zero, 1), Of(fresh));
+        static (TimeSpan, int) Of(LogHoldSample s) => (s.HeldLongest, s.HeldOverLimit);
     }
 }

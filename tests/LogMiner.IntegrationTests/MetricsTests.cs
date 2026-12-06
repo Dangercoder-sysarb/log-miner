@@ -37,7 +37,7 @@ public sealed class MetricsTests
 
     /// <summary>The log as a sample of the SQL Server source has it: three databases, two held by REPLICATION, one waiting for a log backup.</summary>
     private static LogHoldSample Log() => new(T, 3, new Dictionary<string, int> { ["replication"] = 2, ["log_backup"] = 1, ["active_transaction"] = 0, ["other"] = 0, ["nothing"] = 0 },
-        96.5, "tenant_a", 80, "tenant_b", 0.625, "tenant_b", 7200, "tenant_a", TimeSpan.FromMinutes(25));
+        96.5, "tenant_a", 80, "tenant_b", 0.625, "tenant_b", 7200, "tenant_a", TimeSpan.FromMinutes(25), 2);
 
     /// <summary>The SQL Server source's metrics of a run, by its own code: the engine's numbers.</summary>
     private static List<SourceMetric> SqlServerMetrics() =>
@@ -157,6 +157,9 @@ public sealed class MetricsTests
         # HELP logminer_log_held_over_limit_max_seconds the longest an included database has held more than MaxHeldLogMb of active log waiting on REPLICATION, sampled without a break
         # TYPE logminer_log_held_over_limit_max_seconds gauge
         logminer_log_held_over_limit_max_seconds 1500
+        # HELP logminer_log_held_over_limit_databases included databases that hold more than MaxHeldLogMb of active log waiting on REPLICATION, as the age counts them
+        # TYPE logminer_log_held_over_limit_databases gauge
+        logminer_log_held_over_limit_databases 2
         # HELP logminer_runs_failed_total runs that ended with an error and were started again
         # TYPE logminer_runs_failed_total counter
         logminer_runs_failed_total 0
@@ -281,6 +284,9 @@ public sealed class MetricsTests
         # HELP logminer_log_held_over_limit_max_seconds the longest an included database has held more than MaxHeldLogMb of active log waiting on REPLICATION, sampled without a break
         # TYPE logminer_log_held_over_limit_max_seconds gauge
         logminer_log_held_over_limit_max_seconds 1500
+        # HELP logminer_log_held_over_limit_databases included databases that hold more than MaxHeldLogMb of active log waiting on REPLICATION, as the age counts them
+        # TYPE logminer_log_held_over_limit_databases gauge
+        logminer_log_held_over_limit_databases 2
         # HELP logminer_runs_failed_total runs that ended with an error and were started again
         # TYPE logminer_runs_failed_total counter
         logminer_runs_failed_total 0
@@ -337,7 +343,8 @@ public sealed class MetricsTests
             ("logminer_sink_pending_messages", "gauge", "{message}"), ("logminer_doorbell_pushing", "gauge", null), ("logminer_doorbell_flushes_total", "counter", "{flush}"),
             ("logminer_doorbell_found_by_audit_total", "counter", "{write}"), ("logminer_early_reads_total", "counter", "{read}"), ("logminer_log_replication_held_bytes", "gauge", "By"),
             ("logminer_log_replication_held_max_bytes", "gauge", "By"), ("logminer_log_wait_databases", "gauge", "{database}"), ("logminer_log_used_max_ratio", "gauge", "1"),
-            ("logminer_log_backup_age_max_seconds", "gauge", "s"), ("logminer_log_held_over_limit_max_seconds", "gauge", "s"), ("logminer_release_lag_max_seconds", "gauge", "s"),
+            ("logminer_log_backup_age_max_seconds", "gauge", "s"), ("logminer_log_held_over_limit_max_seconds", "gauge", "s"), ("logminer_log_held_over_limit_databases", "gauge", "{database}"),
+            ("logminer_release_lag_max_seconds", "gauge", "s"),
             ("logminer_lease_acquired_timestamp_seconds", "gauge", "s"), ("logminer_runs_failed_total", "counter", "{run}"), ("logminer_publish_lag_max_seconds", "gauge", "s"),
             ("logminer_publish_lag_seconds", "histogram", "s"),
         };

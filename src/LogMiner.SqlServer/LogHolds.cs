@@ -31,8 +31,10 @@ public sealed record LogStats(int DatabaseId, string Name, int Wait, bool CdcEna
 /// <param name="HeldLongestDb">The one that has held more than MaxHeldLogMb while waiting on REPLICATION for the longest, without a break (one or two samples that
 /// do not see it are no break: <see cref="LogHolds.MissesForgiven"/>).</param>
 /// <param name="HeldLongest">For how long (from the first sample that saw it).</param>
+/// <param name="HeldOverLimit">How many are held over the limit as the age counts them. Unlike the age, a new process says so at its first sample: an alert
+/// that wants an hour of it can take the hour from Prometheus' history (a restart of both pods starts every age over).</param>
 public sealed record LogHoldSample(DateTimeOffset At, int Databases, IReadOnlyDictionary<string, int> ByWait, double ReplicationMb, string? MostReplicationDb, double MostReplicationMb,
-                                   string? FullestDb, double FullestRatio, string? OldestBackupDb, long OldestBackupSeconds, string? HeldLongestDb, TimeSpan HeldLongest);
+                                   string? FullestDb, double FullestRatio, string? OldestBackupDb, long OldestBackupSeconds, string? HeldLongestDb, TimeSpan HeldLongest, int HeldOverLimit = 0);
 
 /// <summary>
 /// Who holds the log of the included databases, how much, for how long; how full it is; how old the last log backup is. Sampled by the capture engine's
@@ -113,7 +115,7 @@ public sealed class LogHolds(int maxHeldLogMb, Func<string, bool>? included)
             foreach (var name in over) _heldSince.TryAdd(name, (now, 0));
             var longest = _heldSince.Count == 0 ? ((string Name, DateTimeOffset Since)?)null : _heldSince.Select(h => (h.Key, h.Value.Since)).MinBy(h => h.Since);
             sample = new LogHoldSample(now, mine.Count, byWait, replication.Sum(r => r.ActiveMb), most?.Name, most?.ActiveMb ?? 0, fullest?.Name, fullest is null ? 0 : fullest.ActiveMb / fullest.TotalMb,
-                oldest?.Name, oldest?.BackupAgeSeconds ?? 0, longest?.Name, longest is { } l ? now - l.Since : TimeSpan.Zero);
+                oldest?.Name, oldest?.BackupAgeSeconds ?? 0, longest?.Name, longest is { } l ? now - l.Since : TimeSpan.Zero, _heldSince.Count);
         }
         Volatile.Write(ref _latest, sample);
         return sample;

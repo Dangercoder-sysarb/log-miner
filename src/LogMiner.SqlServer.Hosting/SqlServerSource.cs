@@ -372,6 +372,9 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
                 log.OldestBackupSeconds, Unit: "s"));
         metrics.Add(new("log_held_over_limit_max_seconds", MetricType.Gauge, "the longest an included database has held more than MaxHeldLogMb of active log waiting on REPLICATION, sampled without a break",
             log.HeldLongest.TotalSeconds, Unit: "s"));
+        // the age starts over with the process; this says it from a new process's first sample, so a rule can take the hour from Prometheus' history
+        metrics.Add(new("log_held_over_limit_databases", MetricType.Gauge, "included databases that hold more than MaxHeldLogMb of active log waiting on REPLICATION, as the age counts them",
+            log.HeldOverLimit, Unit: "{database}"));
         return metrics;
     }
 

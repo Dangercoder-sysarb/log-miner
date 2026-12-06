@@ -28,6 +28,50 @@ tests:
         alertname: LogMinerMetricsAbsent
         exp_alerts: []
 
+  # the active instance's run ends and neither captures any more: as soon as with an instant look (3 minutes after the first 0), not when the 10 minutes
+  # that also see the crash loop below have passed
+  - interval: 1m
+    input_series:
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="a"}', values: '1x10 0x20' }
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="b"}', values: '0x30' }
+    alert_rule_test:
+      - eval_time: 13m
+        alertname: LogMinerNoActiveInstance
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: LogMinerNoActiveInstance
+        exp_alerts:
+          - exp_labels: { severity: critical, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "logminer logminer-sql01: no instance captures"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminernoactiveinstance
+
+  # both pods crash-loop (the self-test fails with exit code 4 on a new SQL Server build; exit code 5): each process lives for one scrape per 5 minutes,
+  # the two 2.5 minutes apart, and between the scrapes there is no sample at all. Nothing captures: no instance captures, although no instant has
+  # 3 minutes of samples and no 5 minutes go without one
+  - interval: 30s
+    input_series:
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0 stale _x8 0 stale _x8 0 stale _x8 0 stale _x8 0 stale _x8 0 stale _x8 0 stale _x8 0 stale _x8 0 stale _x8 0 stale _x8 0 stale _x8 0 stale _x8' }
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="b"}', values: '_x5 0 stale _x8 0 stale _x8 0 stale _x8 0 stale _x8 0 stale _x8 0 stale _x8 0 stale _x8 0 stale _x8 0 stale _x8 0 stale _x8 0 stale _x8 0 stale _x8' }
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LogMinerNoActiveInstance
+        exp_alerts:
+          - exp_labels: { severity: critical, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "logminer logminer-sql01: no instance captures"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminernoactiveinstance
+      - eval_time: 45m
+        alertname: LogMinerNoActiveInstance
+        exp_alerts:
+          - exp_labels: { severity: critical, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "logminer logminer-sql01: no instance captures"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminernoactiveinstance
+      - eval_time: 45m
+        alertname: LogMinerMetricsAbsent
+        exp_alerts: []
+
   # one instance captures, the other is gone: no standby after 15 minutes
   - interval: 1m
     input_series:
@@ -55,6 +99,33 @@ tests:
           - exp_labels: { severity: critical }
             exp_annotations:
               summary: "No logminer reports metrics: nothing captures, and nothing would say how much log SQL Server holds"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminermetricsabsent
+
+  # both pods of one SQL Server instance are gone (scaled to 0, an image that cannot be pulled) while another instance's logminer reports: the instance
+  # that reported before and reports nothing now, by its own labels
+  - interval: 1m
+    input_series:
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="a"}', values: '1x10 stale' }
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="b"}', values: '0x10 stale' }
+      - { series: 'logminer_active{namespace="logminer-sql02", job="logminer", instance="c"}', values: '1x60' }
+      - { series: 'logminer_active{namespace="logminer-sql02", job="logminer", instance="d"}', values: '0x60' }
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: LogMinerMetricsAbsent
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: LogMinerMetricsAbsent
+        exp_alerts:
+          - exp_labels: { severity: critical, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "No logminer in logminer-sql01 reports metrics: nothing captures, and nothing would say how much log SQL Server holds"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminermetricsabsent
+      - eval_time: 60m
+        alertname: LogMinerMetricsAbsent
+        exp_alerts:
+          - exp_labels: { severity: critical, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "No logminer in logminer-sql01 reports metrics: nothing captures, and nothing would say how much log SQL Server holds"
               runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminermetricsabsent
 
   # gaps: one recorded while running (0 -> 1); a counter whose first value is already 1 (recorded while the instance took over); an old one that
@@ -90,6 +161,21 @@ tests:
               summary: "logminer logminer-sql02: a gap was recorded, changes may be missing (logminer.dbo.gaps)"
               runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminergaprecorded
 
+  # an old gap (the counter has stayed at 1 for an hour) and a hole of 6 minutes in the samples (Prometheus restarted): no alert an hour after the hole
+  - interval: 1m
+    input_series:
+      - { series: 'logminer_gaps_total{namespace="logminer-sql01", job="logminer", instance="a"}', values: '1x60 _x6 1x120' }
+    alert_rule_test:
+      - eval_time: 124m
+        alertname: LogMinerGapRecorded
+        exp_alerts: []
+      - eval_time: 126m
+        alertname: LogMinerGapRecorded
+        exp_alerts: []
+      - eval_time: 130m
+        alertname: LogMinerGapRecorded
+        exp_alerts: []
+
   # the sink: what the standby still shows of the run it had (over OTLP: the last value, for 5 minutes) does not count; the active instance's does
   - interval: 1m
     input_series:
@@ -112,23 +198,28 @@ tests:
   # the log, as both instances report it (the standby samples it too): one alert for the instance; release lag of the active one
   - interval: 1m
     input_series:
-      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="a"}', values: '1x30' }
-      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="b"}', values: '0x30' }
-      - { series: 'logminer_log_held_over_limit_max_seconds{namespace="logminer-sql01", job="logminer", instance="a"}', values: '3000+60x30' }
-      - { series: 'logminer_log_held_over_limit_max_seconds{namespace="logminer-sql01", job="logminer", instance="b"}', values: '3000+60x30' }
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="a"}', values: '1x70' }
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="b"}', values: '0x70' }
+      - { series: 'logminer_log_held_over_limit_databases{namespace="logminer-sql01", job="logminer", instance="a"}', values: '1x70' }
+      - { series: 'logminer_log_held_over_limit_databases{namespace="logminer-sql01", job="logminer", instance="b"}', values: '1x70' }
+      - { series: 'logminer_log_wait_databases{namespace="logminer-sql01", job="logminer", instance="a", reason="replication"}', values: '1x70' }
+      - { series: 'logminer_log_wait_databases{namespace="logminer-sql01", job="logminer", instance="b", reason="replication"}', values: '1x70' }
       - { series: 'logminer_release_lag_max_seconds{namespace="logminer-sql01", job="logminer", instance="a"}', values: '20x5 300+60x25' }
       - { series: 'logminer_release_lag_max_seconds{namespace="logminer-sql01", job="logminer", instance="b"}', values: '5000x30' }
     alert_rule_test:
-      - eval_time: 5m
+      - eval_time: 50m
         alertname: LogMinerLogHeldTooLong
         exp_alerts: []
-      - eval_time: 20m
+      - eval_time: 65m
         alertname: LogMinerLogHeldTooLong
         exp_alerts:
           - exp_labels: { severity: warning, namespace: logminer-sql01 }
             exp_annotations:
-              summary: "logminer logminer-sql01: a database has held more than MaxHeldLogMb of log by REPLICATION for 1h 10m 0s"
+              summary: "logminer logminer-sql01: at every sample of the last hour, 1 or more database(s) held more than MaxHeldLogMb of log by REPLICATION"
               runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerlogheldtoolong
+      - eval_time: 65m
+        alertname: LogMinerLogNotSampled
+        exp_alerts: []
       - eval_time: 12m
         alertname: LogMinerReleaseLag
         exp_alerts: []
@@ -139,3 +230,51 @@ tests:
             exp_annotations:
               summary: "logminer logminer-sql01: acknowledged log has waited 24m 0s to be released"
               runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerreleaselag
+
+  # held over the limit the whole time while both pods are replaced after 30 minutes (a rollout): the age each process reports starts over at 0 and never
+  # reaches an hour, but the databases held over the limit are there in every sample but two, so the alert does not start over
+  - interval: 1m
+    input_series:
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="a"}', values: '1x30 stale' }
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="b"}', values: '0x30 stale' }
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="c"}', values: '_x33 1x40' }
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="d"}', values: '_x33 0x40' }
+      - { series: 'logminer_log_held_over_limit_max_seconds{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0+60x30 stale' }
+      - { series: 'logminer_log_held_over_limit_max_seconds{namespace="logminer-sql01", job="logminer", instance="b"}', values: '0+60x30 stale' }
+      - { series: 'logminer_log_held_over_limit_max_seconds{namespace="logminer-sql01", job="logminer", instance="c"}', values: '_x33 0+60x40' }
+      - { series: 'logminer_log_held_over_limit_max_seconds{namespace="logminer-sql01", job="logminer", instance="d"}', values: '_x33 0+60x40' }
+      - { series: 'logminer_log_held_over_limit_databases{namespace="logminer-sql01", job="logminer", instance="a"}', values: '1x30 stale' }
+      - { series: 'logminer_log_held_over_limit_databases{namespace="logminer-sql01", job="logminer", instance="b"}', values: '1x30 stale' }
+      - { series: 'logminer_log_held_over_limit_databases{namespace="logminer-sql01", job="logminer", instance="c"}', values: '_x33 1x40' }
+      - { series: 'logminer_log_held_over_limit_databases{namespace="logminer-sql01", job="logminer", instance="d"}', values: '_x33 1x40' }
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: LogMinerLogHeldTooLong
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "logminer logminer-sql01: at every sample of the last hour, 1 or more database(s) held more than MaxHeldLogMb of log by REPLICATION"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerlogheldtoolong
+
+  # the log is not sampled any more while an instance captures (the statement fails or does not come back): its series go, and with them every alert on
+  # the log. That is an alert of its own
+  - interval: 1m
+    input_series:
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="a"}', values: '1x30' }
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="b"}', values: '0x30' }
+      - { series: 'logminer_log_wait_databases{namespace="logminer-sql01", job="logminer", instance="a", reason="replication"}', values: '1x5 stale' }
+      - { series: 'logminer_log_wait_databases{namespace="logminer-sql01", job="logminer", instance="b", reason="replication"}', values: '1x5 stale' }
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LogMinerLogNotSampled
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: LogMinerLogNotSampled
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: LogMinerLogNotSampled
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "logminer logminer-sql01: the log is not sampled (the statement fails or does not come back), so no alert on the log can fire"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerlognotsampled
