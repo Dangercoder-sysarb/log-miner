@@ -73,7 +73,7 @@ public class SpoolProperties
             var payload = tc.Draw(Generators.Binary().MaxSize(300), "payload");
             var m = new SinkMessage
             {
-                Database = stream.Split('#')[0], Stream = stream, Position = new SourcePosition(new Lsn(1, (uint)pos, 1), 0),
+                Database = stream.Split('#')[0], Stream = stream, Position = SqlServerPosition.Of(new Lsn(1, (uint)pos, 1), 0),
                 Destination = $"cdc.test.{stream.Split('#')[0]}", Key = stream, MessageId = $"{stream}:{pos}:{++_payloadCounter}",
                 Payload = payload, Headers = [new("lm-db", stream)],
             };
@@ -195,7 +195,7 @@ public class SpoolProperties
         public void First_deliveries_are_in_position_order_per_stream(TestCase tc)
         {
             var seen = new HashSet<string>();
-            var last = new Dictionary<string, SourcePosition>();
+            var last = new Dictionary<string, StreamPosition>();
             foreach (var m in _remote.Stored)
             {
                 if (!seen.Add(m.MessageId)) continue;

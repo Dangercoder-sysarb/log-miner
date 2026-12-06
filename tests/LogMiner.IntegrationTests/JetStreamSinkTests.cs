@@ -246,6 +246,25 @@ public sealed class JetStreamSinkTests : IDisposable
         Assert.Empty(await sink.AuditAsync(["db"], CancellationToken.None));
     }
 
+    /// <summary>A heartbeat is acknowledged like any message but is no message of its stream (ISink): the receipt, and what the audit looks for,
+    /// stay with the newest change, so a heartbeat the stream does not keep is not missing.</summary>
+    [Fact]
+    public async Task A_heartbeat_is_no_receipt()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using var sink = Sink();
+        await sink.StartAsync(CancellationToken.None);
+        await SendAsync(sink, Msg("a"), Msg("b"));
+        var receipt = sink.ReceiptOf("db");
+        Assert.EndsWith("|2|b", receipt, StringComparison.Ordinal);
+        await SendAsync(sink, new SinkMessage { Database = "db", Kind = SinkMessageKind.Heartbeat, Destination = "cdc.s.db", Key = "db", MessageId = "beat", Payload = Encoding.UTF8.GetBytes("beat") });
+        Assert.Equal(receipt, sink.ReceiptOf("db"));
+        await using var nats = new NatsConnection(new NatsOpts { Url = Url });
+        await (await new NatsJSContext(nats).GetStreamAsync("T")).DeleteMessageAsync(new StreamMsgDeleteRequest { Seq = 3 });
+        Assert.Empty(await sink.AuditAsync(["db"], CancellationToken.None));
+    }
+
     /// <summary>What has expired is not missing, and what is wrong with one database does not concern the others.</summary>
     [Fact]
     public async Task An_audit_does_not_miss_what_has_expired()

@@ -1,31 +1,27 @@
 namespace LogMiner.Sinks;
 
-/// <summary>Position of a change in its database's commit order: (commit LSN, index within the transaction).</summary>
-public readonly record struct SourcePosition(Lsn CommitLsn, int Sequence) : IComparable<SourcePosition>
+/// <summary>What a message is: data, or a sign of life that carries none.</summary>
+public enum SinkMessageKind : byte
 {
-    public int CompareTo(SourcePosition other)
-    {
-        var c = CommitLsn.CompareTo(other.CommitLsn);
-        return c != 0 ? c : Sequence.CompareTo(other.Sequence);
-    }
-
-    public static bool operator <(SourcePosition a, SourcePosition b) => a.CompareTo(b) < 0;
-    public static bool operator >(SourcePosition a, SourcePosition b) => a.CompareTo(b) > 0;
-    public static bool operator <=(SourcePosition a, SourcePosition b) => a.CompareTo(b) <= 0;
-    public static bool operator >=(SourcePosition a, SourcePosition b) => a.CompareTo(b) >= 0;
+    /// <summary>A change of the source, or a row or a marker of a historical load.</summary>
+    Change,
+    /// <summary>A heartbeat of its stream: no data, nothing a consumer applies. See <see cref="ISink"/>.</summary>
+    Heartbeat,
 }
 
-/// <summary>A serialized change event ready for a transport.</summary>
+/// <summary>A serialized message ready for a transport.</summary>
 public sealed class SinkMessage
 {
-    /// <summary>Source database name.</summary>
+    /// <summary>Name of the source stream the message is of (SQL Server: the database). Receipts and audits go by it.</summary>
     public string? Database { get; init; }
-    /// <summary>One ordered source stream: a database <i>incarnation</i> (name + recovery fork). Positions are only comparable
-    /// within a stream - a restored or re-created database starts a new one, so de-duplication never drops its events.
-    /// Null for messages outside a commit order (snapshot rows).</summary>
+    /// <summary>One ordered source stream: positions are only comparable within it. (SQL Server: a database <i>incarnation</i>, name + recovery fork;
+    /// a restored or re-created database starts a new one, so de-duplication never drops its events.) Null for messages outside an order (rows of a
+    /// historical load).</summary>
     public string? Stream { get; init; }
-    /// <summary>Position in the database's commit order; positions of one database only increase, except on replay.</summary>
-    public SourcePosition? Position { get; init; }
+    /// <summary>Position in the stream's order, compared byte by byte; positions of one stream only increase, except on replay.</summary>
+    public StreamPosition? Position { get; init; }
+    /// <summary>A change (the default) or a heartbeat.</summary>
+    public SinkMessageKind Kind { get; init; }
     /// <summary>Subject / topic / path, rendered from the routing template (tokens already sanitised).</summary>
     public required string Destination { get; init; }
     /// <summary>Ordering / partition key. Messages with the same key must be delivered in the order they were sent.</summary>
@@ -51,7 +47,8 @@ public sealed record SinkHealth(
     bool Failed = false);
 
 /// <summary>
-/// A destination for change events. Implement this to add a transport (NATS JetStream, Kafka, Event Hubs, HTTP, files...).
+/// A destination for change events. Implement this to add a transport (NATS JetStream, Kafka, Event Hubs, HTTP, files...); how to plug it in:
+/// docs/extending.md.
 /// <para><b>Ordering (no overtaking per key).</b> Callers keep at most one unacknowledged <see cref="SendAsync"/> per key
 /// (a failure detected inside the sink cannot stop a later call the caller already made, so only the caller can rule out
 /// overtaking - Kafka needs broker sequence numbers for the same reason). Within one call, the sink stores the messages of a
@@ -59,18 +56,25 @@ public sealed record SinkHealth(
 /// be processed in parallel.</para>
 /// <para><b>Acknowledgement.</b> The task returned by <see cref="SendAsync"/> completes only when every message is
 /// durably accepted by the destination (e.g. JetStream PubAck, Kafka acks=all, HTTP 2xx) and faults if any is
-/// rejected or times out. The capture pipeline checkpoints - and lets SQL Server truncate its log - only behind
-/// completed acknowledgements, so a faulted task never loses data: the database is replayed from its checkpoint.</para>
+/// rejected or times out. The source checkpoints - and lets go of its log (SQL Server: sp_repldone lets it be truncated) - only behind
+/// completed acknowledgements, so a faulted task never loses data: the stream is replayed from its checkpoint.</para>
 /// <para><b>Duplicates.</b> Delivery is at-least-once. Replays reuse <see cref="SinkMessage.MessageId"/>; sinks
 /// should forward it to destination-side de-duplication (JetStream Nats-Msg-Id, HTTP Idempotency-Key, ...).</para>
 /// <para><b>Retries.</b> A sink must not retry in a way that reorders messages. The simplest correct choice is not to
 /// retry at all and fault the acknowledgement; the pipeline (or <see cref="SpoolSink"/>) resends in order.</para>
+/// <para><b>Heartbeats.</b> A message of <see cref="SinkMessageKind.Heartbeat"/> says that its stream is alive (at its position) and carries no data.
+/// It is ordered and acknowledged like any other message of its key, but it is never counted as a message of its stream: not as the newest
+/// acknowledged one (<see cref="ReceiptOf"/>, <see cref="AuditAsync"/>), not as a published event. A sink may store it apart from the data
+/// (another subject or table, only the newest of a stream).</para>
+/// <para>Streams are named by <see cref="SinkMessage.Database"/> in the members below (the name predates other sources: SQL Server's streams are its
+/// databases).</para>
 /// </summary>
 public interface ISink : IAsyncDisposable
 {
     string Name { get; }
 
-    /// <summary>Connects and prepares the destination (e.g. creates the stream or topic when configured to).</summary>
+    /// <summary>Connects and prepares the destination (e.g. creates the stream or topic when configured to). The source calls it, once it may
+    /// publish (after its lease).</summary>
     Task StartAsync(CancellationToken ct);
 
     /// <summary>
@@ -86,15 +90,16 @@ public interface ISink : IAsyncDisposable
     long MaxPayloadBytes => long.MaxValue;
 
     /// <summary>
-    /// Does the destination hold what it acknowledged for these databases? Asked before SQL Server may discard the log behind it, which is the
-    /// point of no return. What is wrong, per database (empty: nothing, or it cannot tell).
+    /// Does the destination hold what it acknowledged of these streams? Asked before the source may let go of the log behind it (SQL Server:
+    /// sp_repldone), which is the point of no return. What is wrong, per stream (empty: nothing, or it cannot tell). Heartbeats do not count.
     /// </summary>
     ValueTask<IReadOnlyDictionary<string, string>> AuditAsync(IReadOnlyCollection<string> databases, CancellationToken ct) => ValueTask.FromResult<IReadOnlyDictionary<string, string>>(new Dictionary<string, string>());
 
-    /// <summary>A receipt for the newest message acknowledged of a database, to be kept with its position (null: the destination gives none).</summary>
+    /// <summary>A receipt for the newest message (never a heartbeat) acknowledged of a stream, to be kept with its position (null: the destination
+    /// gives none).</summary>
     string? ReceiptOf(string database) => null;
 
-    /// <summary>Asked before anything is sent: does the destination still have these messages? (Databases that are not in the answer: it cannot tell.)</summary>
+    /// <summary>Asked before anything is sent: does the destination still have these messages? (Streams that are not in the answer: it cannot tell.)</summary>
     ValueTask<IReadOnlyDictionary<string, ReceiptState>> VerifyAsync(IReadOnlyDictionary<string, string> receipts, CancellationToken ct) => ValueTask.FromResult<IReadOnlyDictionary<string, ReceiptState>>(new Dictionary<string, ReceiptState>());
 }
 

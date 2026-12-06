@@ -43,7 +43,7 @@ public sealed class EventEncoder(EncoderOptions options)
         {
             Database = e.Table.Database,
             Stream = e.SnapshotId is null ? $"{e.Table.Database}#{e.Incarnation}" : null,
-            Position = e.SnapshotId is null ? new SourcePosition(e.CommitLsn, e.Sequence) : null,
+            Position = e.SnapshotId is null ? SqlServerPosition.Of(e.CommitLsn, e.Sequence) : null,
             Destination = _destinations.GetOrAdd((e.Table.Database, e.Table.Schema, e.Table.Table, e.Op), k => Render(k.Database, k.Schema, k.Table, k.Op)),
             Key = KeyFor(e),
             MessageId = e.MessageId(Options.ServerName),

@@ -453,7 +453,8 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
                         if (!_awaiting.TryRemove(id, out _)) continue;
                         if (duplicate) Interlocked.Increment(ref _sink._duplicates);
                         lock (_sink._gate) if (seq > _sink._newest.Seq) _sink._newest = (seq, item.Message.MessageId);
-                        if (item.Message.Database is { } db) _sink._acked[db] = (seq, item.Message.MessageId, DateTimeOffset.UtcNow);
+                        // a heartbeat is no message of its stream (ISink): neither its receipt nor what the audit looks for
+                        if (item.Message.Database is { } db && item.Message.Kind == SinkMessageKind.Change) _sink._acked[db] = (seq, item.Message.MessageId, DateTimeOffset.UtcNow);
                         Acknowledged(item);
                     }
                     else if (_awaiting.TryRemove(id, out _)) Fail(item.Lane, new NatsJSException(problem));
