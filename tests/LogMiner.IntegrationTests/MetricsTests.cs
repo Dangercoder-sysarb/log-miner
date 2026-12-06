@@ -1,10 +1,8 @@
+using System.Diagnostics.Metrics;
 using LogMiner.Hosting;
 using LogMiner.Service;
 using LogMiner.Sinks;
-using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.Hosting;
-using Microsoft.Extensions.Logging.Abstractions;
-using Microsoft.Extensions.Options;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace LogMiner.IntegrationTests;
@@ -34,14 +32,6 @@ public sealed class MetricsTests
         public Task StartAsync(CancellationToken ct) => Task.CompletedTask;
         public ValueTask<Task> SendAsync(IReadOnlyList<SinkMessage> messages, CancellationToken ct) => ValueTask.FromResult(Task.CompletedTask);
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
-    }
-
-    private sealed class Lifetime : IHostApplicationLifetime
-    {
-        public CancellationToken ApplicationStarted => CancellationToken.None;
-        public CancellationToken ApplicationStopping => CancellationToken.None;
-        public CancellationToken ApplicationStopped => CancellationToken.None;
-        public void StopApplication() { }
     }
 
     /// <summary>The source metrics of the SQL Server source, as it reports them.</summary>
@@ -212,17 +202,22 @@ public sealed class MetricsTests
 
     private enum Phase { Starting, Standby, Active, Retrying, Stopped }
 
-    /// <summary>What CaptureWorker serves for this phase, source and sink.</summary>
+    /// <summary>The service's metrics in a container of their own (as a host has them).</summary>
+    private static (ServiceProvider Services, LogMinerMetrics Metrics) NewMetrics()
+    {
+        var services = new ServiceCollection().AddMetrics().AddSingleton<LogMinerMetrics>().BuildServiceProvider();
+        return (services, services.GetRequiredService<LogMinerMetrics>());
+    }
+
+    /// <summary>What /metrics says for this phase, source and sink.</summary>
     private static string Render(Phase phase, ISource source, ISink sink)
     {
-        var worker = new CaptureWorker(Options.Create(new LogMinerSettings()), new ConfigurationBuilder().Build(), [], [], NullLoggerFactory.Instance, new Lifetime(),
-            NullLogger<CaptureWorker>.Instance);
-        var type = typeof(CaptureWorker);
-        const System.Reflection.BindingFlags Private = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
-        var phaseField = type.GetField("_phase", Private)!;
-        phaseField.SetValue(worker, Enum.ToObject(phaseField.FieldType, (int)phase));
-        type.GetField("_source", Private)!.SetValue(worker, source);
-        type.GetField("_sink", Private)!.SetValue(worker, sink);
-        return (string)type.GetMethod("Metrics", Private)!.Invoke(worker, null)!;
+        var (services, metrics) = NewMetrics();
+        using (services)
+        {
+            metrics.Phase = (WorkerPhase)(int)phase;
+            metrics.Observe(source, sink);
+            return metrics.Prometheus();
+        }
     }
 }

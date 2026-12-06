@@ -16,4 +16,7 @@
     <ProjectReference Include="..\LogMiner.SqlServer.Hosting\LogMiner.SqlServer.Hosting.csproj" />
     <ProjectReference Include="..\LogMiner.Nats\LogMiner.Nats.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="LogMiner.IntegrationTests" />
+  </ItemGroup>
 </Project>

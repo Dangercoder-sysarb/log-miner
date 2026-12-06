@@ -8,72 +8,28 @@ using Microsoft.Extensions.Options;
 namespace LogMiner.Service;
 
 /// <summary>Hosts a source (SQL Server unless LogMiner:Source:Type says otherwise): builds the sink chain from configuration, runs the source into it,
-/// starts over after whatever ends a run, and serves the probes, the metrics and the health line.</summary>
+/// starts over after whatever ends a run, answers the probes, tells the metrics where the run is, and writes the health line.</summary>
 public sealed class CaptureWorker(IOptions<LogMinerSettings> settings, IConfiguration configuration, IEnumerable<ISourceProvider> sources, IEnumerable<ISinkProvider> providers,
-                                  ILoggerFactory loggers, IHostApplicationLifetime lifetime, ILogger<CaptureWorker> log) : BackgroundService, ISourceHost
+                                  ILoggerFactory loggers, IHostApplicationLifetime lifetime, LogMinerMetrics metrics, ILogger<CaptureWorker> log) : BackgroundService, ISourceHost
 {
-    private enum Phase { Starting, Standby, Active, Retrying, Stopped }
     private volatile string _why = "starting";
-    private volatile Phase _phase = Phase.Starting;
+    private volatile WorkerPhase _phase = WorkerPhase.Starting;
     private long _ticked = System.Diagnostics.Stopwatch.GetTimestamp();
+
+    /// <summary>Where the run is, for the probes and the metrics.</summary>
+    private WorkerPhase Phase
+    {
+        get => _phase;
+        set => metrics.Phase = _phase = value;
+    }
 
     /// <summary>Why the process should be started again, or null. (Whatever ends a run, the process itself starts the next one; this is for a run that
     /// neither works nor ends.)</summary>
-    internal string? Stuck => _phase == Phase.Active && System.Diagnostics.Stopwatch.GetElapsedTime(Interlocked.Read(ref _ticked)) is var silent && silent > TimeSpan.FromMinutes(2)
+    internal string? Stuck => Phase == WorkerPhase.Active && System.Diagnostics.Stopwatch.GetElapsedTime(Interlocked.Read(ref _ticked)) is var silent && silent > TimeSpan.FromMinutes(2)
         ? $"the run has not been heard of for {silent.TotalSeconds:F0} s" : null;
 
     /// <summary>Why it neither captures nor waits to take over, or null.</summary>
-    internal string? NotReady => _phase is Phase.Active or Phase.Standby ? Stuck : $"{_phase}: {_why}";
-
-    /// <summary>Prometheus text: the phase, the streams (SQL Server's databases), what was published, the sink; the source's own numbers each in its
-    /// place.</summary>
-    internal string Metrics()
-    {
-        var text = new System.Text.StringBuilder();
-        void Metric(string name, string type, string help, double value)
-        {
-            text.Append("# HELP logminer_").Append(name).Append(' ').Append(help).Append('\n').Append("# TYPE logminer_").Append(name).Append(' ').Append(type).Append('\n');
-            text.Append("logminer_").Append(name).Append(' ').Append(value.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append('\n');
-        }
-        var (source, sink) = (_source, _sink);
-        Metric("active", "gauge", "1 while this instance holds the lease and captures", _phase == Phase.Active ? 1 : 0);
-        Metric("standby", "gauge", "1 while this instance waits for the lease", _phase == Phase.Standby ? 1 : 0);
-        if (_phase != Phase.Active || source is null) return text.ToString();
-        var status = source.Status;
-        var streams = status.Streams;
-        void Source(MetricPlace place)
-        {
-            foreach (var m in status.Metrics.Where(m => m.Place == place)) Metric(m.Name, m.Type == MetricType.Counter ? "counter" : "gauge", m.Help, m.Value);
-        }
-        Metric("databases", "gauge", "captured databases", streams.Count);
-        Metric("databases_faulted", "gauge", "captured databases whose stream has failed and is tried again", streams.Count(s => s.State == StreamState.Faulted));
-        Source(MetricPlace.Streams);
-        Metric("events_published_total", "counter", "events acknowledged by the destination since this run began", streams.Sum(s => s.EventsPublished));
-        Metric("gaps_total", "counter", "gaps recorded since this run began (see logminer.dbo.gaps)", streams.Sum(s => s.Gaps));
-        Metric("open_transactions", "gauge", "transactions read and not yet committed", streams.Sum(s => s.OpenTransactions));
-        Source(MetricPlace.Publishing);
-        // with nothing published yet the time is 0001-01-01, as it always was; without a stream there is no time
-        if (streams.Count > 0) Metric("last_published_timestamp_seconds", "gauge", "when the newest event was acknowledged", (streams.Max(s => s.LastPublishedAt) ?? default).ToUnixTimeMilliseconds() / 1000.0);
-        if (status.Heartbeats is { } beats) // only when the source sends them: with heartbeats off, /metrics is what it was
-        {
-            if (beats.Interval > TimeSpan.Zero) // (zero: only the action query runs, with spooled acknowledgements)
-            {
-                Metric("heartbeats_total", "counter", "heartbeats the destination acknowledged since this run began (none of them is an event)", streams.Sum(s => s.HeartbeatsSent));
-                Metric("heartbeat_failures_total", "counter", "heartbeats that failed since this run began (the data is not affected)", streams.Sum(s => s.HeartbeatFailures));
-                Metric("heartbeat_last_success_timestamp_seconds", "gauge", "when the newest heartbeat was acknowledged (0: none yet)", (streams.Max(s => s.LastHeartbeatAt) is { } last ? last.ToUnixTimeMilliseconds() : 0) / 1000.0);
-                Metric("heartbeat_stale_databases", "gauge", "databases without a heartbeat for three intervals: stuck, faulted or not caught up", streams.Count(s => s.HeartbeatStale));
-            }
-            Metric("heartbeat_action_failures_total", "counter", "runs of the heartbeat action query that failed since this run began", beats.ActionFailures);
-        }
-        if (sink is not null)
-        {
-            var h = sink.Health;
-            Metric("sink_healthy", "gauge", "1 while the destination is connected", h.Healthy ? 1 : 0);
-            Metric("sink_pending_messages", "gauge", "messages sent and not acknowledged", h.PendingMessages);
-        }
-        Source(MetricPlace.End);
-        return text.ToString();
-    }
+    internal string? NotReady => Phase is WorkerPhase.Active or WorkerPhase.Standby ? Stuck : $"{Phase}: {_why}";
 
     private ISource? _source;
     private ISink? _sink;
@@ -114,7 +70,7 @@ public sealed class CaptureWorker(IOptions<LogMinerSettings> settings, IConfigur
             catch (Exception) when (stoppingToken.IsCancellationRequested) { return; }
             catch (Exception ex)
             {
-                (_phase, _why) = (Phase.Retrying, ex.Message);
+                (Phase, _why) = (WorkerPhase.Retrying, ex.Message);
                 if (System.Diagnostics.Stopwatch.GetElapsedTime(started) > TimeSpan.FromMinutes(1)) delay = TimeSpan.FromSeconds(1);
                 log.LogCritical(ex, "capture stopped ({Why}); starting over from the last saved position in {Delay} s (SQL Server keeps the log meanwhile)", ex.Message, delay.TotalSeconds);
             }
@@ -131,7 +87,7 @@ public sealed class CaptureWorker(IOptions<LogMinerSettings> settings, IConfigur
 
     private void Stop(int exitCode)
     {
-        (_phase, _why) = (Phase.Stopped, $"exit code {exitCode}");
+        (Phase, _why) = (WorkerPhase.Stopped, $"exit code {exitCode}");
         Environment.ExitCode = exitCode;
         lifetime.StopApplication();
     }
@@ -176,6 +132,7 @@ public sealed class CaptureWorker(IOptions<LogMinerSettings> settings, IConfigur
         else if (SpoolSink.HasUndelivered(s.Sink.Spool.Directory))
             throw new InvalidOperationException($"the spool in {s.Sink.Spool.Directory} holds messages that were never delivered, but it is disabled: enable it until it is empty (or delete it, if they are not needed)");
         _source = source.Create(context);
+        metrics.Observe(_source, _sink);
         // the source starts the sink once it may publish: a standby does not touch the destination
         if (await _source.StartAsync(_sink, this, stoppingToken) is { } exitCode)
         {
@@ -183,7 +140,7 @@ public sealed class CaptureWorker(IOptions<LogMinerSettings> settings, IConfigur
             return false;
         }
         Interlocked.Exchange(ref _ticked, System.Diagnostics.Stopwatch.GetTimestamp());
-        _phase = Phase.Active;
+        Phase = WorkerPhase.Active;
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(2));
         var lastHealth = DateTimeOffset.UtcNow;
         while (await timer.WaitForNextTickAsync(stoppingToken))
@@ -200,9 +157,9 @@ public sealed class CaptureWorker(IOptions<LogMinerSettings> settings, IConfigur
         return false;
     }
 
-    void ISourceHost.Standby() => _phase = Phase.Standby;
+    void ISourceHost.Standby() => Phase = WorkerPhase.Standby;
 
-    void ISourceHost.Starting(string why) => (_phase, _why) = (Phase.Starting, why);
+    void ISourceHost.Starting(string why) => (Phase, _why) = (WorkerPhase.Starting, why);
 
     /// <summary>Ends the run, in bounded time. False: a part of it is still there.</summary>
     private async Task<bool> TearDownAsync()
@@ -218,6 +175,7 @@ public sealed class CaptureWorker(IOptions<LogMinerSettings> settings, IConfigur
         // what the run holds besides, the lease last
         if (source is not null) ended &= await EndsAsync(Task.Run(async () => await source.DisposeAsync()), TimeSpan.FromSeconds(5), "the state store", last: true);
         (_source, _sink) = (null, null);
+        metrics.Observe(null, null);
         return ended;
     }
 
