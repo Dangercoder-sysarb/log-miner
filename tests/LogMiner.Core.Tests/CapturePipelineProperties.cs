@@ -793,8 +793,12 @@ public class CapturePipelineProperties
         private static bool PassesServerFilter(LogRecord r) =>
             (r.Flags & (LogRecordBits.Replicated | LogRecordBits.Compensation)) != 0 || r.Operation is LogOperation.CommitXact or LogOperation.AbortXact;
 
+        /// <summary>Called when a read begins.</summary>
+        public Action? OnRead { get; set; }
+
         public async IAsyncEnumerable<LogRecord> ReadAsync(DatabaseRef database, Lsn? start, int maxRows, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct, bool settled = false)
         {
+            OnRead?.Invoke();
             await Task.Yield();
             var snapshot = _log.ToList();
             _blockClosed = true;
@@ -976,10 +980,17 @@ public class CapturePipelineProperties
             _useSpool = useSpool;
             _db = new SimulatedLog(() => Sync(() => _store.LoadAsync("db", CancellationToken.None))?.LastCommitLsn ?? default);
             _db.HasPosition = () => _store.First is not null;
+            _db.OnRead = () =>
+            {
+                if (_heartbeats != 2) return;
+                _readBeganAt = HeartbeatNow;
+                _readTime += TimeSpan.FromMilliseconds(1);
+            };
             for (var i = 0; i < preexistingRows; i++) _db.CommitNewInsert();   // history committed before capture starts
             _start = preexistingRows > 0 ? StartPosition.Latest : StartPosition.Earliest;
             if (_start == StartPosition.Latest) Cover("latest-start");
             _capture = NewCapture();
+            _recorder = new AckRecorder(() => Sink, () => _capture);
             if (useSpool) OpenSpool();
         }
 
@@ -1063,13 +1074,21 @@ public class CapturePipelineProperties
             Assert.True(_capture.HeartbeatsSent > 0, "no heartbeat once the spool had delivered what it held");
         }
 
-        /// <summary>The model's time: what the release interval is waited for with, and (heartbeats once per interval) when one is due.</summary>
+        /// <summary>The model's time: what the release interval is waited for with, and (heartbeats once per interval) when one is due. The heartbeats' clock
+        /// goes on by a millisecond in every read, so that a heartbeat stamped later than when its read began says another read_at.</summary>
         private sealed class ModelClock(PipelineMachine m) : TimeProvider
         {
-            public override DateTimeOffset GetUtcNow() => m._now;
-            public override long GetTimestamp() => m._now.UtcTicks;
+            public override DateTimeOffset GetUtcNow() => m.HeartbeatNow;
+            public override long GetTimestamp() => m.HeartbeatNow.UtcTicks;
             public override long TimestampFrequency => TimeSpan.TicksPerSecond;
         }
+
+        private TimeSpan _readTime; // what the reads added to the heartbeats' clock
+        private DateTimeOffset HeartbeatNow => _now + _readTime;
+        private DateTimeOffset? _readBeganAt; // by the heartbeats' clock, of the read before (with it, mode 2)
+
+        /// <summary>The changes each capture saw acknowledged, between it and its sink.</summary>
+        private readonly AckRecorder _recorder;
 
         /// <summary>The first thing a heartbeat said that is not true (thrown at the next step: inside the sink it would count as a failed heartbeat).</summary>
         private string? _heartbeatLie;
@@ -1080,7 +1099,8 @@ public class CapturePipelineProperties
         /// point durable; it does not go through a spool that acknowledges on its own disk; every committed change up to that record that is to be published
         /// at all (not in a recorded gap, not before the stream began) was acknowledged before it; its last commit is that of a change acknowledged before it;
         /// once per interval at most. It is on a key no change has, and the one before it is answered: the pump does not wait for it, so a sink that orders by
-        /// key alone would otherwise fail the changes behind one that fails.
+        /// key alone would otherwise fail the changes behind one that fails. Its read_at is when the read before it began (with the model's clock, where a
+        /// later stamp differs), and its last_commit_lsn the newest change at or before its lsn that this capture saw acknowledged: not an older one.
         /// </summary>
         private void CheckHeartbeat(SinkMessage m)
         {
@@ -1089,8 +1109,13 @@ public class CapturePipelineProperties
             var root = doc.RootElement;
             var through = Lsn.Parse(root.GetProperty("source").GetProperty("lsn").GetString()!);
             var last = root.GetProperty("heartbeat").GetProperty("last_commit_lsn") is { ValueKind: JsonValueKind.String } l ? Lsn.Parse(l.GetString()!) : (Lsn?)null;
+            var readAt = DateTimeOffset.Parse(root.GetProperty("heartbeat").GetProperty("read_at").GetString()!, System.Globalization.CultureInfo.InvariantCulture);
             string? Lie()
             {
+                if (_heartbeats == 2 && readAt != _readBeganAt) return $"the heartbeat's read_at is {readAt:O}, but the read before it began at {_readBeganAt:O}";
+                var newest = _recorder.Newest(_capture, through);
+                if ((last ?? default) != newest)
+                    return $"the heartbeat's last_commit_lsn is {(last?.ToString() ?? "null")}, but the newest change at or before {through} this capture saw acknowledged is {(newest.IsZero ? "none" : newest.ToString())}";
                 if (root.GetProperty("op").GetString() != "h") return "a heartbeat whose op is not h";
                 if (m.Key == "db") return "a heartbeat on its database's changes' key: one that fails would fail the changes sent after it";
                 if (_remote.UnansweredHeartbeats(m.Key) > 0) return "a heartbeat while the one before it is unanswered";
@@ -1110,14 +1135,51 @@ public class CapturePipelineProperties
                 foreach (var e in _db.Expected)
                     if (e.CommitLsn <= through && e.CommitLsn > since && !InGap(e.CommitLsn) && !_db.GoneBeforeStart.Contains(e.CommitLsn) && !acknowledged.Contains((e.CommitLsn, e.Seq)))
                         return $"a heartbeat says the log was read through {through} and everything up to there is acknowledged, but {e} is not";
-                if (last is { } commit && (commit > through || !acknowledged.Any(a => a.Commit == commit)))
-                    return $"the heartbeat's last_commit_lsn {commit} is not the commit of an acknowledged change at or before {through}";
-                if (_heartbeats == 2 && _lastHeartbeat is { } previous && ReferenceEquals(previous.Capture, _capture) && _now - previous.At < Interval)
-                    return $"two heartbeats {(_now - previous.At).TotalSeconds} s apart, the interval is {Interval.TotalSeconds} s";
+                if (last is { } commit && !acknowledged.Any(a => a.Commit == commit))
+                    return $"the heartbeat's last_commit_lsn {commit} is not the commit of a change the destination acknowledged";
+                if (_heartbeats == 2 && _lastHeartbeat is { } previous && ReferenceEquals(previous.Capture, _capture) && HeartbeatNow - previous.At < Interval)
+                    return $"two heartbeats {(HeartbeatNow - previous.At).TotalSeconds} s apart, the interval is {Interval.TotalSeconds} s";
                 return null;
             }
             _heartbeatLie ??= Lie();
-            _lastHeartbeat = (_capture, _now);
+            _lastHeartbeat = (_capture, HeartbeatNow);
+        }
+
+        /// <summary>
+        /// Between a capture and its sink: the changes each capture saw acknowledged. It waits for this sink's acknowledgements, so what it knows is here
+        /// before it goes on; changes (not rows of a load), as the capture counts them for last_commit_lsn.
+        /// </summary>
+        private sealed class AckRecorder(Func<ISink> inner, Func<DatabaseCapture> current) : ISink
+        {
+            private readonly Lock _gate = new();
+            private readonly List<(DatabaseCapture Capture, Lsn Commit)> _acknowledged = [];
+            public string Name => "recorder";
+            public SinkHealth Health => inner().Health;
+            public long MaxPayloadBytes => inner().MaxPayloadBytes;
+            public Task StartAsync(CancellationToken ct) => Task.CompletedTask;
+            public async ValueTask<Task> SendAsync(IReadOnlyList<SinkMessage> messages, CancellationToken ct)
+            {
+                var capture = current();
+                var acknowledged = await inner().SendAsync(messages, ct);
+                return RecordAsync(acknowledged, capture, messages);
+            }
+            private async Task RecordAsync(Task acknowledged, DatabaseCapture capture, IReadOnlyList<SinkMessage> messages)
+            {
+                await acknowledged;
+                lock (_gate)
+                    foreach (var m in messages.Where(m => m.Kind == SinkMessageKind.Change))
+                    {
+                        using var doc = JsonDocument.Parse(m.Payload);
+                        if (doc.RootElement.GetProperty("op").GetString() is "c" or "u" or "d")
+                            _acknowledged.Add((capture, Lsn.Parse(doc.RootElement.GetProperty("source").GetProperty("commit_lsn").GetString()!)));
+                    }
+            }
+            /// <summary>The commit of the newest change at or before <paramref name="through"/> that the capture saw acknowledged (zero: none).</summary>
+            public Lsn Newest(DatabaseCapture capture, Lsn through)
+            {
+                lock (_gate) return _acknowledged.Where(a => ReferenceEquals(a.Capture, capture) && a.Commit <= through).Select(a => a.Commit).DefaultIfEmpty().Max();
+            }
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
         }
 
         [Rule]
@@ -1320,7 +1382,7 @@ public class CapturePipelineProperties
             try
             {
                 var capture = _capture;
-                var pump = Task.Run(() => capture.PumpAsync(_db, _encoder, Sink, _settings, CancellationToken.None, _db, new GapRecorder(this)));
+                var pump = Task.Run(() => capture.PumpAsync(_db, _encoder, _recorder, _settings, CancellationToken.None, _db, new GapRecorder(this)));
                 // nothing a pump waits for may be something nobody answers: a heartbeat that never gets an answer must not hold up the database's changes
                 if (!Sync(async () => await Task.WhenAny(pump, Task.Delay(TimeSpan.FromSeconds(20))) == pump))
                     throw new Xunit.Sdk.XunitException("a pump has waited 20 s for something nobody answers (a heartbeat?)");
