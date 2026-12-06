@@ -196,7 +196,9 @@ that is dropped publishes nothing more.
 3. It saves its position, durably and fenced by its lease, in the state database on the instance.
 4. It releases the log only behind such a position. Before that, it checks that the stream still holds the newest message it acknowledged, under
    its id. If the stream lost acknowledged messages (a NATS host lost power before its `sync_interval`), logminer goes back to a safe position
-   and publishes them again by itself. Until it can, it releases nothing, and the log says `THE LOG OF ... DATABASE(S) IS NOT RELEASED`.
+   and publishes them again by itself; further back, to the newest change the stream still holds, when it lost more (restored from an older
+   backup), and what SQL Server no longer has is then a recorded gap. Until it can, it releases nothing, and the log says `THE LOG OF ... DATABASE(S)
+   IS NOT RELEASED`.
 
 So if logminer, NATS or the network fails at any point, the change is still in SQL Server's log and is published again.
 
@@ -216,6 +218,9 @@ Never: a message that was not acknowledged and is skipped, or a later message of
 Some changes cannot be published at all:
 - log released by someone else (a CDC capture job, `sp_repldone` by hand)
 - a database restored or re-created (a new `incarnation`)
+- the whole server put back to an earlier state without a restore (a VM restore, Instant Recovery, a snapshot of the disks put back): its databases
+  keep their incarnation, and what was published after the backup is not their history any more. Each such database goes on under a new
+  `incarnation` (the same database: a generation of its incarnation), from where its log begins
 - CDC disabled and enabled again on a table
 - rows moved by `ALTER TABLE ... SWITCH`
 - a renamed table
@@ -335,7 +340,10 @@ for each message, in stream order (one database's messages in order):
 This is what `logminer-verify` does (`src/LogMiner.Verify/StreamVerifier.cs`).
 
 - **One position per incarnation.** A restored database starts a new incarnation; positions of the old one mean nothing for it, and a load
-  follows by default.
+  follows by default. So does a database after a whole-server restore: what it publishes afterwards would take positions (and message ids) that
+  were published for other changes, so it goes on under a new incarnation, and what was published under the old one after the backup is another
+  history, which the load that follows settles. Expect changes under the new incarnation that you have applied before (from where its log begins):
+  applied again in commit order, they end where they were.
 - **Transactions as a whole:** to apply them atomically, buffer a database's events until `txn_size` of them with the same `commit_lsn` have
   arrived (consecutive in the stream). This works only when the consumer sees every table of the database.
 - **With `PartitionKey` `Table` or `RowKey`:** keep the position per table, or per row, instead.

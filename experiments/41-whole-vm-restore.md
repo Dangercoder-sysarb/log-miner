@@ -33,3 +33,6 @@ messages `WholeServerRestoreTests` finds for one position show both: 10:34:03.48
 
 With less regular work the positions after a restore do not coincide one for one, but they cover the same range: whatever is written after the
 restore, up to the newest position published before it, is at or below positions that were published for other changes.
+
+What the miner does about it (the destination's newest change compared with the log at its position, and a new identity for the stream):
+[design.md](../docs/design.md#a-whole-server-restore-a-new-stream-for-every-database-that-went-back).

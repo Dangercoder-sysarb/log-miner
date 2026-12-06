@@ -12,7 +12,7 @@ and how a consumer reads them. The settings are in [kubernetes.md](kubernetes.md
 | **Order** | Per key (by default per database): the rows of a key have ascending `seq` in the order the database committed them. Across keys, `seq` order is *not* the order in which rows become visible: read per key, or delete what you processed ([consuming](#consuming)). |
 | **De-duplication** | Exact while the row is in the table: `message_id` is unique, and a message sent again is not stored again. After a consumer deleted a row, a message sent again is stored again, behind newer rows. |
 | **Durability** | A call is acknowledged when its `COMMIT` has returned. A Postgres with `synchronous_commit` or `fsync` off is refused, unless `AllowUndurableCommits`. |
-| **Losses** | A Postgres restored from an older backup, or a standby that took over without the newest commits, is noticed through `receipts`: the miner stops releasing log and publishes again what SQL Server still has (since its safe position, `ReleaseIntervalMs` back). |
+| **Losses** | A Postgres restored from an older backup, or a standby that took over without the newest commits, is noticed through `receipts`: the miner stops releasing log and publishes again what SQL Server still has, from the newest change of the stream the destination still holds (from its safe position, `ReleaseIntervalMs` back, when that is older); what SQL Server no longer has is a recorded gap. |
 | **Retention** | The consumer's: delete the rows you processed. The sink never deletes. |
 | **Payload** | `bytea`, byte for byte as encoded. Not `json` or `jsonb`: see [Values](#values-and-names). |
 
@@ -109,7 +109,8 @@ with the rows, so they go back with them, while a consumer's deletes only touch 
   back, the sink fails for good (the service starts the run again), stores nothing more, and nothing is released: newer rows would otherwise come
   before the repetition of the lost ones.
 - **At every start** the miner shows the sink the receipts it saved with its positions: one whose stream the destination has behind it is `Lost`, and
-  that database goes back to its safe position, whose log SQL Server still has, and publishes again by itself; another destination is a recorded gap.
+  that database goes back to its safe position, whose log SQL Server still has, and publishes again by itself (further back when the destination lost
+  more: below); another destination is a recorded gap.
 - **The identity is no witness.** After a crash Postgres sets an identity to the value it logged ahead: *measured* on Postgres 17.12 (`docker kill`),
   the next value was 39 with 8 the last committed (a clean restart: exact). A restore from a physical backup and a promoted standby carry the same.
   A restore within that margin would hand out numbers beyond everything acknowledged, so the numbers alone cannot tell; the receipts can.
@@ -117,11 +118,14 @@ with the rows, so they go back with them, while a consumer's deletes only touch 
   is refused: a running sink fails at its next call, and a new one does not start while the identity is behind and says how to move it past them
   (`SELECT setval(pg_get_serial_sequence('logminer.events', 'seq'), <the highest>)`), once nothing is lost. Newer rows never get numbers below older
   ones; rows deleted by hand are deleted, as a consumer's are.
-- **Only what is within `ReleaseIntervalMs` comes again.** The miner goes back to its safe position. A backup older than that lost rows whose log
-  SQL Server no longer has: they are not published again and no gap is recorded; the log's critical line `does not have what it acknowledged;
-  publishing again from ...` is all, and those databases need a historical load (*measured*:
-  `A_backup_older_than_the_safe_position_is_noticed_but_what_it_lost_before_it_is_not_published_again`). A receipt says that the destination went back,
-  not how far: that is the sink contract's, and the same for every sink. A standby's loss is its replication lag: keep `ReleaseIntervalMs` well above it.
+- **A backup older than the safe position.** A receipt says that the destination went back, not how far. How far says the newest change the
+  destination still holds of the stream (`NewestChangesAsync`: the newest row of its database that has a position, at or before its receipt): when it is
+  older than the safe position, the miner goes back to that change's transaction, read again from its beginning, as neither acknowledged nor held (its
+  tail may be what was lost). What SQL Server has released and truncated since is a recorded gap (`Unknown`, with a load). (Before, it went back to the
+  safe position only: the rows between were neither published again nor recorded as a gap, *measured*.) The position written back keeps that row's
+  receipt, so a second restore, from an older backup still, before anything new was acknowledged is noticed, too. When none of the stream's rows has
+  a position any more (a consumer deleted them, or only rows of loads are left), it cannot tell, and the miner goes back to the safe position. A
+  standby's loss is its replication lag: keep `ReleaseIntervalMs` well above it.
 - What a consumer deleted (any rows, also the newest of a stream, also all of them, `TRUNCATE`) is not a loss: the receipts are not behind, and the
   receipt's state is `Unknown`.
 
@@ -183,7 +187,8 @@ alone, so the sink refuses such a table at the start.
   an identity reset by hand; heartbeats; the lone surrogate; tables it cannot rely on, a partitioned `events` table among them; settings that cannot
   work stop the service with exit code 2; with
   the real engine, an older backup put back while the miner runs is noticed, nothing is released, and the next run publishes it again
-  (`What_an_older_backup_lost_is_published_again`), and the service does it by itself.
+  (`What_an_older_backup_lost_is_published_again`), also one older than the safe position (two tests), and the service does it by itself; the newest
+  change of each stream (past rows of loads and heartbeats; none of a database it holds nothing of; cannot tell when a consumer deleted the rows).
 - *Measured*: the identity after a crash (above); after a restart of Postgres with eight idle pooled connections, one call failed, also when the
   sink does not clear the pool (Npgsql drops those connections itself; the sink clears it all the same, for connections a network loses without a word,
   which was not tested).
