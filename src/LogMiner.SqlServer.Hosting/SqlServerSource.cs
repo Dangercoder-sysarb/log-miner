@@ -365,7 +365,7 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
         if (e.FoundByAudit is { } found) metrics.Add(new("doorbell_found_by_audit_total", MetricType.Counter, "log writes the audit found before the push", found, Unit: "{write}"));
         metrics.Add(new("early_reads_total", MetricType.Counter, "reads repeated because a pushed block was not on disk yet", e.EarlyReads, Unit: "{read}"));
         if (e.ReleaseLag is { } lag)
-            metrics.Add(new("release_lag_max_seconds", MetricType.Gauge, "the longest acknowledged and saved log behind a bookmark has waited to be released (normally up to two release intervals)",
+            metrics.Add(new("release_lag_max_seconds", MetricType.Gauge, "the longest a saved position the miner made releasable has waited to be released (normally up to two release intervals)",
                 lag.TotalSeconds, Unit: "s"));
         if (e.LeaseAcquired is { } acquired)
             metrics.Add(new("lease_acquired_timestamp_seconds", MetricType.Gauge, "when this instance acquired the lease", acquired.ToUnixTimeMilliseconds() / 1000.0, Unit: "s"));

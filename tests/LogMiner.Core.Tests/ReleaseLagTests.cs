@@ -37,6 +37,25 @@ public class ReleaseLagTests
         Assert.Null(c.ReleaseLag(T0.AddSeconds(20))); // a capture that is over says nothing
     }
 
+    /// <summary>
+    /// A catch-up saved in one checkpoint (after a takeover: 3,599 transactions), then quiet. The miner makes the previous saved position releasable, never the
+    /// newest transaction (the bookmark), so the transactions between the two wait for the database's next captured change (measured on the lab: 3,600
+    /// pending replicated transactions, about 30 MB, for minutes). That wait is the bookmark's design, not a release that is withheld or failing: the release
+    /// lag does not count it (counting it would keep LogMinerReleaseLag firing for every database that goes quiet after a catch-up). The size of the log
+    /// shows it, and the age held over the limit once it is more than MaxHeldLogMb.
+    /// </summary>
+    [Fact]
+    public void What_waits_for_the_next_captured_change_is_not_release_lag()
+    {
+        var c = Capture();
+        c.MarkDurable(Durable(1), T0);
+        c.MarkDurable(Durable(3600), T0.AddSeconds(1)); // one checkpoint covers the catch-up: 1 is releasable, 3600 is the bookmark
+        Assert.Equal(Commit(1), c.Releasable?.Commit);
+        Assert.Equal(TimeSpan.FromSeconds(9), c.ReleaseLag(T0.AddSeconds(10)));
+        c.ReleasedThrough = Commit(1);
+        Assert.Null(c.ReleaseLag(T0.AddHours(2)));      // two hours on, nothing new: what lies between 1 and 3600 is not released, and not counted
+    }
+
     /// <summary>Releasing withheld for longer than the positions it remembers one by one: the first is never forgotten, and what is left after a partial
     /// release is never younger than it is.</summary>
     [Fact]

@@ -129,7 +129,7 @@ public sealed class MetricsTests
         # HELP logminer_early_reads_total reads repeated because a pushed block was not on disk yet
         # TYPE logminer_early_reads_total counter
         logminer_early_reads_total 9
-        # HELP logminer_release_lag_max_seconds the longest acknowledged and saved log behind a bookmark has waited to be released (normally up to two release intervals)
+        # HELP logminer_release_lag_max_seconds the longest a saved position the miner made releasable has waited to be released (normally up to two release intervals)
         # TYPE logminer_release_lag_max_seconds gauge
         logminer_release_lag_max_seconds 12.5
         # HELP logminer_lease_acquired_timestamp_seconds when this instance acquired the lease
