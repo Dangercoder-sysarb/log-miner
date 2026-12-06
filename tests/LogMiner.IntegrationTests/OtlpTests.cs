@@ -225,6 +225,77 @@ public sealed class OtlpTests
         finally { await host.StopAsync(); }
     }
 
+    /// <summary>
+    /// The metrics' own variables win over the generic ones, which are then not used for metrics: those are not checked. A pod whose platform sets
+    /// OTEL_EXPORTER_OTLP_PROTOCOL=http/json (valid in the specification, for every signal) and an endpoint without a scheme for other signals exports its
+    /// metrics where their own variables say, and captures; it stopped with exit code 2 before.
+    /// </summary>
+    [Fact]
+    public async Task Generic_variables_that_the_metrics_do_not_use_are_not_checked()
+    {
+        var before = Environment.ExitCode;
+        await using var otlp = new OtlpReceiver();
+        var lines = new Lines();
+        using var host = Host(lines, ("OTEL_EXPORTER_OTLP_ENDPOINT", "collector:4318"), ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json"),
+            ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", otlp.Url + "/v1/metrics"), ("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "http/protobuf"), ("OTEL_METRIC_EXPORT_INTERVAL", "300"));
+        await host.StartAsync();
+        try
+        {
+            await UntilAsync(() => otlp.Got("/v1/metrics", "logminer_active"), "metrics at the metrics' endpoint", () => Tell(otlp, lines));
+            await UntilAsync(() => lines.Contain("synthetic: run 1 publishes"), "the run publishes", () => lines.ToString());
+            Assert.False(lines.Contain("configuration:"), lines.ToString());
+            Assert.Equal(before, Environment.ExitCode);
+        }
+        finally
+        {
+            await host.StopAsync();
+            Environment.ExitCode = before;
+        }
+    }
+
+    /// <summary>OTEL_RESOURCE_ATTRIBUTES wins over the service's own attributes, logminer.server too (the rules group by it): it did not, ServerName did.</summary>
+    [Fact]
+    public async Task OTEL_RESOURCE_ATTRIBUTES_wins_for_logminer_server_too()
+    {
+        await using var otlp = new OtlpReceiver();
+        var lines = new Lines();
+        using var host = Host(lines, ("OTEL_EXPORTER_OTLP_ENDPOINT", otlp.Url), ("OTEL_METRIC_EXPORT_INTERVAL", "300"), ("LogMiner:ServerName", "from-settings"),
+            ("OTEL_RESOURCE_ATTRIBUTES", "logminer.server=from-environment"));
+        await host.StartAsync();
+        try
+        {
+            await UntilAsync(() => otlp.Got("/v1/metrics", "logminer_active"), "the meter's instruments at /v1/metrics", () => Tell(otlp, lines));
+            var body = otlp.Requests.First(r => r.Path == "/v1/metrics").Body;
+            Assert.True(OtlpReceiver.Contains(body, "from-environment"), "OTEL_RESOURCE_ATTRIBUTES' logminer.server is not in what was sent");
+            Assert.False(OtlpReceiver.Contains(body, "from-settings"), "ServerName won over OTEL_RESOURCE_ATTRIBUTES' logminer.server");
+        }
+        finally { await host.StopAsync(); }
+    }
+
+    /// <summary>
+    /// The exporter tells of a failing export only through its EventSource, which nothing forwarded: a collector that is gone, or a wrong path, left no line in
+    /// logminer's log. Where the metrics go is said once at the start (without headers or what a URL may carry besides), and a failing export is in the log.
+    /// </summary>
+    [Fact]
+    public async Task Where_the_metrics_go_and_a_failing_export_are_in_the_log()
+    {
+        int closed;
+        using (var l = new TcpListener(IPAddress.Loopback, 0)) { l.Start(); closed = ((IPEndPoint)l.LocalEndpoint).Port; }
+        var lines = new Lines();
+        using var host = Host(lines, ("OTEL_EXPORTER_OTLP_ENDPOINT", $"http://user:secret@127.0.0.1:{closed}"), ("OTEL_EXPORTER_OTLP_HEADERS", "api-key=topsecret"),
+            ("OTEL_METRIC_EXPORT_INTERVAL", "300"), ("OTEL_EXPORTER_OTLP_TIMEOUT", "1000"));
+        await host.StartAsync();
+        try
+        {
+            await UntilAsync(() => lines.Contain($"metrics over OTLP (http/protobuf) to http://127.0.0.1:{closed}/v1/metrics"), "where the metrics go", () => lines.ToString());
+            await UntilAsync(() => lines.Contain("the OTLP export failed"), "the failing export in the log", () => lines.ToString());
+            Assert.False(lines.Contain("secret"), lines.ToString()); // neither the URL's password nor the header
+            Assert.False(lines.Contain("   at "), lines.ToString());  // the exception's first line, no stack trace
+            Console.WriteLine(lines.ToString());
+        }
+        finally { await host.StopAsync(); }
+    }
+
     /// <summary>A setting that can never work stops the service with exit code 2, and the log names it.</summary>
     [Theory]
     [InlineData("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json", "OTEL_EXPORTER_OTLP_PROTOCOL 'http/json' is not supported")]
