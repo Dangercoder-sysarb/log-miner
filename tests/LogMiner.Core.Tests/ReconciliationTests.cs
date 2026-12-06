@@ -26,7 +26,7 @@ public class ReconciliationTests
         public Task<(Lsn Oldest, Lsn End)> BoundsAsync(DatabaseRef database, CancellationToken ct) => Task.FromResult((oldest, end));
         public Task<LoggedCommit?> CommitAtAsync(DatabaseRef database, Lsn position, CancellationToken ct) => Task.FromResult(Commits.GetValueOrDefault(position));
         public Task<LogRange> RangeAsync(DatabaseRef database, Lsn after, Lsn through, CancellationToken ct) =>
-            Task.FromResult(new LogRange(Captured.Where(c => c > after && c <= through).Order().Select(c => (Lsn?)c).FirstOrDefault(), through == oldest || Records.Contains(through) || Commits.ContainsKey(through)));
+            Task.FromResult(new LogRange(Captured.Where(c => c > after && c < through).Order().Select(c => (Lsn?)c).FirstOrDefault(), through == oldest || Records.Contains(through) || Commits.ContainsKey(through)));
     }
 
     /// <summary>A change of the stream as the destination holds it.</summary>

@@ -84,9 +84,9 @@ public interface ILogHistory
     /// on disk and not truncated (from <see cref="BoundsAsync"/>'s oldest to its end).</summary>
     Task<LoggedCommit?> CommitAtAsync(DatabaseRef database, Lsn position, CancellationToken ct);
 
-    /// <summary>What the log has after <paramref name="after"/> up to <paramref name="through"/>: the first commit of a captured transaction (one with
-    /// replicated records) in that range, and whether a record is at exactly <paramref name="through"/>. Only asked for a <paramref name="through"/> that is
-    /// on disk and not truncated; what lies before the oldest record is not looked at.</summary>
+    /// <summary>What the log has between <paramref name="after"/> and <paramref name="through"/>: the first commit of a captured transaction (one with
+    /// replicated records) after the one and before the other, and whether a record is at exactly <paramref name="through"/>. Only asked for a
+    /// <paramref name="through"/> that is on disk and not truncated; what lies before the oldest record is not looked at.</summary>
     Task<LogRange> RangeAsync(DatabaseRef database, Lsn after, Lsn through, CancellationToken ct);
 }
 
@@ -178,11 +178,11 @@ public static class Reconciliation
         }
         else if (!position.Held && position.RestartLsn > position.LastCommitLsn && position.RestartLsn >= oldest)
         {
-            // reading goes on at the restart position, beyond the last acknowledged commit: every captured commit that was read is acknowledged, in order, so
-            // where it was read there was none in between
+            // reading goes on at the restart position (and reads what is there), beyond the last acknowledged commit: every captured commit that was read is
+            // acknowledged, in order, so where it was read there was none in between
             var range = await log.RangeAsync(database, position.LastCommitLsn, position.RestartLsn, ct);
             if (range.CapturedCommit is { } captured)
-                return new WentBack($"the log has a captured transaction that committed at {captured}, after the position's last acknowledged commit {position.LastCommitLsn} and up to " +
+                return new WentBack($"the log has a captured transaction that committed at {captured}, after the position's last acknowledged commit {position.LastCommitLsn} and before " +
                                     $"{position.RestartLsn}, where reading goes on: where the position was read there was none", PositionGone: false);
             if (!range.RecordAtEnd) return new WentBack($"the log has no record at {position.RestartLsn}, where reading goes on, which was read in it earlier", PositionGone: false);
         }

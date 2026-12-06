@@ -183,7 +183,7 @@ public sealed class EngineLogHistory(string connectionString) : ILogHistory
                 case "unknown": throw new InvalidOperationException($"{database}: the first record of the VLF of {after} is not known");
             }
             var at = Lsn.Parse(r.GetString(1));
-            return r.GetInt32(2) == 1 && at <= through ? new LogRange(at, at == through) : new LogRange(null, at == through);
+            return r.GetInt32(2) == 1 && at < through ? new LogRange(at, false) : new LogRange(null, at == through);
         }
         catch (SqlException ex) when (DatabaseIdentity.IsChanged(ex)) { throw new DatabaseChangedException(database, ex); }
     }

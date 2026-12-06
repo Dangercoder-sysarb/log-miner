@@ -1078,7 +1078,7 @@ public class CapturePipelineProperties
             Task.FromResult(_log.FirstOrDefault(r => r.Lsn == position) is { Operation: LogOperation.CommitXact } r ? new LoggedCommit(r.Lsn, r.TransactionId, r.TransactionBegin, r.EndTime) : null);
 
         public Task<LogRange> RangeAsync(DatabaseRef database, Lsn after, Lsn through, CancellationToken ct) =>
-            Task.FromResult(new LogRange(_log.FirstOrDefault(r => r.Lsn > after && r.Lsn <= through && r.Operation == LogOperation.CommitXact && (r.Flags & LogRecordBits.Replicated) != 0)?.Lsn,
+            Task.FromResult(new LogRange(_log.FirstOrDefault(r => r.Lsn > after && r.Lsn < through && r.Operation == LogOperation.CommitXact && (r.Flags & LogRecordBits.Replicated) != 0)?.Lsn,
                 _log.Any(r => r.Lsn == through)));
 
         private int _commits;
