@@ -11,10 +11,12 @@ namespace LogMiner.TestPlugins;
 
 /// <summary>
 /// The smallest source: <c>LogMiner:Source:Synthetic</c> <c>Streams</c> streams (2) of <c>Messages</c> changes each (5), then one heartbeat per
-/// stream. <c>StandbyMs</c>: it waits that long as the standby first; <c>FailRuns</c>: that many runs fail before one starts.
+/// stream. <c>Standby</c>: it waits as the standby until <see cref="EndStandby"/>; <c>FailRuns</c>: that many runs fail before one starts;
+/// <c>ExitCode</c>: the first run ends the process with it instead of starting.
 /// </summary>
 public sealed class SyntheticSourceProvider : ISourceProvider
 {
+    private readonly TaskCompletionSource _standby = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int _runs;
 
     public string Type => "synthetic";
@@ -22,29 +24,32 @@ public sealed class SyntheticSourceProvider : ISourceProvider
     /// <summary>The source of the newest run.</summary>
     public SyntheticSource? Current { get; private set; }
 
+    /// <summary>Lets a source that waits as the standby go on.</summary>
+    public void EndStandby() => _standby.TrySetResult();
+
     public string? Problem(SourceContext context) =>
         Read(context) is { Streams: < 0 } or { Messages: < 0 } ? "LogMiner:Source:Synthetic: Streams and Messages must not be negative" : null;
 
     public string? Describe(SourceContext context) => Read(context) is var o ? $"synthetic: {o.Streams} stream(s) of {o.Messages} message(s)" : null;
 
-    public ISource Create(SourceContext context) => Current = new SyntheticSource(Read(context), Interlocked.Increment(ref _runs), context.Log);
+    public ISource Create(SourceContext context) => Current = new SyntheticSource(Read(context), Interlocked.Increment(ref _runs), _standby.Task, context.Log);
 
     /// <summary>Its own section (<see cref="SourceContext.Section"/>), read with the abstractions alone.</summary>
     private static SyntheticOptions Read(SourceContext context)
     {
         ArgumentNullException.ThrowIfNull(context);
         int Int(string key, int otherwise) => int.TryParse(context.Section[key], NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) ? v : otherwise;
-        return new SyntheticOptions(Int("Streams", 2), Int("Messages", 5), Int("StandbyMs", 0), Int("FailRuns", 0));
+        return new SyntheticOptions(Int("Streams", 2), Int("Messages", 5), string.Equals(context.Section["Standby"], "true", StringComparison.OrdinalIgnoreCase), Int("FailRuns", 0), Int("ExitCode", 0));
     }
 }
 
-public sealed record SyntheticOptions(int Streams, int Messages, int StandbyMs, int FailRuns);
+public sealed record SyntheticOptions(int Streams, int Messages, bool Standby, int FailRuns, int ExitCode);
 
 /// <summary>
 /// One run: every stream publishes its changes with one unacknowledged call at a time (the ISink rule per key), positions are 8-byte big-endian
 /// counters, and a heartbeat ends each stream without being counted as an event.
 /// </summary>
-public sealed class SyntheticSource(SyntheticOptions options, int run, ILogger log) : ISource
+public sealed class SyntheticSource(SyntheticOptions options, int run, Task standbyEnds, ILogger log) : ISource
 {
     private readonly ConcurrentDictionary<string, (long Events, DateTimeOffset? Last)> _published = new(StringComparer.Ordinal);
     private CancellationTokenSource? _stop;
@@ -57,13 +62,18 @@ public sealed class SyntheticSource(SyntheticOptions options, int run, ILogger l
     {
         ArgumentNullException.ThrowIfNull(sink);
         ArgumentNullException.ThrowIfNull(host);
-        if (options.StandbyMs > 0)
+        if (options.Standby)
         {
             host.Standby();
-            await Task.Delay(options.StandbyMs, ct);
+            await standbyEnds.WaitAsync(ct);
         }
         host.Starting("synthetic, starting");
         if (run <= options.FailRuns) throw new InvalidOperationException($"synthetic run {run} fails, as configured");
+        if (options.ExitCode != 0)
+        {
+            log.LogCritical("synthetic: ending the process with exit code {Code}, as configured", options.ExitCode);
+            return options.ExitCode;
+        }
         await sink.StartAsync(ct); // once it may publish, never as the standby
         _stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var streams = Enumerable.Range(1, options.Streams).Select(i => "s" + i.ToString(CultureInfo.InvariantCulture)).ToArray();

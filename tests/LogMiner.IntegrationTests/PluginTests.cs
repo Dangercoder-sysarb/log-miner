@@ -91,7 +91,7 @@ public sealed class PluginTests
     public async Task A_source_and_a_sink_of_their_own_project_run_in_the_host()
     {
         var (port, lines) = (FreePort(), new Lines());
-        using var host = Host(port, lines, ("LogMiner:Source:Synthetic:StandbyMs", "1500"));
+        using var host = Host(port, lines, ("LogMiner:Source:Synthetic:Standby", "true"));
         var sources = host.Services.GetServices<ISourceProvider>().OfType<SyntheticSourceProvider>().Single();
         var sinks = host.Services.GetServices<ISinkProvider>().OfType<CollectingSinkProvider>().Single();
         await host.StartAsync();
@@ -102,6 +102,7 @@ public sealed class PluginTests
             Assert.Contains("logminer_active 0\n", standby, StringComparison.Ordinal);
             Assert.Equal(200, (await GetAsync(port, "/readyz")).Status);
             Assert.False(sinks.Current!.Started);
+            sources.EndStandby();
 
             var metrics = await UntilAsync(port, "/metrics", 200, "active, everything published", "logminer_events_published_total 10\n", lines);
             foreach (var line in new[]
@@ -149,19 +150,47 @@ public sealed class PluginTests
     public async Task A_run_that_fails_is_started_again()
     {
         var (port, lines) = (FreePort(), new Lines());
-        using var host = Host(port, lines, ("LogMiner:Source:Synthetic:FailRuns", "1"));
+        using var host = Host(port, lines, ("LogMiner:Source:Synthetic:FailRuns", "3"));
         var sources = host.Services.GetServices<ISourceProvider>().OfType<SyntheticSourceProvider>().Single();
         await host.StartAsync();
         try
         {
-            await UntilAsync(port, "/readyz", 503, "the first run fails", "Retrying: synthetic run 1 fails, as configured", lines);
-            await UntilAsync(port, "/metrics", 200, "the second run publishes", "logminer_events_published_total 10\n", lines);
-            Assert.True(lines.Contain("capture stopped (synthetic run 1 fails, as configured); starting over"), lines.ToString());
-            Assert.Equal(2, sources.Runs);
+            // three runs fail, the pauses after them 1, 2 and 4 s
+            await UntilAsync(port, "/readyz", 503, "a run fails", "Retrying: synthetic run ", lines);
+            await UntilAsync(port, "/metrics", 200, "the fourth run publishes", "logminer_events_published_total 10\n", lines);
+            for (var run = 1; run <= 3; run++)
+                Assert.True(lines.Contain($"capture stopped (synthetic run {run} fails, as configured); starting over"), lines.ToString());
+            Assert.Equal(4, sources.Runs);
         }
         finally
         {
             await host.StopAsync();
+        }
+    }
+
+    /// <summary>A source that has to end the process says so with an exit code: the host stops, with that code, and starts no other run.</summary>
+    [Fact]
+    public async Task A_source_ends_the_process_with_an_exit_code()
+    {
+        var (port, lines) = (FreePort(), new Lines());
+        var before = Environment.ExitCode; // the test process's own: given back below
+        try
+        {
+            using var host = Host(port, lines, ("LogMiner:Source:Synthetic:ExitCode", "7"));
+            var sources = host.Services.GetServices<ISourceProvider>().OfType<SyntheticSourceProvider>().Single();
+            var sinks = host.Services.GetServices<ISinkProvider>().OfType<CollectingSinkProvider>().Single();
+            await host.StartAsync();
+            await host.WaitForShutdownAsync().WaitAsync(TimeSpan.FromSeconds(30)); // it stops by itself
+            Assert.Equal(7, Environment.ExitCode);
+            Assert.Equal(1, sources.Runs);
+            Assert.True(sources.Current!.Disposed);
+            Assert.False(sinks.Current!.Started);
+            Assert.True(sinks.Current.Disposed);
+            Assert.True(lines.Contain("synthetic: ending the process with exit code 7"), lines.ToString());
+        }
+        finally
+        {
+            Environment.ExitCode = before;
         }
     }
 
