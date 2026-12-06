@@ -303,6 +303,7 @@ Only one way to log in may be set. A file setting is checked at start: a missing
 | Variable | Default | |
 |---|---|---|
 | `LogMiner__HealthPort` | 8080 in the image | `/livez`, `/readyz`, `/metrics`; 0: off |
+| `LogMiner__HealthAddress` | every interface | the address the probe port listens on; `127.0.0.1` for this host only (outside a pod: Windows' firewall does not ask then) |
 | `LogMiner__HealthLogIntervalSeconds` | 30 | a health line in the log |
 | `Logging__LogLevel__Default` | `Information` | |
 | `Logging__Console__FormatterName` | `simple` | `json` for log collectors |
