@@ -3,7 +3,8 @@
 Low-footprint, low-latency change data capture for SQL Server (TDE supported) that mines the **transaction log** through the
 engine instead of running CDC capture jobs, built for instances with ~1,000+ databases, publishing to pluggable sinks
 (NATS JetStream included). Design, measurements and guarantees: [docs/design.md](docs/design.md). What a consumer gets (subjects, message
-format, ordering, delivery guarantees, how to apply the changes): [docs/nats.md](docs/nats.md).
+format, ordering, delivery guarantees, how to apply the changes): [docs/nats.md](docs/nats.md). How to add a sink or a source:
+[docs/extending.md](docs/extending.md).
 
 ## Layout
 
@@ -11,10 +12,12 @@ format, ordering, delivery guarantees, how to apply the changes): [docs/nats.md]
 |---|---|
 | `src/LogMiner.Core` | row decoder, layouts as of an LSN (catalog undo), transaction assembler, capture state machine, checkpoint coordinator, sinks (`ISink`, spool, file, memory) |
 | `src/LogMiner.SqlServer` | engine log reader (`fn_full_dblog`), schema loader, activity signals, `sp_repldone`, SQL Server state store + lease, gaps, self-test, capture engine |
+| `src/LogMiner.SqlServer.Hosting` | the SQL Server source as the service runs it (`SqlServerSource`): its settings, state store and lease, self-test, doorbell and capture engine of a run |
+| `src/LogMiner.Abstractions` | what a source or a sink of its own project needs (`ISourceProvider`, `ISource`, `ISinkProvider`; [docs/extending.md](docs/extending.md)) |
 | `src/LogMiner.Nats` | NATS JetStream sink |
-| `src/LogMiner.Service` | Windows service / console host (`logminer.exe`) |
+| `src/LogMiner.Service` | Windows service / console host (`logminer.exe`): runs the configured source into the configured sink, probes and metrics |
 | `src/LogMiner.Verify` | compares the stream with the tables (`logminer-verify`) |
-| `tests/` | Hegel property tests (unit, stateful models, real-engine integration) |
+| `tests/` | Hegel property tests (unit, stateful models, real-engine integration); `tests/LogMiner.TestPlugins`: a source and a sink of their own project |
 | `tools/LogMiner.Lab` | experiments and benchmarks (`lab service`, `lab e2e`, `lab xe…`, `lab sql <file>`) |
 | `infra/` | SQL Server install/config scripts (state database, login), tenant generator, NATS config, Kubernetes manifests (`infra/k8s`, kustomize) |
 | `experiments/` | the log-format experiments the design rests on, with outputs |

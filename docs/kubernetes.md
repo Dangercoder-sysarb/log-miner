@@ -213,6 +213,13 @@ of a connection setting (`LogMiner__Sql__*`, `LogMiner__ConnectionString`, the N
 value (`LogMiner__Workers=`) stops the service, so leave such a line out instead. A setting that cannot work stops the service at start with
 exit code 2, and the log names the setting.
 
+### Source and sink
+
+| Variable | Default | |
+|---|---|---|
+| `LogMiner__Source__Type` | `sqlserver` | where changes are read from: SQL Server (the settings below), or a source added to the service ([extending.md](extending.md)), whose settings are `LogMiner__Source__<Type>__*` |
+| `LogMiner__Sink__Type` | `nats-jetstream` | where they are published: `nats-jetstream`, `file`, `null` (discards everything, for measuring), or a sink added to the service |
+
 ### SQL Server
 
 Set the parts below (what a container is given), **or** one whole connection string in `LogMiner__ConnectionString`, not both. With neither, the
@@ -309,6 +316,7 @@ pod.
 |---|---|
 | `configuration: no SQL Server is configured` | set `LogMiner__Sql__Host` (or `LogMiner__ConnectionString`) |
 | `configuration: ServerName is not set` | set `LogMiner__ServerName`, the same in both pods |
+| `configuration: unknown source type '...'` or `unknown sink type '...'` | `LogMiner__Source__Type` or `LogMiner__Sink__Type` names one this image does not have |
 | `configuration: ... go together` | a user without a password (or the other way round): is `secret.env` filled in and applied? |
 | `configuration: ...: the file /etc/logminer/files/... is not there` | the `logminer-files` Secret is not mounted (`patches` in `kustomization.yaml`) |
 | `Login failed for user 'logminer'` | wrong password, or the login does not exist (`create-login.sql`) |

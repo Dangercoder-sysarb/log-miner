@@ -265,7 +265,8 @@ both. No checkpoint is written during the catch-up. Holding for the first checkp
 harmless — `experiments/08`.)
 
 ### Sinks
-`ISink` is the extension point (NATS JetStream, file, null; Kafka/Event Hubs/HTTP plug in the same way):
+`ISink` is the extension point (NATS JetStream, file, null; Kafka/Event Hubs/HTTP plug in the same way, as does a source other than SQL Server:
+[extending.md](extending.md)):
 * **Ack** = durably accepted by the destination. **Duplicates**: at-least-once with a deterministic message id
   (`server:db:incarnation:commitLsn:seq`, names escaped, ASCII) for destination de-duplication. **Consumers should keep a high-water mark per
   `(source.db, source.incarnation)` of `(commit_lsn, seq)`** and pass over anything at or below it: a replay that is partly older than the
@@ -292,7 +293,8 @@ harmless — `experiments/08`.)
   refuses for good holds up every database behind a spool (without one, only its own), **exact message-id de-duplication** (a position-based high-water mark was replaced: the model test showed it could
   drop a message that was never durably spooled). Ack modes: `Delivered` (default; required when the checkpoint is in SQL
   Server; what an earlier run left in the spool is dropped, the source sends it again) or `Spooled` (only with `State: File`, on the same
-  durable volume; disabling a spool that holds undelivered records is refused).
+  durable volume; disabling a spool that holds undelivered records is refused). Its records keep positions of SQL Server's form (commit LSN and
+  sequence, 14 bytes) in the layout they always had; a message of another source whose position has another length is refused, and says so.
 
 ## 4. Historical loads (snapshots)
 
@@ -385,6 +387,9 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
 | `StreamVerificationTests` (integration) | tables against the stream, end to end, with `logminer-verify`: nothing differs, and every event that is taken away is noticed |
 | `StreamVerifierProperties` | the verifier against simulated tables, streams and losses |
 | `SqlStateStoreTests` (integration) | checkpoints round trip; standby takes over when the active instance dies; a fenced instance cannot overwrite |
+| `FormatGoldenTests` | message ids, headers, the JSON envelope, spool records (of both layouts) and checkpoints as literal bytes and strings: taken before the sink and source seams were cut, unchanged since |
+| `StreamPositionProperties` | positions are bytes: SQL Server's order as (commit LSN, sequence), read back exactly, compared as unsigned bytes |
+| `PluginTests` (integration, no server) | a source and a sink of their own project, built against `LogMiner.Abstractions` alone, in the service's host: the standby does not touch the destination, order per stream, heartbeats not counted, a failed run started again, probes, `/metrics` and the health line |
 
 **Mutation-tested**: planted bugs that the tests must catch.
 * **Stream and spool (8 of 8 caught):** checkpoint ignoring open transactions, release beyond the durable checkpoint,
