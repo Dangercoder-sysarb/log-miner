@@ -43,12 +43,19 @@ public sealed class PostgresSinkTests(ITestOutputHelper output) : IAsyncLifetime
         return true;
     }
 
+    /// <summary>The standby name the unknown-commit test sets for a moment; never one of a real standby.</summary>
+    private const string NoStandby = "lm_nobody";
+
     public async Task InitializeAsync()
     {
         if (ConnectionString is null) return;
-        // a run that died in the middle of the unknown-commit test would leave every commit of the server waiting for a standby
-        try { await ExecAsync("ALTER SYSTEM RESET synchronous_standby_names"); await ExecAsync("SELECT pg_reload_conf()"); }
-        catch (PostgresException ex) when (ex.SqlState == "42501") { } // not a superuser: then it cannot have been set either
+        // a run that died in the middle of the unknown-commit test would leave every commit of the server waiting for a standby; only that value is
+        // taken back (a server with a real synchronous standby keeps it)
+        if (await ScalarAsync<string>("SELECT current_setting('synchronous_standby_names')") == NoStandby)
+        {
+            await ExecAsync("ALTER SYSTEM RESET synchronous_standby_names");
+            await ExecAsync("SELECT pg_reload_conf()");
+        }
     }
 
     public async Task DisposeAsync()
@@ -172,12 +179,18 @@ public sealed class PostgresSinkTests(ITestOutputHelper output) : IAsyncLifetime
     public async Task A_commit_whose_outcome_is_unknown_faults_and_sending_again_stores_nothing_twice()
     {
         if (Skip()) return;
+        if (await ScalarAsync<string>("SELECT current_setting('synchronous_standby_names')") is { Length: > 0 }
+            || !await ScalarAsync<bool>("SELECT rolsuper FROM pg_roles WHERE rolname = current_user"))
+        {
+            output.WriteLine("the server has synchronous standbys, or the tests' role is no superuser: not tested (it would change the server's setting)");
+            return;
+        }
         var sink = await StartedAsync();
         await SendAsync(sink, Msg("before"));
         Task call;
         try
         {
-            await ExecAsync("ALTER SYSTEM SET synchronous_standby_names = 'lm_nobody'");
+            await ExecAsync($"ALTER SYSTEM SET synchronous_standby_names = '{NoStandby}'");
             await ExecAsync("SELECT pg_reload_conf()");
             call = await sink.SendAsync([Msg("a"), Msg("b")], CancellationToken.None);
             var waiting = false;
@@ -651,6 +664,146 @@ public sealed class PostgresSinkTests(ITestOutputHelper output) : IAsyncLifetime
             await KillAsync(app);
             await DropAsync(schema);
         }
+    }
+
+    /// <summary>A call larger than one statement takes (5,000 rows, or 64 MiB of payload) is stored by several in its one transaction: still in its order,
+    /// each message once also when it is sent again with more, and the receipts are its newest.</summary>
+    [Fact]
+    public async Task A_call_larger_than_one_statement_keeps_its_order()
+    {
+        if (Skip()) return;
+        var sink = await StartedAsync();
+        var many = Enumerable.Range(0, 12_000).Select(i => Msg($"m{i:D5}", i % 3 == 0 ? "a" : "b")).ToArray();
+        await SendAsync(sink, many);
+        await SendAsync(sink, [.. many, .. Enumerable.Range(12_000, 100).Select(i => Msg($"m{i:D5}", i % 3 == 0 ? "a" : "b"))]);
+        var rows = await RowsAsync();
+        Assert.Equal(Enumerable.Range(0, 12_100).Select(i => $"m{i:D5}"), rows.Select(r => r.Id));
+        Assert.EndsWith("|m12099", sink.ReceiptOf("a"), StringComparison.Ordinal); // 12099 % 3 == 0
+        Assert.EndsWith("|m12098", sink.ReceiptOf("b"), StringComparison.Ordinal);
+
+        var big = Enumerable.Range(0, 3).Select(i => new SinkMessage
+        {
+            Database = "big", Destination = "cdc.s.big", Key = "big", MessageId = $"big{i}", Payload = Enumerable.Repeat((byte)('A' + i), 25 * 1024 * 1024).ToArray(),
+        }).ToArray(); // 75 MiB: two statements
+        await SendAsync(sink, big);
+        var stored = (await RowsAsync()).Where(r => r.Key == "big").ToList();
+        Assert.Equal(["big0", "big1", "big2"], stored.Select(r => r.Id));
+        Assert.All(stored, r => Assert.True(r.Payload.AsSpan().SequenceEqual(big[int.Parse(r.Id[3..], System.Globalization.CultureInfo.InvariantCulture)].Payload.Span)));
+        Assert.EndsWith("|big2", sink.ReceiptOf("big"), StringComparison.Ordinal);
+    }
+
+    /// <summary>Another message under the number of a receipt: the identity handed it out again (reset, or restored without its receipts). Lost.</summary>
+    [Fact]
+    public async Task Another_message_under_the_receipts_number_is_lost()
+    {
+        if (Skip()) return;
+        var sink = await StartedAsync();
+        await SendAsync(sink, Msg("a"), Msg("b"));
+        var receipt = sink.ReceiptOf("db")!;
+        await ExecAsync($"UPDATE {_schema}.events SET message_id = 'somebody else' WHERE message_id = 'b'");
+        var next = await StartedAsync();
+        Assert.Equal(ReceiptState.Lost, (await next.VerifyAsync(new Dictionary<string, string> { ["db"] = receipt }, CancellationToken.None))["db"]);
+    }
+
+    /// <summary>A restore that took a stream's first messages took its receipt as well: Lost, the audit says so, and its next call is refused.</summary>
+    [Fact]
+    public async Task A_stream_whose_first_messages_a_restore_took_is_lost()
+    {
+        if (Skip()) return;
+        var sink = await StartedAsync();
+        await SendAsync(sink, Msg("a"));
+        var backup = await BackupAsync(_schema);
+        await SendAsync(sink, Msg("n1", "new"));
+        var receipt = sink.ReceiptOf("new")!;
+        await RestoreAsync(_schema, backup);
+        var next = await StartedAsync();
+        Assert.Equal(ReceiptState.Lost, (await next.VerifyAsync(new Dictionary<string, string> { ["new"] = receipt }, CancellationToken.None))["new"]);
+        Assert.Contains("no receipt of it any more", (await sink.AuditAsync(["new", "db"], CancellationToken.None))["new"], StringComparison.Ordinal);
+        await Assert.ThrowsAsync<IOException>(async () => await sink.SendAsync([Msg("n2", "new")], CancellationToken.None)); // it failed for good
+        var third = await StartedAsync(); // a sink that had acknowledged nothing of it would not know: the receipt shown at its start tells it
+        Assert.Equal(ReceiptState.Lost, (await third.VerifyAsync(new Dictionary<string, string> { ["new"] = receipt }, CancellationToken.None))["new"]);
+    }
+
+    /// <summary>A partitioned events table cannot have a unique index on message_id alone (Postgres wants the partition key in it): refused at the start.</summary>
+    [Fact]
+    public async Task A_partitioned_events_table_is_refused()
+    {
+        if (Skip()) return;
+        await ExecAsync($"""
+            CREATE SCHEMA {_schema};
+            CREATE TABLE {_schema}.events (seq bigint GENERATED ALWAYS AS IDENTITY, message_id text NOT NULL, stream text, database text, position bytea, destination text NOT NULL,
+                key text NOT NULL, content_type text, headers jsonb, payload bytea NOT NULL, stored_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (seq, stored_at), UNIQUE (message_id, stored_at))
+                PARTITION BY RANGE (stored_at);
+            CREATE TABLE {_schema}.events_all PARTITION OF {_schema}.events DEFAULT;
+            """);
+        var e = await Assert.ThrowsAsync<InvalidOperationException>(() => Sink().StartAsync(CancellationToken.None));
+        Assert.Contains("unique index on (message_id) alone", e.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The limit of the receipts, measured: a restore of a backup older than the safe position. Nothing is due for release, so no audit runs; the stream's
+    /// next call is refused (its receipt is behind) and the sink fails; the next run is told Lost and goes back to its safe position, which is past rows 4
+    /// and 5 already: they are not published again, and no gap is recorded; the log's critical line is all. (Lost does not say how far back the destination went: a gap in the seam, reported. The engine treats Lost the same
+    /// for every sink.)
+    /// </summary>
+    [Fact]
+    public async Task A_backup_older_than_the_safe_position_is_noticed_but_what_it_lost_before_it_is_not_published_again()
+    {
+        if (Skip()) return;
+        var db = await TestServer.CreateDatabaseAsync("CREATE TABLE dbo.t (id int NOT NULL PRIMARY KEY, v int NOT NULL);", "t");
+        var gaps = new GapRecorder();
+        try
+        {
+            var store = new LogMiner.Pipeline.MemoryCheckpointStore();
+            async Task<(LogMiner.SqlServer.CaptureEngine Engine, PostgresSink Sink)> RunAsync()
+            {
+                var sink = Sink();
+                var engine = new LogMiner.SqlServer.CaptureEngine(new LogMiner.SqlServer.CaptureOptions
+                {
+                    ConnectionString = TestServer.ConnectionString(), DatabaseFilter = n => n == db, Workers = 1, CheckpointInterval = TimeSpan.FromMilliseconds(50), ReleaseInterval = TimeSpan.FromSeconds(2),
+                    Settings = new LogMiner.Capture.CaptureSettings { StartPosition = LogMiner.Capture.StartPosition.Latest }, SweepInterval = TimeSpan.FromSeconds(1), HoldCheckInterval = TimeSpan.FromHours(1),
+                    Gaps = gaps,
+                }, new LogMiner.SqlServer.DmvPollSignal(TestServer.ConnectionString(), TimeSpan.FromMilliseconds(5)), new EventEncoder(new EncoderOptions { ServerName = "it" }), sink, store);
+                await engine.StartAsync(CancellationToken.None);
+                for (var i = 0; i < 400 && engine.Captures.Any(c => !c.Live || c.HoldingForBaseline); i++) await Task.Delay(20);
+                return (engine, sink);
+            }
+            async Task<List<int>> IdsAsync() => (await RowsAsync()).Select(r => System.Text.Json.JsonDocument.Parse(r.Payload).RootElement.GetProperty("after").GetProperty("id").GetInt32()).ToList();
+            async Task InsertAsync(int id)
+            {
+                await TestServer.ExecAsync($"INSERT dbo.t VALUES ({id}, {id});", db);
+                for (var i = 0; i < 400 && !(await IdsAsync()).Contains(id); i++) await Task.Delay(20);
+            }
+            var (engine, sink) = await RunAsync();
+            for (var id = 1; id <= 3; id++) { await InsertAsync(id); await Task.Delay(2500); }
+            var backup = await BackupAsync(_schema);
+            await InsertAsync(4);
+            await InsertAsync(5);
+            await Task.Delay(7000); // several looks: the safe position passes rows 4 and 5, and the log behind them is released
+            var safe = (await store.LoadAsync(db, CancellationToken.None))!.Safe!;
+            Assert.True(safe.CommitLsn >= engine.Captures.Single().AcknowledgedCommit, "the safe position is not behind row 5 yet");
+            await RestoreAsync(_schema, backup, identityAhead: 30);
+            await TestServer.ExecAsync("INSERT dbo.t VALUES (6, 6);", db); // its call is refused: the stream's receipt is behind
+            for (var i = 0; i < 200 && !sink.Health.Failed; i++) await Task.Delay(50);
+            Assert.Contains("went back", sink.Health.LastError, StringComparison.Ordinal);
+            Assert.Equal([1, 2, 3], await IdsAsync()); // nothing on top
+            await engine.DisposeAsync();
+            await sink.DisposeAsync();
+            (engine, sink) = await RunAsync();
+            for (var i = 0; i < 400 && !(await IdsAsync()).Contains(6); i++) await Task.Delay(20);
+            await Task.Delay(1000);
+            Assert.Equal([1, 2, 3, 6], await IdsAsync()); // 4 and 5 are not published again
+            Assert.Empty(gaps.Recorded); // and no gap says so
+            await engine.DisposeAsync();
+            await sink.DisposeAsync();
+        }
+        finally { await TestServer.DropDatabaseAsync(db); }
+    }
+
+    private sealed class GapRecorder : LogMiner.Capture.IGapLog
+    {
+        public System.Collections.Concurrent.ConcurrentQueue<LogMiner.Capture.CaptureGap> Recorded { get; } = new();
+        public Task RecordAsync(LogMiner.Capture.CaptureGap gap, bool resync, CancellationToken ct) { Recorded.Enqueue(gap); return Task.CompletedTask; }
     }
 
     /// <summary>Tables made by somebody else are used as they are, or refused with what is wrong; never changed.</summary>

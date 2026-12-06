@@ -196,6 +196,31 @@ public sealed class PostgresServiceTests(ITestOutputHelper output) : IAsyncLifet
         Assert.Equal(0, await GapsAsync());
     }
 
+    /// <summary>Postgres settings that cannot work end the service at the start with exit code 2, and the log names the setting; Postgres is not asked.</summary>
+    [Fact]
+    public async Task Postgres_settings_that_cannot_work_stop_the_service_with_exit_code_2()
+    {
+        if (TestPostgres.ConnectionString is null) { output.WriteLine(TestPostgres.Unset); return; }
+        var info = new ProcessStartInfo(Executables.Service) { UseShellExecute = false, RedirectStandardError = true, RedirectStandardOutput = true, CreateNoWindow = true, WorkingDirectory = _dir };
+        foreach (var (k, v) in new[]
+        {
+            ("ServerName", "pgsvc-" + _tag), ("ConnectionString", TestServer.ConnectionString()), ("Databases__0", $"lm_it_pgsvc_{_tag}_*"), ("State__Database", State), ("SelfTest", "Off"),
+            ("Sink__Type", "postgres"), ("Sink__Postgres__Port", "5432"), ("Sink__Postgres__Password", "Pa55-not-logged"),
+        }) info.Environment["LogMiner__" + k] = v;
+        using var p = Process.Start(info)!;
+        var said = new StringBuilder();
+        p.OutputDataReceived += (_, e) => { lock (said) said.AppendLine(e.Data); };
+        p.ErrorDataReceived += (_, e) => { lock (said) said.AppendLine(e.Data); };
+        p.BeginOutputReadLine(); p.BeginErrorReadLine();
+        using var within = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        await p.WaitForExitAsync(within.Token);
+        string log;
+        lock (said) log = said.ToString();
+        Assert.Equal(2, p.ExitCode);
+        Assert.Contains("configuration: LogMiner__Sink__Postgres__Host is not set", log, StringComparison.Ordinal);
+        Assert.DoesNotContain("Pa55", log, StringComparison.Ordinal);
+    }
+
     public async Task DisposeAsync()
     {
         Dispose();

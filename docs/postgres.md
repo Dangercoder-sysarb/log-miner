@@ -104,7 +104,8 @@ with the rows, so they go back with them, while a consumer's deletes only touch 
 
 - **Every call** checks, before it commits, that the receipts of its streams (also of streams it has heartbeats of only: a position may move behind
   a heartbeat) are not behind what this sink knew was acknowledged, and that every number it got is above the highest one acknowledged before.
-  **The audit** that the miner asks before it releases log checks the same for the databases it is about to release. When the destination went
+  **The audit** that the miner asks before it releases log checks the same for the databases it is about to release (a quiet stream, with nothing to
+  release, is checked by its next call or at the next start). When the destination went
   back, the sink fails for good (the service starts the run again), stores nothing more, and nothing is released: newer rows would otherwise come
   before the repetition of the lost ones.
 - **At every start** the miner shows the sink the receipts it saved with its positions: one whose stream the destination has behind it is `Lost`, and
@@ -117,8 +118,10 @@ with the rows, so they go back with them, while a consumer's deletes only touch 
   (`SELECT setval(pg_get_serial_sequence('logminer.events', 'seq'), <the highest>)`), once nothing is lost. Newer rows never get numbers below older
   ones; rows deleted by hand are deleted, as a consumer's are.
 - **Only what is within `ReleaseIntervalMs` comes again.** The miner goes back to its safe position. A backup older than that lost rows whose log
-  SQL Server no longer has: the log says `does not have what it acknowledged; publishing again from ...`, and those databases need a historical load.
-  A standby's loss is its replication lag: keep `ReleaseIntervalMs` well above it.
+  SQL Server no longer has: they are not published again and no gap is recorded; the log's critical line `does not have what it acknowledged;
+  publishing again from ...` is all, and those databases need a historical load (*measured*:
+  `A_backup_older_than_the_safe_position_is_noticed_but_what_it_lost_before_it_is_not_published_again`). A receipt says that the destination went back,
+  not how far: that is the sink contract's, and the same for every sink. A standby's loss is its replication lag: keep `ReleaseIntervalMs` well above it.
 - What a consumer deleted (any rows, also the newest of a stream, also all of them, `TRUNCATE`) is not a loss: the receipts are not behind, and the
   receipt's state is `Unknown`.
 
@@ -171,11 +174,14 @@ alone, so the sink refuses such a table at the start.
 ## What was tested, and what was not
 
 - *Tested* against Postgres 17.12 (`PostgresSinkTests`, `PostgresServiceTests`; `LOGMINER_PG_CS`, `LOGMINER_PG_RESTART`): order per key with calls
-  of 16 keys in parallel; each message once, also after sessions are killed at random moments (a property); a call killed in the middle of its insert
+  of 16 keys in parallel; a call larger than one statement (12,000 rows, and 75 MiB of payload); each message once, also after sessions are killed at
+  random moments (a property); a call killed in the middle of its insert
   and at its `COMMIT` leaves nothing and is acknowledged only after its commit; Postgres restarted under the sink and under the service; durable
   commits refused and allowed, also when a role's default changes; a `COMMIT` whose outcome is unknown (a synchronous standby that never answers,
   and the session killed); the receipts: consumers' deletes, `TRUNCATE`, a schema created again, an older
-  backup put back (with the identity as it was and 30 ahead), an identity reset by hand; heartbeats; the lone surrogate; tables it cannot rely on; with
+  backup put back (with the identity as it was and 30 ahead), a stream whose first messages a restore took, another message under a receipt's number,
+  an identity reset by hand; heartbeats; the lone surrogate; tables it cannot rely on, a partitioned `events` table among them; settings that cannot
+  work stop the service with exit code 2; with
   the real engine, an older backup put back while the miner runs is noticed, nothing is released, and the next run publishes it again
   (`What_an_older_backup_lost_is_published_again`), and the service does it by itself.
 - *Measured*: the identity after a crash (above); after a restart of Postgres with eight idle pooled connections, one call failed, also when the
@@ -186,6 +192,7 @@ alone, so the sink refuses such a table at the start.
   destination's row not checked. The two that survive: no check that the identity follows the call's order (Postgres numbered every row in order in
   every test: the check guards that it goes on doing so) and the pool not cleared (above).
 - *Not tested*: `fsync = off` (the same check as `synchronous_commit`, but it needs the server's setting changed); TLS (`SslMode`, certificates); a
-  physical restore or a promoted standby (a restore is played by putting back a copy of the tables, with the identity as a crash leaves it); a
-  partitioned `events` table (refused by the same check as a missing unique index, which is tested); `PartitionKey` `Table` or `RowKey` (several keys
-  of one stream at a time); a role with only the rights listed above (the tests' roles own their schema); throughput with 1,200 databases.
+  physical restore or a promoted standby (a restore is played by putting back a copy of the tables, with the identity as a crash leaves it);
+  `PartitionKey` `Table` or `RowKey` (several keys of one stream at a time); a role with only the rights listed above (the tests' roles own their
+  schema); the spool in front of the sink; another destination through the engine (its recorded gap); payloads near `MaxPayloadBytes` (25 MiB were);
+  the container image; throughput with 1,200 databases.
