@@ -205,6 +205,12 @@ public sealed class DatabaseCapture
     public long SkippedForeignRecords { get; private set; }
     public DateTime? LastCommitTime { get; private set; }
     public DateTimeOffset LastPublishedAt { get; private set; }
+    private PublishedBatch? _published; // one reference: read from other threads at any time
+    /// <summary>How long after its newest commit the newest acknowledged batch of changes was acknowledged (never below zero; null: none yet).</summary>
+    public TimeSpan? PublishLag => _published?.Lag;
+    /// <summary>When that batch was acknowledged.</summary>
+    public DateTimeOffset? PublishLagAt => _published?.At;
+    private sealed record PublishedBatch(TimeSpan Lag, DateTimeOffset At);
     /// <summary>When this capture began (a database that has not sent a heartbeat for a while since is stale).</summary>
     public DateTimeOffset Started { get; } = DateTimeOffset.UtcNow;
     /// <summary>Heartbeats the destination acknowledged (none of them is an event).</summary>
@@ -239,7 +245,44 @@ public sealed class DatabaseCapture
 
     /// <summary>Since the last heartbeat that was tried, so that a destination that refuses them is not asked at every pump. Caller holds _gate.</summary>
     private bool IntervalPassed(CaptureSettings settings) => _heartbeatTried is not { } tried || settings.Time.GetElapsedTime(tried) >= settings.HeartbeatInterval;
-    public Lsn ReleasedThrough { get; internal set; }
+
+    private Lsn _releasedThrough;
+    /// <summary>The newest transaction released (sp_repldone); what waited up to it does not wait any more.</summary>
+    public Lsn ReleasedThrough
+    {
+        get => _releasedThrough;
+        internal set
+        {
+            lock (_gate)
+            {
+                _releasedThrough = value;
+                _unreleased.RemoveAll(u => u.Commit <= value);
+            }
+        }
+    }
+
+    internal const int MaxUnreleased = 64;
+    /// <summary>
+    /// What became releasable (acknowledged, durable, behind the bookmark) and is not released yet, with when it became so (the coordinator's clock, which
+    /// only goes forward): the release lag is measured from the first. At most <see cref="MaxUnreleased"/>: when more wait, the newest takes the place of the
+    /// last and keeps its time, so the first is never forgotten and the lag is never shorter than it is.
+    /// </summary>
+    private readonly List<(Lsn Commit, DateTimeOffset Since)> _unreleased = [];
+
+    /// <summary>How long the oldest of what is releasable and not released has waited (null: nothing waits). Normally up to about two release intervals
+    /// (one look makes a position safe, the next releases what lies behind it); longer while releasing is withheld or fails.</summary>
+    public TimeSpan? ReleaseLag(DateTimeOffset now)
+    {
+        lock (_gate) return Superseded || _unreleased.Count == 0 ? null : now - _unreleased[0].Since;
+    }
+
+    /// <summary>Caller holds _gate.</summary>
+    private void WaitsForRelease(Lsn commit, DateTimeOffset now)
+    {
+        if (commit <= _releasedThrough || (_unreleased.Count > 0 && _unreleased[^1].Commit >= commit)) return;
+        if (_unreleased.Count < MaxUnreleased) _unreleased.Add((commit, now));
+        else _unreleased[^1] = (commit, _unreleased[^1].Since);
+    }
     public DateTimeOffset ReleasedAt { get; internal set; }
     /// <summary>After a release that failed.</summary>
     internal DateTimeOffset ReleaseRetryAt { get; set; }
@@ -405,8 +448,12 @@ public sealed class DatabaseCapture
         }
     }
 
-    public void MarkDurable(Checkpoint cp)
+    /// <param name="cp">The checkpoint that is durable now.</param>
+    /// <param name="at">When (the coordinator's clock, by default): what it makes releasable waits from then.</param>
+    public void MarkDurable(Checkpoint cp, DateTimeOffset? at = null)
     {
+        ArgumentNullException.ThrowIfNull(cp);
+        var now = at ?? CheckpointCoordinator.Now;
         lock (_gate)
         {
             if (_durable is null && _baseline is not null)
@@ -415,7 +462,11 @@ public sealed class DatabaseCapture
                 _safe ??= new SafePosition(cp.RestartLsn, cp.LastCommitLsn, cp.LastBeginLsn, cp.Held); // nothing was published before it
             }
             // the previous position may be released now; the newest transaction stays, as the bookmark, unless a full release was asked for
-            if (_durable is { } old && !old.LastCommitLsn.IsZero && old.LastCommitLsn < cp.LastCommitLsn) _releasable = (old.LastBeginLsn, old.LastCommitLsn);
+            if (_durable is { } old && !old.LastCommitLsn.IsZero && old.LastCommitLsn < cp.LastCommitLsn)
+            {
+                _releasable = (old.LastBeginLsn, old.LastCommitLsn);
+                WaitsForRelease(old.LastCommitLsn, now);
+            }
             if (cp.LastCommitLsn > _ackedCommit)
             {
                 // the stream faulted and rewound to the previous checkpoint while this one was being saved: what it claims was acknowledged
@@ -425,6 +476,7 @@ public sealed class DatabaseCapture
             if (!cp.Held && !_fullRelease.IsZero && _fullRelease == cp.LastCommitLsn)
             {
                 _releasable = (cp.LastBeginLsn, cp.LastCommitLsn);
+                WaitsForRelease(cp.LastCommitLsn, now);
                 if (_ackedCommit == cp.LastCommitLsn) _held = false;
             }
             _durable = cp;
@@ -886,6 +938,13 @@ public sealed class DatabaseCapture
             Totals?.Published(events.Length);
             LastCommitTime = events[^1].CommitTime ?? LastCommitTime;
             LastPublishedAt = DateTimeOffset.UtcNow;
+            if (events[^1].CommitTime is { Kind: DateTimeKind.Utc } committed) // rows of a load have none
+            {
+                // the server's clock against this host's: below zero is a clock that runs behind, not a change acknowledged before it was made
+                var lag = LastPublishedAt - new DateTimeOffset(committed);
+                _published = new PublishedBatch(lag < TimeSpan.Zero ? TimeSpan.Zero : lag, LastPublishedAt);
+                settings.OnPublished?.Invoke(_published.Lag);
+            }
         }
         TransactionsPublished += batch.Count(r => r.Events.Count > 0);
         if (batch.Any(r => r.IsSnapshot)) Interlocked.Increment(ref _loadsAcknowledged); // before the load counts as ended

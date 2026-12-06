@@ -34,6 +34,8 @@ public sealed class CaptureOptions
     public int MaxHeldLogMb { get; init; } = 64;
     /// <summary>How often the held log's size and the bookmarks (someone else releasing the log) are checked.</summary>
     public TimeSpan HoldCheckInterval { get; init; } = TimeSpan.FromSeconds(60);
+    /// <summary>Where the hold check's reading of every database's log goes (who holds how much, how full, the last log backup); null: nowhere.</summary>
+    public LogHolds? LogHolds { get; init; }
     /// <summary>A statement run in every captured database once per <see cref="HeartbeatActionInterval"/> (Debezium's heartbeat.action.query); null: none.</summary>
     public string? HeartbeatActionQuery { get; init; }
     public TimeSpan HeartbeatActionInterval { get; init; }
@@ -368,16 +370,10 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
     {
         await using var conn = new SqlConnection(options.ConnectionString);
         await conn.OpenAsync(ct);
-        var large = new List<(int Id, Lsn Min)>();
-        await using (var cmd = new SqlCommand("""
-            SELECT d.database_id, s.log_min_lsn FROM sys.databases d CROSS APPLY sys.dm_db_log_stats(d.database_id) s
-            WHERE d.log_reuse_wait = 6 AND d.state = 0 AND s.active_log_size_mb > @mb AND s.log_min_lsn IS NOT NULL
-            """, conn) { CommandTimeout = 60 })
-        {
-            cmd.Parameters.AddWithValue("@mb", options.MaxHeldLogMb);
-            await using var r = await cmd.ExecuteReaderAsync(ct);
-            while (await r.ReadAsync(ct)) large.Add((r.GetInt32(0), Lsn.Parse(r.GetString(1))));
-        }
+        // one statement for every database's log: the metrics' sample, and the bookmarks that hold more than they may
+        var logs = await LogHolds.QueryAsync(conn, ct);
+        options.LogHolds?.Sample(logs, DateTimeOffset.UtcNow);
+        var large = logs.Where(l => l.Wait == 6 && l.ActiveMb > options.MaxHeldLogMb && l.Min is not null).Select(l => (Id: l.DatabaseId, Min: l.Min!.Value)).ToList();
         foreach (var (id, min) in large)
         {
             if (!options.ReleaseLog || !_captures.TryGetValue(id, out var c)) continue;

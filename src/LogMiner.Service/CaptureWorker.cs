@@ -71,6 +71,7 @@ public sealed class CaptureWorker(IOptions<LogMinerSettings> settings, IConfigur
             catch (Exception ex)
             {
                 (Phase, _why) = (WorkerPhase.Retrying, ex.Message);
+                metrics.RunFailed();
                 if (System.Diagnostics.Stopwatch.GetElapsedTime(started) > TimeSpan.FromMinutes(1)) delay = TimeSpan.FromSeconds(1);
                 log.LogCritical(ex, "capture stopped ({Why}); starting over from the last saved position in {Delay} s (SQL Server keeps the log meanwhile)", ex.Message, delay.TotalSeconds);
             }
@@ -160,6 +161,8 @@ public sealed class CaptureWorker(IOptions<LogMinerSettings> settings, IConfigur
     void ISourceHost.Standby() => Phase = WorkerPhase.Standby;
 
     void ISourceHost.Starting(string why) => (Phase, _why) = (WorkerPhase.Starting, why);
+
+    void ISourceHost.Published(TimeSpan lag) => metrics.Published(lag);
 
     /// <summary>Ends the run, in bounded time. False: a part of it is still there.</summary>
     private async Task<bool> TearDownAsync()

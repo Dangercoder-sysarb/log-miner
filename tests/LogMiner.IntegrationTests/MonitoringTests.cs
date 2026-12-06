@@ -1,4 +1,5 @@
 using System.Globalization;
+using Microsoft.Data.SqlClient;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -19,6 +20,14 @@ public sealed class MonitoringTests(ITestOutputHelper output)
         metrics.Split('\n').FirstOrDefault(l => l.StartsWith(name + labels + " ", StringComparison.Ordinal)) is { } line
             ? double.Parse(line[(name.Length + labels.Length + 1)..], CultureInfo.InvariantCulture) : null;
 
+    /// <summary>The sum of a metric's values over its label sets (null: it has none).</summary>
+    internal static double? Sum(string metrics, string name)
+    {
+        var values = metrics.Split('\n').Where(l => l.StartsWith(name + "{", StringComparison.Ordinal) || l.StartsWith(name + " ", StringComparison.Ordinal))
+            .Select(l => double.Parse(l[(l.LastIndexOf(' ') + 1)..], CultureInfo.InvariantCulture)).ToList();
+        return values.Count == 0 ? null : values.Sum();
+    }
+
     /// <summary>Until /metrics says what <paramref name="holds"/> asks for, keeping the service running meanwhile.</summary>
     private static async Task<string> UntilMetricsAsync(ServiceRig rig, int port, Func<string, bool> holds, string what, int seconds = 60)
     {
@@ -37,6 +46,96 @@ public sealed class MonitoringTests(ITestOutputHelper output)
         Assert.Fail($"{what}: not in /metrics after {seconds} s\n{body}\n{rig.Tail()}");
         return body;
     }
+
+    private const double Megabyte = 1024 * 1024;
+
+    /// <summary>
+    /// Log held by REPLICATION, in size and for how long, on the active instance and on a standby whose active instance is stuck (here: gone, and its lease
+    /// held by the test): nobody reads, so the log of a database in SIMPLE recovery keeps everything since its oldest unreleased transaction, and the standby,
+    /// sampling the same DMV, says so. Once it takes over and releases, the log is held no more. The FULL database's last log backup has an age that a log
+    /// backup resets.
+    /// </summary>
+    [Fact]
+    public async Task Log_held_by_replication_shows_in_size_and_age_also_on_a_standby()
+    {
+        await using var rig = new ServiceRig(ThrowawayLab.RequireNats(), "lh");
+        var (port, other) = (ServiceRig.FreePort(), ServiceRig.FreePort());
+        await rig.CreateStateAsync();
+        var simple = await rig.CreateDatabaseAsync(Scenario.Ddl + " CREATE TABLE dbo.wide (id int NOT NULL PRIMARY KEY, pad char(4000) NOT NULL);", "t", "tick", "wide");
+        await TestServer.ExecAsync($"ALTER DATABASE [{simple}] SET RECOVERY SIMPLE;");
+        var full = await rig.CreateDatabaseAsync(Scenario.Ddl, "t", "tick"); // FULL, a full backup, never a log backup
+        rig.StartNats();
+        (string, string)[] probes = [("HealthAddress", "127.0.0.1"), ("HoldCheckIntervalSeconds", "1"), ("MaxHeldLogMb", "1")];
+        rig.StartService([("HealthPort", port.ToString(CultureInfo.InvariantCulture)), .. probes]);
+        string Reason(string reason) => $"{{reason=\"{reason}\"}}";
+
+        // the active instance: both databases' logs by what they wait on, the age of the FULL one's last log backup (as old as the database), the release lag
+        var active = await UntilMetricsAsync(rig, port, m => Metric(m, "logminer_active") == 1 && Sum(m, "logminer_log_wait_databases") == 2 && Metric(m, "logminer_release_lag_max_seconds") is not null,
+            "the log of both databases in the active instance's /metrics");
+        for (var i = 1; i <= 20; i++) await Scenario.InsertAsync(simple, i);
+        await rig.UntilStoredAsync(m => Scenario.Has(m, simple, 20), "the rows");
+        active = await UntilMetricsAsync(rig, port, m => Metric(m, "logminer_publish_lag_max_seconds") is not null && m.Contains("logminer_publish_lag_seconds_count ", StringComparison.Ordinal), "the publish lag");
+        // the FULL database's last backup (its full backup when it was made: that counts, measured) gets older
+        active = await UntilMetricsAsync(rig, port, m => Metric(m, "logminer_log_backup_age_max_seconds") >= 5, "the last log backup gets older");
+        var backupAge = Metric(active, "logminer_log_backup_age_max_seconds");
+        output.WriteLine($"active: {Reasons(active)}; last log backup {backupAge} s ago; release lag {Metric(active, "logminer_release_lag_max_seconds")} s; publish lag {Metric(active, "logminer_publish_lag_max_seconds")} s, " +
+                         $"{Metric(active, "logminer_publish_lag_seconds_count")} batches, sum {Metric(active, "logminer_publish_lag_seconds_sum")} s; lease acquired {Metric(active, "logminer_lease_acquired_timestamp_seconds")}");
+        Assert.InRange(backupAge ?? -1, 0, 3600);
+        Assert.InRange(Metric(active, "logminer_release_lag_max_seconds") ?? -1, 0, 30);
+        Assert.InRange(Metric(active, "logminer_publish_lag_max_seconds") ?? -1, 0, 60);
+        Assert.NotNull(Metric(active, "logminer_lease_acquired_timestamp_seconds"));
+        await TestServer.ExecAsync($"BACKUP LOG [{full}] TO DISK = 'NUL';");
+        active = await UntilMetricsAsync(rig, port, m => Metric(m, "logminer_log_backup_age_max_seconds") < 3, "a log backup makes the age young again");
+        output.WriteLine($"after a log backup of {full}: {Metric(active, "logminer_log_backup_age_max_seconds")} s");
+
+        // stuck: the active instance is gone and its lease held. The standby says what the log looks like
+        rig.StopService();
+        await using var lease = new SqlConnection(TestServer.ConnectionString(rig.State) + ";Pooling=false");
+        await lease.OpenAsync();
+        await using (var take = new SqlCommand("DECLARE @r int; EXEC @r = sp_getapplock @Resource = @res, @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 15000; SELECT @r;", lease))
+        {
+            take.Parameters.AddWithValue("@res", $"logminer:{rig.ServerName}");
+            Assert.True(Convert.ToInt32(await take.ExecuteScalarAsync(), CultureInfo.InvariantCulture) >= 0, "the test could not take the lease");
+        }
+        rig.StartStandby(("HealthPort", other.ToString(CultureInfo.InvariantCulture)));
+        var standby = await UntilMetricsAsync(rig, other, m => Metric(m, "logminer_standby") == 1 && Sum(m, "logminer_log_wait_databases") == 2, "the standby samples the log");
+        Assert.Null(Metric(standby, "logminer_release_lag_max_seconds")); // nothing of an engine
+        Assert.Null(Metric(standby, "logminer_databases"));
+        // nobody reads: captured changes (2 MB of row images in 25 transactions) hold the log by REPLICATION
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await TestServer.ExecAsync("DECLARE @i int = 0, @j int; WHILE @i < 500 BEGIN BEGIN TRAN; SET @j = 0; WHILE @j < 20 BEGIN INSERT dbo.wide (id, pad) VALUES (@i + @j, 'x'); SET @j += 1; END; COMMIT; SET @i += 20; END; " +
+                                   "INSERT dbo.t (id, v, n) VALUES (1599, N'after', 1599);", simple);
+        standby = await UntilMetricsAsync(rig, other, m => Metric(m, "logminer_log_replication_held_max_bytes") > Megabyte && Metric(m, "logminer_log_held_over_limit_max_seconds") >= 5,
+            "more than MaxHeldLogMb held by REPLICATION, for 5 s and more, in the standby's /metrics", 90);
+        output.WriteLine($"standby, {sw.Elapsed.TotalSeconds:F0} s after the writes: {Reasons(standby)}; REPLICATION holds {Metric(standby, "logminer_log_replication_held_bytes") / Megabyte:F1} MB, " +
+                         $"the most {Metric(standby, "logminer_log_replication_held_max_bytes") / Megabyte:F1} MB, over the limit for {Metric(standby, "logminer_log_held_over_limit_max_seconds")} s; " +
+                         $"the fullest log {Metric(standby, "logminer_log_used_max_ratio"):P0}");
+        Assert.True(Metric(standby, "logminer_log_wait_databases", Reason("replication")) >= 1, Reasons(standby));
+
+        // the lease is free: the standby takes over, publishes and releases, and a checkpoint truncates what was held
+        await lease.CloseAsync();
+        await UntilMetricsAsync(rig, other, m => Metric(m, "logminer_active") == 1, "the standby takes over");
+        await rig.UntilStoredAsync(m => Scenario.Has(m, simple, 1599), "the rows written while nobody read", 120);
+        sw.Restart();
+        for (var i = 0; i < 120; i++)
+        {
+            // the bookmarks move on, what lies behind them is released, and a checkpoint (a log backup) truncates it. (Without a captured change a quiet
+            // database's bookmark kept 3 MB here for the minute this was tried: it is released only once the log begins in its VLF)
+            await TestServer.ExecAsync("INSERT dbo.tick DEFAULT VALUES; CHECKPOINT;", simple);
+            await TestServer.ExecAsync($"INSERT dbo.tick DEFAULT VALUES; BACKUP LOG [{full}] TO DISK = 'NUL';", full);
+            var now = (await GetAsync(other, "/metrics")).Body;
+            if (Metric(now, "logminer_log_held_over_limit_max_seconds") == 0 && Metric(now, "logminer_log_replication_held_max_bytes") < Megabyte)
+            {
+                output.WriteLine($"released and truncated {sw.Elapsed.TotalSeconds:F1} s after the takeover: {Reasons(now)}; REPLICATION holds {Metric(now, "logminer_log_replication_held_max_bytes") / Megabyte:F2} MB at most");
+                return;
+            }
+            await Task.Delay(500);
+        }
+        Assert.Fail($"the log is still held after the takeover\n{(await GetAsync(other, "/metrics")).Body}\n{rig.StandbyOutput}");
+    }
+
+    private static string Reasons(string metrics) => string.Join(", ", new[] { "replication", "log_backup", "active_transaction", "other", "nothing" }
+        .Select(r => $"{r} {Metric(metrics, "logminer_log_wait_databases", $"{{reason=\"{r}\"}}")}"));
 
     /// <summary>
     /// A database reverted to a snapshot while the service runs: a new recovery fork, so its saved position is of another incarnation, and the engine

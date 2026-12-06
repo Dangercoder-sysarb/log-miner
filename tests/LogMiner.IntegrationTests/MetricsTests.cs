@@ -2,6 +2,7 @@ using System.Diagnostics.Metrics;
 using LogMiner.Hosting;
 using LogMiner.Service;
 using LogMiner.Sinks;
+using LogMiner.SqlServer;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
@@ -34,26 +35,22 @@ public sealed class MetricsTests
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
-    /// <summary>The source metrics of the SQL Server source, as it reports them.</summary>
+    /// <summary>The log as a sample of the SQL Server source has it: three databases, two held by REPLICATION, one waiting for a log backup.</summary>
+    private static LogHoldSample Log() => new(T, 3, new Dictionary<string, int> { ["replication"] = 2, ["log_backup"] = 1, ["active_transaction"] = 0, ["other"] = 0, ["nothing"] = 0 },
+        96.5, "tenant_a", 80, "tenant_b", 0.625, "tenant_b", 7200, "tenant_a", TimeSpan.FromMinutes(25));
+
+    /// <summary>The SQL Server source's metrics, by its own code: the engine's numbers and the log's.</summary>
     private static List<SourceMetric> SqlServerMetrics() =>
-    [
-        new("databases_not_opened", MetricType.Gauge, "included databases that cannot be opened and are not captured", 1, MetricPlace.Streams),
-        new("databases_with_untracked_tables", MetricType.Gauge, "captured databases with tables that are not CDC-enabled", 1, MetricPlace.Streams),
-        new("foreign_releases", MetricType.Gauge, "databases whose log somebody else releases", 0, MetricPlace.Publishing),
-        new("release_blocked", MetricType.Gauge, "1 while no log is released because the destination does not have what it acknowledged", 0, MetricPlace.Publishing),
-        new("doorbell_pushing", MetricType.Gauge, "1 while SQL Server pushes log flushes (0: polling, higher latency)", 1),
-        new("doorbell_flushes_total", MetricType.Counter, "pushed log flushes", 42),
-        new("doorbell_found_by_audit_total", MetricType.Counter, "log writes the audit found before the push", 3),
-        new("early_reads_total", MetricType.Counter, "reads repeated because a pushed block was not on disk yet", 9),
-    ];
+        SqlServerSource.Metrics(new SqlServerSource.EngineNumbers(1, 1, 0, false, true, 42, 3, 9, TimeSpan.FromSeconds(12.5), T.AddHours(-1)), Log());
 
     /// <summary>Three databases (one faulted, one that published nothing yet), heartbeats with failures, a healthy sink with messages in flight.</summary>
     private static SourceStatus Busy() => new(
         [
             new StreamStatus("tenant_a", StreamState.Running, EventsPublished: 7, LastPublishedAt: T, Gaps: 1, OpenTransactions: 2, HeartbeatsSent: 5, HeartbeatFailures: 1,
-                LastHeartbeatAt: T.AddSeconds(1.25)),
+                LastHeartbeatAt: T.AddSeconds(1.25), PublishLag: TimeSpan.FromSeconds(0.75), PublishLagAt: DateTimeOffset.UtcNow),
+            // its newest batch is too old to count for the publish lag
             new StreamStatus("tenant_b", StreamState.Faulted, "IOException: boom", T.AddSeconds(30), EventsPublished: 3, LastPublishedAt: T.AddMinutes(-1), HeartbeatsSent: 2,
-                LastHeartbeatAt: T.AddMinutes(-4), HeartbeatStale: true),
+                LastHeartbeatAt: T.AddMinutes(-4), HeartbeatStale: true, PublishLag: TimeSpan.FromSeconds(99), PublishLagAt: DateTimeOffset.UtcNow - LogMinerMetrics.Recently - TimeSpan.FromSeconds(1)),
             new StreamStatus("tenant_c", StreamState.Idle),
         ],
         SqlServerMetrics(),
@@ -129,6 +126,40 @@ public sealed class MetricsTests
         # HELP logminer_early_reads_total reads repeated because a pushed block was not on disk yet
         # TYPE logminer_early_reads_total counter
         logminer_early_reads_total 9
+        # HELP logminer_log_replication_held_bytes active log of the included databases whose log waits on REPLICATION, together (the bookmark makes that the usual reason; the size tells)
+        # TYPE logminer_log_replication_held_bytes gauge
+        logminer_log_replication_held_bytes 101187584
+        # HELP logminer_log_replication_held_max_bytes the most active log one included database has while its log waits on REPLICATION
+        # TYPE logminer_log_replication_held_max_bytes gauge
+        logminer_log_replication_held_max_bytes 83886080
+        # HELP logminer_log_wait_databases included databases by what their log waits on to be truncated (sys.databases.log_reuse_wait)
+        # TYPE logminer_log_wait_databases gauge
+        logminer_log_wait_databases{reason="replication"} 2
+        logminer_log_wait_databases{reason="log_backup"} 1
+        logminer_log_wait_databases{reason="active_transaction"} 0
+        logminer_log_wait_databases{reason="other"} 0
+        logminer_log_wait_databases{reason="nothing"} 0
+        # HELP logminer_log_used_max_ratio the largest part of its log files an included database's active log fills (of their size now, not of what they may grow to)
+        # TYPE logminer_log_used_max_ratio gauge
+        logminer_log_used_max_ratio 0.625
+        # HELP logminer_log_backup_age_max_seconds since the oldest last log backup of an included database in FULL or BULK_LOGGED recovery (since its creation if it never had one)
+        # TYPE logminer_log_backup_age_max_seconds gauge
+        logminer_log_backup_age_max_seconds 7200
+        # HELP logminer_log_held_over_limit_max_seconds the longest an included database has held more than MaxHeldLogMb of active log waiting on REPLICATION, sampled without a break
+        # TYPE logminer_log_held_over_limit_max_seconds gauge
+        logminer_log_held_over_limit_max_seconds 1500
+        # HELP logminer_release_lag_max_seconds the longest acknowledged and saved log behind a bookmark has waited to be released (normally up to two release intervals)
+        # TYPE logminer_release_lag_max_seconds gauge
+        logminer_release_lag_max_seconds 12.5
+        # HELP logminer_lease_acquired_timestamp_seconds when this instance acquired the lease
+        # TYPE logminer_lease_acquired_timestamp_seconds gauge
+        logminer_lease_acquired_timestamp_seconds 1796548500.25
+        # HELP logminer_runs_failed_total runs that ended with an error and were started again
+        # TYPE logminer_runs_failed_total counter
+        logminer_runs_failed_total 0
+        # HELP logminer_publish_lag_max_seconds the largest publish lag of the databases' newest batches acknowledged in the last 5 minutes: acknowledged minus committed (the server's clock against this host's)
+        # TYPE logminer_publish_lag_max_seconds gauge
+        logminer_publish_lag_max_seconds 0.75
 
         """;
 
@@ -169,6 +200,12 @@ public sealed class MetricsTests
         # HELP logminer_sink_pending_messages messages sent and not acknowledged
         # TYPE logminer_sink_pending_messages gauge
         logminer_sink_pending_messages 0
+        # HELP logminer_runs_failed_total runs that ended with an error and were started again
+        # TYPE logminer_runs_failed_total counter
+        logminer_runs_failed_total 0
+        # HELP logminer_publish_lag_max_seconds the largest publish lag of the databases' newest batches acknowledged in the last 5 minutes: acknowledged minus committed (the server's clock against this host's)
+        # TYPE logminer_publish_lag_max_seconds gauge
+        logminer_publish_lag_max_seconds 0
 
         """;
 
@@ -194,6 +231,9 @@ public sealed class MetricsTests
         # HELP logminer_gaps_total gaps recorded since the process started (see logminer.dbo.gaps)
         # TYPE logminer_gaps_total counter
         logminer_gaps_total 0
+        # HELP logminer_runs_failed_total runs that ended with an error and were started again
+        # TYPE logminer_runs_failed_total counter
+        logminer_runs_failed_total 0
 
         """;
 
@@ -201,6 +241,143 @@ public sealed class MetricsTests
     public void Standby_waiting_for_the_lease()
     {
         Assert.Equal(Lf(Standby), Render(Phase.Standby, new FixedSource(new SourceStatus([], [])), new FixedSink(new SinkHealth("nats-jetstream", false))));
+    }
+
+    private const string SqlServerStandby = """
+        # HELP logminer_active 1 while this instance holds the lease and captures
+        # TYPE logminer_active gauge
+        logminer_active 0
+        # HELP logminer_standby 1 while this instance waits for the lease
+        # TYPE logminer_standby gauge
+        logminer_standby 1
+        # HELP logminer_events_published_total events acknowledged by the destination since the process started
+        # TYPE logminer_events_published_total counter
+        logminer_events_published_total 0
+        # HELP logminer_gaps_total gaps recorded since the process started (see logminer.dbo.gaps)
+        # TYPE logminer_gaps_total counter
+        logminer_gaps_total 0
+        # HELP logminer_log_replication_held_bytes active log of the included databases whose log waits on REPLICATION, together (the bookmark makes that the usual reason; the size tells)
+        # TYPE logminer_log_replication_held_bytes gauge
+        logminer_log_replication_held_bytes 101187584
+        # HELP logminer_log_replication_held_max_bytes the most active log one included database has while its log waits on REPLICATION
+        # TYPE logminer_log_replication_held_max_bytes gauge
+        logminer_log_replication_held_max_bytes 83886080
+        # HELP logminer_log_wait_databases included databases by what their log waits on to be truncated (sys.databases.log_reuse_wait)
+        # TYPE logminer_log_wait_databases gauge
+        logminer_log_wait_databases{reason="replication"} 2
+        logminer_log_wait_databases{reason="log_backup"} 1
+        logminer_log_wait_databases{reason="active_transaction"} 0
+        logminer_log_wait_databases{reason="other"} 0
+        logminer_log_wait_databases{reason="nothing"} 0
+        # HELP logminer_log_used_max_ratio the largest part of its log files an included database's active log fills (of their size now, not of what they may grow to)
+        # TYPE logminer_log_used_max_ratio gauge
+        logminer_log_used_max_ratio 0.625
+        # HELP logminer_log_backup_age_max_seconds since the oldest last log backup of an included database in FULL or BULK_LOGGED recovery (since its creation if it never had one)
+        # TYPE logminer_log_backup_age_max_seconds gauge
+        logminer_log_backup_age_max_seconds 7200
+        # HELP logminer_log_held_over_limit_max_seconds the longest an included database has held more than MaxHeldLogMb of active log waiting on REPLICATION, sampled without a break
+        # TYPE logminer_log_held_over_limit_max_seconds gauge
+        logminer_log_held_over_limit_max_seconds 1500
+        # HELP logminer_runs_failed_total runs that ended with an error and were started again
+        # TYPE logminer_runs_failed_total counter
+        logminer_runs_failed_total 0
+
+        """;
+
+    /// <summary>The SQL Server source's standby says what the log looks like (it samples it while it waits for the lease), and nothing of the engine.</summary>
+    [Fact]
+    public void The_SQL_Server_source_waiting_for_the_lease()
+    {
+        var status = new SourceStatus([], SqlServerSource.Metrics(null, Log()));
+        Assert.Equal(Lf(SqlServerStandby), Render(Phase.Standby, new FixedSource(status), new FixedSink(new SinkHealth("nats-jetstream", false))));
+    }
+
+    /// <summary>
+    /// What OTLP exports is what a MeterListener of the meter collects: every instrument, of its kind, with its unit and description, and the measurements
+    /// /metrics prints (the label sets too). The publish lag histogram is recorded by a batch, not observed.
+    /// </summary>
+    [Fact]
+    public void Every_instrument_is_collected_through_a_MeterListener()
+    {
+        var (services, metrics) = NewMetrics();
+        using var container = services;
+        metrics.Phase = WorkerPhase.Active;
+        metrics.Observe(new FixedSource(Busy()), new FixedSink(new SinkHealth("nats-jetstream", true, 4)));
+        _ = metrics.Prometheus(); // the source's instruments are made when they are first seen
+        var seen = new List<(Instrument Instrument, double Value, KeyValuePair<string, object?>[] Tags)>();
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = (i, l) => { if (ReferenceEquals(i.Meter, metrics.Meter)) l.EnableMeasurementEvents(i); };
+        listener.SetMeasurementEventCallback<double>((i, v, tags, _) => { lock (seen) seen.Add((i, v, tags.ToArray())); });
+        listener.Start();
+        listener.RecordObservableInstruments();
+        metrics.Published(TimeSpan.FromMilliseconds(20));
+
+        Assert.Equal(("LogMiner", LogMinerMetrics.Version), (metrics.Meter.Name, metrics.Meter.Version));
+        var expected = new (string Name, string Kind, string? Unit)[]
+        {
+            ("logminer_active", "gauge", null), ("logminer_standby", "gauge", null), ("logminer_databases", "gauge", "{database}"), ("logminer_databases_faulted", "gauge", "{database}"),
+            ("logminer_databases_not_opened", "gauge", "{database}"), ("logminer_databases_with_untracked_tables", "gauge", "{database}"), ("logminer_events_published_total", "counter", "{event}"),
+            ("logminer_gaps_total", "counter", "{gap}"), ("logminer_open_transactions", "gauge", "{transaction}"), ("logminer_foreign_releases", "gauge", "{database}"),
+            ("logminer_release_blocked", "gauge", null), ("logminer_last_published_timestamp_seconds", "gauge", "s"), ("logminer_heartbeats_total", "counter", "{heartbeat}"),
+            ("logminer_heartbeat_failures_total", "counter", "{heartbeat}"), ("logminer_heartbeat_last_success_timestamp_seconds", "gauge", "s"),
+            ("logminer_heartbeat_stale_databases", "gauge", "{database}"), ("logminer_heartbeat_action_failures_total", "counter", "{run}"), ("logminer_sink_healthy", "gauge", null),
+            ("logminer_sink_pending_messages", "gauge", "{message}"), ("logminer_doorbell_pushing", "gauge", null), ("logminer_doorbell_flushes_total", "counter", "{flush}"),
+            ("logminer_doorbell_found_by_audit_total", "counter", "{write}"), ("logminer_early_reads_total", "counter", "{read}"), ("logminer_log_replication_held_bytes", "gauge", "By"),
+            ("logminer_log_replication_held_max_bytes", "gauge", "By"), ("logminer_log_wait_databases", "gauge", "{database}"), ("logminer_log_used_max_ratio", "gauge", "1"),
+            ("logminer_log_backup_age_max_seconds", "gauge", "s"), ("logminer_log_held_over_limit_max_seconds", "gauge", "s"), ("logminer_release_lag_max_seconds", "gauge", "s"),
+            ("logminer_lease_acquired_timestamp_seconds", "gauge", "s"), ("logminer_runs_failed_total", "counter", "{run}"), ("logminer_publish_lag_max_seconds", "gauge", "s"),
+            ("logminer_publish_lag_seconds", "histogram", "s"),
+        };
+        static string Kind(Instrument i) => i switch { ObservableCounter<double> => "counter", ObservableGauge<double> => "gauge", Histogram<double> => "histogram", _ => i.GetType().Name };
+        var instruments = seen.Select(x => x.Instrument).Distinct().OrderBy(i => Array.FindIndex(expected, e => e.Name == i.Name)).ToList();
+        Assert.Equal(expected, instruments.Select(i => (i.Name, Kind(i), i.Unit)).ToArray());
+        Assert.All(instruments, i => Assert.False(string.IsNullOrWhiteSpace(i.Description), i.Name));
+        // the description is the help text /metrics prints
+        var text = metrics.Prometheus();
+        Assert.All(instruments, i => Assert.Contains($"# HELP {i.Name} {i.Description}\n", text, StringComparison.Ordinal));
+        Assert.Equal([("replication", 2.0), ("log_backup", 1.0), ("active_transaction", 0.0), ("other", 0.0), ("nothing", 0.0)],
+            seen.Where(x => x.Instrument.Name == "logminer_log_wait_databases").Select(x => (Assert.Single(x.Tags, t => t.Key == "reason").Value as string, x.Value)).ToArray());
+        Assert.Equal(0.02, seen.Single(x => x.Instrument.Name == "logminer_publish_lag_seconds").Value, 6);
+        Assert.Equal(10.0, seen.Single(x => x.Instrument.Name == "logminer_events_published_total").Value);
+    }
+
+    /// <summary>Nobody collects the histogram until /metrics is first asked (or OTLP exports): a batch records nothing until then. Then every batch
+    /// lands in its bucket, and a lag below zero (a source's clock that runs ahead) in the first.</summary>
+    [Fact]
+    public void The_histogram_costs_nothing_until_somebody_collects_it()
+    {
+        var (services, metrics) = NewMetrics();
+        using var container = services;
+        Assert.False(metrics.PublishLagCollected);
+        metrics.Published(TimeSpan.FromSeconds(1));
+        Assert.DoesNotContain("logminer_publish_lag_seconds", metrics.Prometheus(), StringComparison.Ordinal); // listening from now on, nothing recorded before
+        Assert.True(metrics.PublishLagCollected);
+        metrics.Published(TimeSpan.FromSeconds(-2));
+        metrics.Published(TimeSpan.FromSeconds(0.2));
+        metrics.Published(TimeSpan.FromSeconds(45));
+        Assert.Contains(Lf("""
+            # HELP logminer_publish_lag_seconds publish lag of every acknowledged batch of changes: acknowledged minus the commit of its newest change
+            # TYPE logminer_publish_lag_seconds histogram
+            logminer_publish_lag_seconds_bucket{le="0.005"} 1
+            logminer_publish_lag_seconds_bucket{le="0.01"} 1
+            logminer_publish_lag_seconds_bucket{le="0.025"} 1
+            logminer_publish_lag_seconds_bucket{le="0.05"} 1
+            logminer_publish_lag_seconds_bucket{le="0.1"} 1
+            logminer_publish_lag_seconds_bucket{le="0.25"} 2
+            logminer_publish_lag_seconds_bucket{le="0.5"} 2
+            logminer_publish_lag_seconds_bucket{le="1"} 2
+            logminer_publish_lag_seconds_bucket{le="2.5"} 2
+            logminer_publish_lag_seconds_bucket{le="5"} 2
+            logminer_publish_lag_seconds_bucket{le="10"} 2
+            logminer_publish_lag_seconds_bucket{le="30"} 2
+            logminer_publish_lag_seconds_bucket{le="60"} 3
+            logminer_publish_lag_seconds_bucket{le="300"} 3
+            logminer_publish_lag_seconds_bucket{le="1800"} 3
+            logminer_publish_lag_seconds_bucket{le="+Inf"} 3
+            logminer_publish_lag_seconds_sum 45.2
+            logminer_publish_lag_seconds_count 3
+
+            """), metrics.Prometheus(), StringComparison.Ordinal);
     }
 
     /// <summary>A database that published nothing yet: the time of the newest event is 0, as for heartbeats (it used to be 0001-01-01, -62135596800).</summary>
@@ -220,7 +397,7 @@ public sealed class MetricsTests
     public void Counters_count_for_the_life_of_the_process()
     {
         var (services, metrics) = NewMetrics();
-        using var _ = services;
+        using var container = services;
         var beats = new HeartbeatStatus(TimeSpan.FromSeconds(60), 4, 1);
         var first = new FixedSource(new SourceStatus([new StreamStatus("tenant_a", StreamState.Idle, EventsPublished: 6, LastPublishedAt: T, LastHeartbeatAt: T)],
             [new("doorbell_flushes_total", MetricType.Counter, "pushed log flushes", 42)], beats, new StreamTotals(10, 1, 5, 1)));

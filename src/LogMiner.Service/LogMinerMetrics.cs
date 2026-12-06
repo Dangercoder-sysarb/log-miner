@@ -27,8 +27,15 @@ public sealed class LogMinerMetrics : IDisposable
     /// <summary>How long a reading of the state serves the instruments: they are collected one after the other, and should agree.</summary>
     private static readonly TimeSpan Fresh = TimeSpan.FromSeconds(1);
 
+    /// <summary>The publish lag of a database counts while its newest batch is younger than this.</summary>
+    internal static readonly TimeSpan Recently = TimeSpan.FromMinutes(5);
+
+    /// <summary>The histogram's buckets in seconds: from what a database on the same host sees (milliseconds) to a catch-up after an outage.</summary>
+    internal static readonly double[] LagBuckets = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 1800];
+
     private readonly Meter _meter;
-    private readonly PrometheusText _text;
+    /// <summary>The listener behind /metrics, from its first request on (until then nothing listens, and a histogram costs nothing).</summary>
+    private PrometheusText? _text;
     private readonly Lock _gate = new();
     /// <summary>/metrics in its order: the host's instruments, and the places where the source's go.</summary>
     private readonly List<(Instrument? Instrument, MetricPlace Place)> _plan = [];
@@ -44,6 +51,8 @@ public sealed class LogMinerMetrics : IDisposable
     private double _lastPublished, _lastHeartbeat;
     private Snapshot? _snapshot;
     private long _snapshotAt;
+    private long _runsFailed;
+    private readonly Histogram<double> _publishLag;
 
     public LogMinerMetrics(IMeterFactory meters)
     {
@@ -74,8 +83,21 @@ public sealed class LogMinerMetrics : IDisposable
         Gauge("logminer_sink_healthy", null, "1 while the destination is connected", s => s.Active && s.Sink is { } h ? [h.Healthy ? 1 : 0] : []);
         Gauge("logminer_sink_pending_messages", "{message}", "messages sent and not acknowledged", s => s.Active && s.Sink is { } h ? [h.PendingMessages] : []);
         Place(MetricPlace.End);
-        _text = new PrometheusText(_meter);
+        // what the host knows of every source, in every phase
+        Counter("logminer_runs_failed_total", "{run}", "runs that ended with an error and were started again", s => [s.RunsFailed]);
+        Gauge("logminer_publish_lag_max_seconds", "s",
+            "the largest publish lag of the databases' newest batches acknowledged in the last 5 minutes: acknowledged minus committed (the server's clock against this host's)",
+            s => s.Active ? [s.PublishLagMax] : []);
+        // on the way of every batch: Record costs next to nothing unless a listener (/metrics, OTLP) has enabled it
+        _publishLag = _meter.CreateHistogram("logminer_publish_lag_seconds", "s", "publish lag of every acknowledged batch of changes: acknowledged minus the commit of its newest change",
+            tags: null, new InstrumentAdvice<double> { HistogramBucketBoundaries = LagBuckets });
     }
+
+    /// <summary>The meter, for whoever listens to this host's instruments alone.</summary>
+    internal Meter Meter => _meter;
+
+    /// <summary>Somebody collects the publish lag histogram (only then does a batch record it).</summary>
+    internal bool PublishLagCollected => _publishLag.Enabled;
 
     /// <summary>The version of this build (the meter's).</summary>
     public static string Version { get; } = typeof(LogMinerMetrics).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
@@ -97,6 +119,15 @@ public sealed class LogMinerMetrics : IDisposable
             (_source, _sink) = (source, sink);
             _snapshot = null;
         }
+    }
+
+    /// <summary>A run ended with an error and is started again.</summary>
+    internal void RunFailed() => Interlocked.Increment(ref _runsFailed);
+
+    /// <summary>A batch of changes was acknowledged this long after the newest of them was committed.</summary>
+    internal void Published(TimeSpan lag)
+    {
+        if (_publishLag.Enabled) _publishLag.Record(Math.Max(0, lag.TotalSeconds)); // (a source's clock that runs ahead is no negative lag)
     }
 
     /// <summary>The run has ended (its source has stopped, or will not): what it counted is added to what the runs before it counted, and it is not
@@ -123,7 +154,7 @@ public sealed class LogMinerMetrics : IDisposable
     internal string Prometheus()
     {
         var snapshot = Take(createInstruments: true);
-        var collected = _text.Collect();
+        var collected = LazyInitializer.EnsureInitialized(ref _text, () => new PrometheusText(_meter)).Collect();
         var text = new StringBuilder();
         void Write(Instrument instrument)
         {
@@ -135,6 +166,8 @@ public sealed class LogMinerMetrics : IDisposable
             foreach (var name in (snapshot.Status?.Metrics ?? []).Where(m => m.Place == place).Select(m => m.Name).Distinct(StringComparer.Ordinal))
                 if (_sourceInstruments.TryGetValue(name, out var source)) Write(source.Value);
         }
+        // a histogram once it has a value (OTLP has none before either)
+        if (collected.Histograms.TryGetValue(_publishLag, out var lag) && lag.Count > 0) PrometheusText.Write(text, _publishLag, lag);
         return text.ToString();
     }
 
@@ -148,18 +181,20 @@ public sealed class LogMinerMetrics : IDisposable
 
     private Measurement<double>[] Measure(Func<Snapshot, IEnumerable<double>> values) => values(Current()).Select(v => new Measurement<double>(v)).ToArray();
 
-    /// <summary>The source's own number as an instrument of its own, made when it is first seen. A counter's value is what this process counted.</summary>
+    /// <summary>The source's own number as an instrument of its own, made when it is first seen: while it captures, and what it says while it waits as the
+    /// standby. A counter's value is what this process counted.</summary>
     private Instrument SourceInstrument(SourceMetric m)
     {
         var name = "logminer_" + m.Name;
         Measurement<double>[] Values()
         {
             var s = Current();
-            if (!s.Active) return [];
+            if (!s.Active && !(s.Phase == WorkerPhase.Standby && s.Status is not null)) return [];
             return s.Status!.Metrics.Where(x => x.Name == m.Name)
-                .Select(x => new Measurement<double>(x.Type == MetricType.Counter ? s.Counted.Source.GetValueOrDefault(Key(x)) : x.Value)).ToArray();
+                .Select(x => new Measurement<double>(x.Type == MetricType.Counter ? s.Counted.Source.GetValueOrDefault(Key(x)) : x.Value,
+                    (x.Labels ?? []).Select(l => new KeyValuePair<string, object?>(l.Key, l.Value)).ToArray())).ToArray();
         }
-        return m.Type == MetricType.Counter ? _meter.CreateObservableCounter(name, Values, null, m.Help) : _meter.CreateObservableGauge(name, Values, null, m.Help);
+        return m.Type == MetricType.Counter ? _meter.CreateObservableCounter(name, Values, m.Unit, m.Help) : _meter.CreateObservableGauge(name, Values, m.Unit, m.Help);
     }
 
     /// <summary>The reading the instruments of this collection share, or a new one.</summary>
@@ -180,7 +215,9 @@ public sealed class LogMinerMetrics : IDisposable
             var (source, sink) = (_source, _sink);
             var status = source?.Status;
             if (status is not null) Remember(status);
-            var snapshot = new Snapshot(_phase, status, sink?.Health, _ended + _run, _beating, _acting, _lastPublished, _lastHeartbeat);
+            var now = DateTimeOffset.UtcNow;
+            var lag = status?.Streams.Where(x => x.PublishLag is not null && now - x.PublishLagAt < Recently).Select(x => Math.Max(0, x.PublishLag!.Value.TotalSeconds)).DefaultIfEmpty(0).Max() ?? 0;
+            var snapshot = new Snapshot(_phase, status, sink?.Health, _ended + _run, _beating, _acting, _lastPublished, _lastHeartbeat, Interlocked.Read(ref _runsFailed), lag);
             foreach (var m in status?.Metrics ?? [])
             {
                 if (_sourceInstruments.ContainsKey(m.Name)) continue;
@@ -208,11 +245,12 @@ public sealed class LogMinerMetrics : IDisposable
         if (streams.Max(x => x.LastHeartbeatAt) is { } beat) _lastHeartbeat = Math.Max(_lastHeartbeat, Seconds(beat));
     }
 
-    private static string Key(SourceMetric m) => m.Name;
+    /// <summary>A counter of the source is counted by its name and labels.</summary>
+    private static string Key(SourceMetric m) => m.Labels is not { Count: > 0 } labels ? m.Name : m.Name + "{" + string.Join(",", labels.Select(l => l.Key + "=" + l.Value)) + "}";
 
     private static double Seconds(DateTimeOffset at) => at.ToUnixTimeMilliseconds() / 1000.0;
 
-    public void Dispose() => _text.Dispose();
+    public void Dispose() => _text?.Dispose();
 
     /// <summary>What the counters count: the host's, and the source's own (by name).</summary>
     private sealed record Counts(long Events, long Gaps, long Heartbeats, long HeartbeatFailures, long ActionFailures, ImmutableDictionary<string, double> Source)
@@ -242,7 +280,10 @@ public sealed class LogMinerMetrics : IDisposable
     /// <param name="Acting">The heartbeat action query ran in this process.</param>
     /// <param name="LastPublished">When the newest event was acknowledged (Unix seconds; 0: none yet).</param>
     /// <param name="LastHeartbeat">When the newest heartbeat was acknowledged (Unix seconds; 0: none yet).</param>
-    private sealed record Snapshot(WorkerPhase Phase, SourceStatus? Status, SinkHealth? Sink, Counts Counted, bool Beating, bool Acting, double LastPublished, double LastHeartbeat)
+    /// <param name="RunsFailed">Runs that ended with an error since the process started.</param>
+    /// <param name="PublishLagMax">The largest publish lag of a database's newest batch acknowledged recently (seconds; 0: none).</param>
+    private sealed record Snapshot(WorkerPhase Phase, SourceStatus? Status, SinkHealth? Sink, Counts Counted, bool Beating, bool Acting, double LastPublished, double LastHeartbeat,
+                                   long RunsFailed, double PublishLagMax)
     {
         /// <summary>Capturing, with a source to say what.</summary>
         public bool Active => Phase == WorkerPhase.Active && Status is not null;

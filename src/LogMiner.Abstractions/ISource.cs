@@ -45,4 +45,9 @@ public interface ISourceHost
 
     /// <summary>It may capture and is starting; <paramref name="why"/> is what /readyz says until it captures.</summary>
     void Starting(string why);
+
+    /// <summary>A batch of changes was acknowledged <paramref name="lag"/> after the newest of them was committed (the source's clock against this host's;
+    /// never below zero): the host's histogram of the publish lag. On the way of every batch, so it costs next to nothing, and nothing unless somebody
+    /// collects that histogram.</summary>
+    void Published(TimeSpan lag) { }
 }
