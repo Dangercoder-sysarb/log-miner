@@ -294,7 +294,8 @@ Only one way to log in may be set. A file setting is checked at start: a missing
 ### Heartbeats
 
 A message per database and interval that says how far its log was read, also when nothing of it changes; a database that is stuck or faulted goes
-silent ([nats.md](nats.md#heartbeats)). Off by default.
+silent ([nats.md](nats.md#heartbeats)). Off by default. Switch them on after `logminer-verify` is of this version or later: an older one counts each
+heartbeat as a message it cannot read and reports `RESULT: DIFFERENT`.
 
 | Variable | Default | |
 |---|---|---|

@@ -293,7 +293,10 @@ Nats-Rollup: sub
   roll-up keeps only the newer of their heartbeats, so the one that went silent would not show there. Tell them apart by `source.db` (or `lm-db`);
   logminer's own `logminer_heartbeat_stale_databases` counts each database.
 - **Not a change:** no `commit_lsn`, no `seq`, no `lm-commit-lsn`, no row. It neither moves a consumer's position nor is compared with it. Consumers ignore
-  operations they do not know; `logminer-verify` passes over heartbeats.
+  operations they do not know; `logminer-verify` passes over heartbeats. **Upgrade `logminer-verify` before switching heartbeats on:** one from before
+  heartbeats counts each as a message it cannot read and reports `RESULT: DIFFERENT`. On a stream that allows roll-ups, where each heartbeat replaces
+  the one before, it does not call the messages missing inside the stream gone: the server keeps no subject of what it removed (*measured*,
+  nats-server 2.15.3), so a replaced heartbeat cannot be told from a deleted change there; a change that is missing is found by its comparisons.
 - **As a dead man's switch:** per database, alert when its subject has had no message for a few intervals (by the message's time or `read_at`); per
   server, when `cdc.sql01.*._heartbeat` has had none. logminer's `/metrics` count the databases without a heartbeat for three intervals
   (`logminer_heartbeat_stale_databases`).
