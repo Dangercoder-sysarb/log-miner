@@ -65,8 +65,10 @@ Implement `ISink` (in `LogMiner.Core/Sinks`) and an `ISinkProvider`. What the pi
   headers, payload, and the position if it keeps one; never a heartbeat, never a row or marker of a load), and `Later`, a message of the same
   database but another identity that it stored after everything of this one (the source made a new identity of the database from a durable
   position; a state from before that came back). Left out: it cannot tell (the default, and the answer when it would be ambiguous). `Failure`: it
-  cannot be asked now (slow, a permission missing); the source does not start the stream until it can be. **Newest** is in the order the destination
-  stored its messages, and what it holds after it went back must be a prefix of what it had stored in that order (a tail lost, nothing in the middle);
+  cannot be asked now (slow, a permission missing); the source does not start the stream until it can be. **Newest** is the newest change of the
+  identity it holds (the highest position): a destination that stores messages in the order they were sent and drops one it already holds has it last
+  (JetStream only inside its duplicate window: a change sent again after that is stored again, after newer ones, and the comparison of a start sees
+  the older one, design.md); what it holds after it went back must be a prefix of what it had stored (a tail lost, nothing in the middle);
   with more than one key per database (`PartitionKey` `Table` or `RowKey`) a destination with a lane per key may store a later commit before an earlier
   one, and the source records a gap when such a destination went back further than the safe position. Before anything is sent, the source compares the
   answer with its own history: a source that went back without saying so (a whole-server restore, design.md) and a destination that went back further

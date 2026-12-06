@@ -695,6 +695,24 @@ public sealed class PostgresSinkTests(ITestOutputHelper output) : IAsyncLifetime
     }
 
     /// <summary>
+    /// A change sent again (its acknowledgement was lost) after a consumer deleted its row is stored again, since its id is free again; the newest change
+    /// of the stream stays the newest it holds (<c>streams</c> moves to a higher position only). Without that it said the older one, and a whole-server
+    /// restore was compared with that (design.md, "Not covered", as JetStream after its duplicate window).
+    /// </summary>
+    [Fact]
+    public async Task A_change_sent_again_after_a_consumer_deleted_it_leaves_the_newest_change()
+    {
+        if (Skip()) return;
+        var sink = await StartedAsync();
+        await SendAsync(sink, Msg("a1"), Msg("a2"), Msg("a3"));
+        await ExecAsync($"DELETE FROM {_schema}.events WHERE message_id = 'a1'"); // a consumer that deletes what it has read
+        await SendAsync(sink, Msg("a1"));
+        Assert.Equal(1L, await ScalarAsync<long>($"SELECT count(*) FROM {_schema}.events WHERE message_id = 'a1'")); // the premise: stored again
+        var held = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["db"] = Ask("db") }, CancellationToken.None);
+        Assert.Equal("a3", held["db"].Newest?.MessageId);
+    }
+
+    /// <summary>
     /// The destination is restored from a backup made before the safe position: it lost more than what was published since then, and the log behind the
     /// safe position was released. Its receipt says that it lost what it acknowledged; its newest change of the stream says how much: the next run goes
     /// back to that change's transaction, read again from its beginning, and every change is stored again. (Before, it went back to the safe position

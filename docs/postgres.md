@@ -58,7 +58,7 @@ CREATE INDEX streams_database_seq ON logminer.streams (database, seq);
 - **`heartbeats`**: a heartbeat says that a stream is alive and carries no data. It is upserted here, the newest per stream, and never stored in
   `events` or counted as a message of its stream.
 - **`streams`** has the newest change of each stream (a database's incarnation, `events.stream`), with its payload, written in the same transaction
-  as its row. The miner compares it with SQL Server at every start (a server put back to an earlier state, [design.md](design.md#backups-and-restores-veeam-and-others)),
+  as its row; only a higher position replaces it (a change sent again after a consumer deleted its row is stored again, and leaves it). The miner compares it with SQL Server at every start (a server put back to an earlier state, [design.md](design.md#backups-and-restores-veeam-and-others)),
   and goes back to it when the destination went back further than the safe position (below). A consumer's retention never touches it. Do not change it.
 
 Tables made by somebody else (`ManageSchema` = `false`, or a script) are used as they are, if they have what the sink relies on, which it checks

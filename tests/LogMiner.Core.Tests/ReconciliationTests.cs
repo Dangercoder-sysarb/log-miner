@@ -277,6 +277,19 @@ public class ReconciliationTests
             ValueTask.FromResult<IReadOnlyDictionary<string, StreamHolding>>(streams.Keys.ToDictionary(k => k, _ => new StreamHolding(older)));
     }
 
+    /// <summary>A change sent again after newer ones (its acknowledgement was lost): the memory sink keeps it, and answers with the newest change it holds,
+    /// the highest position (JetStream after its duplicate window answers with the older one: design.md, "Not covered").</summary>
+    [Fact]
+    public async Task The_memory_sink_answers_with_the_newest_change_it_holds()
+    {
+        var sink = new MemorySink();
+        await await sink.SendAsync([Spooled("inc1", L(0x200, 3)), Spooled("inc1", L(0x210, 3)), Spooled("inc1", L(0x220, 3))], CancellationToken.None);
+        await await sink.SendAsync([Spooled("inc1", L(0x200, 3))], CancellationToken.None);
+        var encoder = new EventEncoder(new EncoderOptions { ServerName = "s" });
+        var held = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["db"] = encoder.QueryOf("db", "inc1", null) }, CancellationToken.None);
+        Assert.Equal(Spooled("inc1", L(0x220, 3)).MessageId, held["db"].Newest?.MessageId);
+    }
+
     private static SinkMessage Spooled(string incarnation, Lsn commit) => new()
     {
         Database = "db", Stream = $"db#{incarnation}", Position = SqlServerPosition.Of(commit, 0), Destination = "cdc.s.db.dbo.t", Key = "db",

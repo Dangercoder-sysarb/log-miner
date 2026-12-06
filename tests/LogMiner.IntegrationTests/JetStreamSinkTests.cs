@@ -923,6 +923,29 @@ public sealed class JetStreamSinkTests : IDisposable
         Assert.Equal(("a:2:c2", null), (held["a"].Newest?.MessageId, held["a"].Later?.MessageId));
     }
 
+    /// <summary>
+    /// A change sent again (its acknowledgement was lost): inside the stream's duplicate window JetStream drops it, and the stream's newest change is the
+    /// newest it holds; after the window it is stored again, after the newer ones, and the stream's newest change of the identity is that older one, until
+    /// the source has sent the newer ones again. What a whole-server restore is compared with then (design.md, "Not covered"); the model's destination
+    /// answers with the newest change it holds. *Measured* (nats-server 2.15.3, a window of 2 s).
+    /// </summary>
+    [Fact]
+    public async Task A_change_sent_again_after_the_duplicate_window_is_the_newest_message_of_the_stream()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using var sink = Sink(duplicateWindow: 2);
+        await sink.StartAsync(CancellationToken.None);
+        foreach (var id in new[] { "c1", "c2", "c3" }) await SendAsync(sink, Change(id, "a", "t1"));
+        async Task<string?> NewestAsync() => (await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["a"] = Ask("a") }, CancellationToken.None))["a"].Newest?.MessageId;
+        await SendAsync(sink, Change("c1", "a", "t1"));
+        var inside = await NewestAsync();
+        await Task.Delay(TimeSpan.FromSeconds(3));
+        await SendAsync(sink, Change("c1", "a", "t1"));
+        var after = await NewestAsync();
+        Assert.Equal(("a:1:c3", "a:1:c1"), (inside, after));
+    }
+
     /// <summary>Two databases whose names come to the same subject (<c>x.y</c> and <c>x_y</c>): a message says whose it is (lm-db), so the newest one is
     /// told for its own database; for the other the answer is ambiguous and left out (cannot tell), and so is it for the first when the walk back past a
     /// load of it meets the other's change.</summary>

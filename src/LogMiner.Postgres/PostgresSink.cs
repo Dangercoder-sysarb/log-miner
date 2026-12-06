@@ -434,7 +434,7 @@ public sealed class PostgresSink : ISink
             SELECT DISTINCT ON (stream) stream, database, seq, message_id, position, headers, payload FROM ins
             WHERE stream IS NOT NULL AND database IS NOT NULL AND position IS NOT NULL ORDER BY stream, seq DESC
             ON CONFLICT (stream) DO UPDATE SET database = excluded.database, seq = excluded.seq, message_id = excluded.message_id, position = excluded.position,
-                headers = excluded.headers, payload = excluded.payload, stored_at = now() WHERE t.seq < excluded.seq)
+                headers = excluded.headers, payload = excluded.payload, stored_at = now() WHERE t.seq < excluded.seq AND t.position < excluded.position)
         SELECT seq, message_id FROM ins
         """)
     {
