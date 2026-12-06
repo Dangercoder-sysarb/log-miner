@@ -145,6 +145,38 @@ public class EventProperties
         Assert.Equal(text, ValueDecoder.DecodeText(ValueDecoder.EncodingFor(codePage).GetBytes(text), codePage));
     }
 
+    /// <summary>The runtime's own shortest form of these two reads back as their lower neighbour on .NET 10.0.1 (found by the property below; every
+    /// power of two checked: only these). Powers of two are ordinary values (a float column holding 2^-25).</summary>
+    [Theory]
+    [InlineData(0x3E60000000000000L)] // 2^-25: "2.980232238769531E-08" reads back as the double below it
+    [InlineData(0x0410000000000000L)] // 2^-958: "4.104536801298376E-289", the same
+    public void Doubles_whose_shortest_form_reads_back_wrong_come_out_exactly(long bits)
+    {
+        var d = BitConverter.Int64BitsToDouble(bits);
+        Assert.Equal(bits, BitConverter.DoubleToInt64Bits(double.Parse(Json(d), CultureInfo.InvariantCulture)));
+        var negative = -d;
+        Assert.Equal(BitConverter.DoubleToInt64Bits(negative), BitConverter.DoubleToInt64Bits(double.Parse(Json(negative), CultureInfo.InvariantCulture)));
+    }
+
+    [Fact]
+    public void Every_power_of_two_and_its_neighbours_come_out_exactly()
+    {
+        for (long exponent = 1; exponent < 2047; exponent++)
+            foreach (var mantissa in new long[] { 0, 1, 0xFFFFFFFFFFFFF })
+            {
+                var bits = (exponent << 52) | mantissa;
+                var d = BitConverter.Int64BitsToDouble(bits);
+                Assert.Equal(bits, BitConverter.DoubleToInt64Bits(double.Parse(Json(d), CultureInfo.InvariantCulture)));
+            }
+        for (var exponent = 1; exponent < 255; exponent++)
+            foreach (var mantissa in new[] { 0, 1, 0x7FFFFF })
+            {
+                var bits = (exponent << 23) | mantissa;
+                var f = BitConverter.Int32BitsToSingle(bits);
+                Assert.Equal(bits, BitConverter.SingleToInt32Bits(float.Parse(Json(f), CultureInfo.InvariantCulture)));
+            }
+    }
+
     [HegelTest(TestCases = 2000)]
     public void Numbers_come_out_exactly(TestCase tc)
     {

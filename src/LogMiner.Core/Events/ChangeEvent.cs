@@ -178,6 +178,34 @@ public static class ChangeEventJson
         return sb.Append('"').ToString();
     }
 
+    /// <summary>
+    /// The shortest text that reads back to the very same bits. The runtime's shortest form is not always that: on .NET 10.0.1, 2^-25 and 2^-958
+    /// (doubles whose lower neighbour is closer than the upper one) come out with 16 digits that read back as the lower neighbour (*measured*, every
+    /// power of two; .NET 11 is right). The form is checked, and 17 significant digits, which always read back exactly, are written instead.
+    /// </summary>
+    private static void WriteExact(Utf8JsonWriter w, double d)
+    {
+        // the writer formats a double this way (IUtf8SpanFormattable, invariant): check that very text
+        Span<byte> text = stackalloc byte[64];
+        if (d.TryFormat(text, out var length, default, CultureInfo.InvariantCulture)
+            && double.TryParse(text[..length], NumberStyles.Float, CultureInfo.InvariantCulture, out var back)
+            && BitConverter.DoubleToInt64Bits(back) == BitConverter.DoubleToInt64Bits(d))
+            w.WriteNumberValue(d);
+        else
+            w.WriteRawValue(d.ToString("G17", CultureInfo.InvariantCulture), skipInputValidation: false);
+    }
+
+    private static void WriteExact(Utf8JsonWriter w, float f)
+    {
+        Span<byte> text = stackalloc byte[64];
+        if (f.TryFormat(text, out var length, default, CultureInfo.InvariantCulture)
+            && float.TryParse(text[..length], NumberStyles.Float, CultureInfo.InvariantCulture, out var back)
+            && BitConverter.SingleToInt32Bits(back) == BitConverter.SingleToInt32Bits(f))
+            w.WriteNumberValue(f);
+        else
+            w.WriteRawValue(f.ToString("G9", CultureInfo.InvariantCulture), skipInputValidation: false);
+    }
+
     /// <summary>JSON mapping: integers and floats as numbers, decimal/money as exact strings, temporal as ISO-8601, binary as base64.</summary>
     public static void WriteValue(Utf8JsonWriter w, object? v)
     {
@@ -192,8 +220,8 @@ public static class ChangeEventJson
             case long l: w.WriteNumberValue(l); break;
             case float f when !float.IsFinite(f): w.WriteStringValue(f.ToString(CultureInfo.InvariantCulture)); break; // JSON has no number for it
             case double d when !double.IsFinite(d): w.WriteStringValue(d.ToString(CultureInfo.InvariantCulture)); break;
-            case float f: w.WriteNumberValue(f); break;
-            case double d: w.WriteNumberValue(d); break;
+            case float f: WriteExact(w, f); break;
+            case double d: WriteExact(w, d); break;
             case decimal m: w.WriteStringValue(m.ToString(CultureInfo.InvariantCulture)); break;
             case string s when !WellFormed(s): w.WriteRawValue(Escaped(s), skipInputValidation: true); break;
             case string s: w.WriteStringValue(s); break;
