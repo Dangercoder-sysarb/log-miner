@@ -43,7 +43,13 @@ public sealed class PostgresSinkTests(ITestOutputHelper output) : IAsyncLifetime
         return true;
     }
 
-    public Task InitializeAsync() => Task.CompletedTask;
+    public async Task InitializeAsync()
+    {
+        if (ConnectionString is null) return;
+        // a run that died in the middle of the unknown-commit test would leave every commit of the server waiting for a standby
+        try { await ExecAsync("ALTER SYSTEM RESET synchronous_standby_names"); await ExecAsync("SELECT pg_reload_conf()"); }
+        catch (PostgresException ex) when (ex.SqlState == "42501") { } // not a superuser: then it cannot have been set either
+    }
 
     public async Task DisposeAsync()
     {
@@ -150,11 +156,54 @@ public sealed class PostgresSinkTests(ITestOutputHelper output) : IAsyncLifetime
         Assert.Equal(0L, await ScalarAsync<long>($"SELECT count(*) FROM {_schema}.heartbeats"));
         Assert.Equal(receipt, sink.ReceiptOf("slow"));
         Assert.False(sink.Health.Healthy);
-        Assert.Equal(1, await SendUntilAsync(sink, batch) + 1); // sent again at once: the pool lost the killed connection only
+        Assert.Equal(0, await SendUntilAsync(sink, batch)); // sent again at once: the pool lost the killed connection only
         Assert.Equal(new[] { "before" }.Concat(Enumerable.Range(0, 50).Select(i => $"s{i}")), (await RowsAsync()).Select(r => r.Id));
         Assert.EndsWith("|s49", sink.ReceiptOf("slow"), StringComparison.Ordinal);
         Assert.True(sink.Health.Healthy);
         Assert.Empty(await sink.AuditAsync(["slow"], CancellationToken.None));
+    }
+
+    /// <summary>
+    /// A COMMIT whose outcome the sink cannot know: Postgres has it on disk and waits for a synchronous standby that never answers, and the session is
+    /// killed meanwhile ("the transaction has already committed locally"). The call faults although its rows are there; sent again, nothing is stored
+    /// twice, the receipt is the newest, and nothing is taken for a go-back. (It changes synchronous_standby_names of the whole server, for a moment.)
+    /// </summary>
+    [Fact]
+    public async Task A_commit_whose_outcome_is_unknown_faults_and_sending_again_stores_nothing_twice()
+    {
+        if (Skip()) return;
+        var sink = await StartedAsync();
+        await SendAsync(sink, Msg("before"));
+        Task call;
+        try
+        {
+            await ExecAsync("ALTER SYSTEM SET synchronous_standby_names = 'lm_nobody'");
+            await ExecAsync("SELECT pg_reload_conf()");
+            call = await sink.SendAsync([Msg("a"), Msg("b")], CancellationToken.None);
+            var waiting = false;
+            for (var i = 0; i < 400 && !waiting; i++)
+            {
+                waiting = await ScalarAsync<long>("SELECT count(*) FROM pg_stat_activity WHERE application_name = $1 AND wait_event = 'SyncRep'", _app) > 0;
+                if (!waiting) await Task.Delay(25);
+            }
+            Assert.True(waiting, "the commit did not wait for the standby");
+            await Task.Delay(300);
+            Assert.False(call.IsCompleted);
+            Assert.Equal(1L, await KillAsync(_app, "AND wait_event = 'SyncRep'"));
+            await Assert.ThrowsAnyAsync<Exception>(() => call.WaitAsync(TimeSpan.FromSeconds(30)));
+        }
+        finally
+        {
+            await ExecAsync("ALTER SYSTEM RESET synchronous_standby_names");
+            await ExecAsync("SELECT pg_reload_conf()");
+        }
+        Assert.Equal(["before", "a", "b"], (await RowsAsync()).Select(r => r.Id)); // committed, although the call failed
+        Assert.EndsWith("|before", sink.ReceiptOf("db"), StringComparison.Ordinal);
+        await SendAsync(sink, Msg("a"), Msg("b"), Msg("c"));
+        Assert.Equal(["before", "a", "b", "c"], (await RowsAsync()).Select(r => r.Id));
+        Assert.EndsWith("|c", sink.ReceiptOf("db"), StringComparison.Ordinal);
+        Assert.Empty(await sink.AuditAsync(["db"], CancellationToken.None));
+        Assert.False(sink.Health.Failed);
     }
 
     /// <summary>
@@ -203,7 +252,7 @@ public sealed class PostgresSinkTests(ITestOutputHelper output) : IAsyncLifetime
         await RestartAsync();
         var failed = await SendUntilAsync(sink, Msg("b"), Msg("c"));
         output.WriteLine($"calls that failed after the restart: {failed}");
-        Assert.InRange(failed, 1, 2); // the first one finds a broken connection, and the pool is cleared
+        Assert.InRange(failed, 0, 2); // not one per broken connection of the pool (measured: 1)
         await SendAsync(sink, Msg("d"));
         Assert.Equal(["a", "b", "c", "d"], (await RowsAsync()).Where(r => r.Key == "db").Select(r => r.Id));
         Assert.True(sink.Health.Healthy);

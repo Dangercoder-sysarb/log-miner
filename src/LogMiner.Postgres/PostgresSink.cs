@@ -322,7 +322,8 @@ public sealed class PostgresSink : ISink
             if (ex is PostgresException { SqlState: "42P01" or "3F000" or "42703" } gone)
                 Fail($"the tables in schema {_options.Schema} are not as they were: {gone.MessageText} (dropped, or changed); whoever starts the sink again creates them again, as another destination");
             else Note($"{ex.GetType().Name}: {ex.Message}");
-            // a server that restarted leaves every idle connection of the pool broken: not one call to find each of them
+            // the idle connections of the pool may be broken too (Npgsql drops those of a server that restarted by itself, measured; not those of a
+            // network that went away): not one call to find each of them
             if (ex is NpgsqlException { IsTransient: true } or PostgresException { SqlState: "57P01" or "57P02" or "57P03" }) _source.Clear();
             if (ex is OperationCanceledException && _stop.IsCancellationRequested) throw new ObjectDisposedException($"{Name} was disposed before the call was acknowledged", ex);
             throw;
@@ -429,6 +430,7 @@ public sealed class PostgresSink : ISink
         return new NpgsqlBatchCommand($"""
             INSERT INTO {_heartbeats} AS h (database, message_id, destination, payload, stored_at)
             SELECT database, message_id, destination, payload, now() FROM unnest($1::text[], $2::text[], $3::text[], $4::bytea[]) AS u(database, message_id, destination, payload)
+            ORDER BY database -- rows locked in one order: calls with heartbeats of several streams do not deadlock
             ON CONFLICT (database) DO UPDATE SET message_id = excluded.message_id, destination = excluded.destination, payload = excluded.payload, stored_at = excluded.stored_at
             """)
         {
