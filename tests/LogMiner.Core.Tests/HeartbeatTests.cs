@@ -12,7 +12,7 @@ public class HeartbeatTests
 {
     private static readonly EventEncoder Encoder = new(new EncoderOptions { ServerName = FormatGoldenTests.Server });
 
-    private static SinkMessage Beat(string database = "tenant_0042", long sentAt = 1796551200250) =>
+    private static SinkMessage Beat(string database = "tenant_0042", long sentAt = 1796552100250) =>
         Encoder.EncodeHeartbeat(database, FormatGoldenTests.Incarnation, new Lsn(0x3D, 0x5A0, 0x3), new DateTimeOffset(2026, 12, 6, 10, 15, 0, 125, TimeSpan.Zero),
             new Lsn(0x3D, 0x558, 0x46), TimeSpan.FromSeconds(60), sentAt);
 
@@ -24,9 +24,9 @@ public class HeartbeatTests
         // a key of its own: no change of the database has it, whatever PartitionKey is (a heartbeat that fails fails no change)
         Assert.Equal(("tenant_0042", (string?)null, false, "cdc.sql01.tenant_0042._heartbeat", "tenant_0042/_heartbeat", "application/json"),
             (m.Database, m.Stream, m.Position.HasValue, m.Destination, m.Key, m.ContentType));
-        Assert.Equal("sql01:tenant_0042:942A93C48466:hb:1796551200250", m.MessageId);
+        Assert.Equal("sql01:tenant_0042:942A93C48466:hb:1796552100250", m.MessageId);
         Assert.Equal([new("lm-db", "tenant_0042"), new KeyValuePair<string, string>("lm-op", "h")], m.Headers);
-        Assert.Equal("""{"op":"h","key":null,"before":null,"after":null,"source":{"server":"sql01","db":"tenant_0042","incarnation":"942A93C48466","lsn":"0000003D:000005A0:0003"},"heartbeat":{"read_at":"2026-12-06T10:15:00.125Z","last_commit_lsn":"0000003D:00000558:0046","interval_ms":60000},"ts_ms":1796551200250}""",
+        Assert.Equal("""{"op":"h","key":null,"before":null,"after":null,"source":{"server":"sql01","db":"tenant_0042","incarnation":"942A93C48466","lsn":"0000003D:000005A0:0003"},"heartbeat":{"read_at":"2026-12-06T10:15:00.125Z","last_commit_lsn":"0000003D:00000558:0046","interval_ms":60000},"ts_ms":1796552100250}""",
             Encoding.UTF8.GetString(m.Payload.Span));
 
         // nothing acknowledged yet; names escaped in the id as in every other, sanitised in the subject, percent-encoded in the header

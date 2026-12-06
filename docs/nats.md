@@ -254,7 +254,7 @@ that often, also when none of its tables changes. Its format, as `HeartbeatTests
 stream that allows roll-ups it carries `Nats-Rollup: sub` besides):
 
 ```
-Nats-Msg-Id: sql01:tenant_0042:942A93C48466:hb:1796551200250
+Nats-Msg-Id: sql01:tenant_0042:942A93C48466:hb:1796552100250
 lm-db: tenant_0042
 lm-op: h
 ```
@@ -263,7 +263,7 @@ lm-op: h
 { "op": "h", "key": null, "before": null, "after": null,
   "source": { "server": "sql01", "db": "tenant_0042", "incarnation": "942A93C48466", "lsn": "0000003D:000005A0:0003" },
   "heartbeat": { "read_at": "2026-12-06T10:15:00.125Z", "last_commit_lsn": "0000003D:00000558:0046", "interval_ms": 60000 },
-  "ts_ms": 1796551200250 }
+  "ts_ms": 1796552100250 }
 ```
 
 - **What it says:** the database's log was read through `source.lsn` by a read that began at `heartbeat.read_at`, and every change committed at or before
