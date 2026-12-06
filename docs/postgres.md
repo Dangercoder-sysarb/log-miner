@@ -85,7 +85,8 @@ an id of their own for every reading of a chunk (nats.md), so a chunk read again
 
 The acknowledgement completes when `COMMIT` has returned. A call that fails in any way (the connection is lost, a statement fails, a `COMMIT` whose
 outcome is unknown) faults, and nothing of it is visible unless it was committed whole; the miner sends it again, in order, and what was stored
-already is not stored twice.
+already is not stored twice. A `COMMIT` that is on disk while Postgres waits for a synchronous standby, and whose session ends meanwhile, is such a
+call: it faults although its rows are there, and sent again it stores nothing twice (*tested*).
 
 With `synchronous_commit = off`, Postgres acknowledges a commit before it is on disk and loses the last of them in a crash; with `fsync = off`, a
 crash can lose anything. Either makes an acknowledgement a promise Postgres may forget, so the sink refuses it, at the start and in every
@@ -111,8 +112,9 @@ with the rows, so they go back with them, while a consumer's deletes only touch 
   the next value was 39 with 8 the last committed (a clean restart: exact). A restore from a physical backup and a promoted standby carry the same.
   A restore within that margin would hand out numbers beyond everything acknowledged, so the numbers alone cannot tell; the receipts can.
 - **An identity behind what is stored or acknowledged** (reset by hand, `TRUNCATE ... RESTART IDENTITY`, or rows restored without their receipts)
-  is refused: a running sink fails at its next call, a new one does not start and says how to move the identity past them
-  (`SELECT setval(pg_get_serial_sequence('logminer.events', 'seq'), <the highest>)`), once nothing is lost.
+  is refused: a running sink fails at its next call, and a new one does not start while the identity is behind and says how to move it past them
+  (`SELECT setval(pg_get_serial_sequence('logminer.events', 'seq'), <the highest>)`), once nothing is lost. Newer rows never get numbers below older
+  ones; rows deleted by hand are deleted, as a consumer's are.
 - **Only what is within `ReleaseIntervalMs` comes again.** The miner goes back to its safe position. A backup older than that lost rows whose log
   SQL Server no longer has: the log says `does not have what it acknowledged; publishing again from ...`, and those databases need a historical load.
   A standby's loss is its replication lag: keep `ReleaseIntervalMs` well above it.
@@ -170,13 +172,19 @@ alone, so the sink refuses such a table at the start.
 - *Tested* against Postgres 17.12 (`PostgresSinkTests`, `PostgresServiceTests`; `LOGMINER_PG_CS`, `LOGMINER_PG_RESTART`): order per key with calls
   of 16 keys in parallel; each message once, also after sessions are killed at random moments (a property); a call killed in the middle of its insert
   and at its `COMMIT` leaves nothing and is acknowledged only after its commit; Postgres restarted under the sink and under the service; durable
-  commits refused and allowed, also when a role's default changes; the receipts: consumers' deletes, `TRUNCATE`, a schema created again, an older
+  commits refused and allowed, also when a role's default changes; a `COMMIT` whose outcome is unknown (a synchronous standby that never answers,
+  and the session killed); the receipts: consumers' deletes, `TRUNCATE`, a schema created again, an older
   backup put back (with the identity as it was and 30 ahead), an identity reset by hand; heartbeats; the lone surrogate; tables it cannot rely on; with
   the real engine, an older backup put back while the miner runs is noticed, nothing is released, and the next run publishes it again
   (`What_an_older_backup_lost_is_published_again`), and the service does it by itself.
-- *Measured*: the identity after a crash (above); after a restart of Postgres with eight idle pooled connections, one call failed (the pool is
-  cleared when a connection turns out to be broken).
+- *Measured*: the identity after a crash (above); after a restart of Postgres with eight idle pooled connections, one call failed, also when the
+  sink does not clear the pool (Npgsql drops those connections itself; the sink clears it all the same, for connections a network loses without a word,
+  which was not tested).
+- *Mutation-tested*: 12 planted bugs, 10 caught: acknowledging before the commit, acknowledging a failed `COMMIT`, an audit, a call or a
+  verification that ignores the receipts, durability checked at the start only, no de-duplication, no identity floor, heartbeats stored as data, the
+  destination's row not checked. The two that survive: no check that the identity follows the call's order (Postgres numbered every row in order in
+  every test: the check guards that it goes on doing so) and the pool not cleared (above).
 - *Not tested*: `fsync = off` (the same check as `synchronous_commit`, but it needs the server's setting changed); TLS (`SslMode`, certificates); a
-  `COMMIT` whose outcome is really unknown (it needs a synchronous standby that never answers; the kill at `COMMIT` above rolls back); a physical
-  restore or a promoted standby (a restore is played by putting back a copy of the tables, with the identity as a crash leaves it); a partitioned
-  `events` table; throughput with 1,200 databases.
+  physical restore or a promoted standby (a restore is played by putting back a copy of the tables, with the identity as a crash leaves it); a
+  partitioned `events` table (refused by the same check as a missing unique index, which is tested); `PartitionKey` `Table` or `RowKey` (several keys
+  of one stream at a time); throughput with 1,200 databases.
