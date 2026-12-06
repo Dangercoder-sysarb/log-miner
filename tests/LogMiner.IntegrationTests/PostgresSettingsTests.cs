@@ -34,7 +34,7 @@ public sealed class PostgresSettingsTests : IDisposable
         var b = new NpgsqlConnectionStringBuilder(o.ConnectionString);
         Assert.Equal(("pg01.example.internal", 6432, "cdc", "logminer", "p;w'=\"x"), (b.Host, b.Port, b.Database, b.Username, b.Password));
         Assert.Equal(SslMode.VerifyFull, b.SslMode);
-        Assert.Equal(("logminer", 16, 15), (b.ApplicationName, b.MaxPoolSize, b.Timeout));
+        Assert.Equal(("logminer", 18, 15), (b.ApplicationName, b.MaxPoolSize, b.Timeout)); // 16 transactions at a time, and the audit's
         Assert.Equal(("logminer", true, 64L * 1024 * 1024, false, 16), (o.Schema, o.ManageSchema, o.MaxPayloadBytes, o.AllowUndurableCommits, o.MaxConnections));
     }
 
@@ -43,7 +43,7 @@ public sealed class PostgresSettingsTests : IDisposable
     {
         var o = Read(("ConnectionString", "Host=a,b;Username=u;Password=pw;Database=d;Application Name=mine;Keepalive=30"), ("Host", " "), ("MaxConnections", "4"), ("Schema", "cdc_1"));
         var b = new NpgsqlConnectionStringBuilder(o.ConnectionString);
-        Assert.Equal(("a,b", "mine", 30, 4, SslMode.Prefer), (b.Host, b.ApplicationName, b.KeepAlive, b.MaxPoolSize, b.SslMode));
+        Assert.Equal(("a,b", "mine", 30, 6, SslMode.Prefer), (b.Host, b.ApplicationName, b.KeepAlive, b.MaxPoolSize, b.SslMode));
         Assert.Equal("cdc_1", o.Schema);
     }
 

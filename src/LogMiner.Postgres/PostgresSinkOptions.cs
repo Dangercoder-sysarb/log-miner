@@ -121,7 +121,8 @@ public sealed partial class PostgresSinkOptions
             b.Timeout = Number("ConnectTimeoutSeconds", 1, 1024) ?? 15;
         }
         if (string.IsNullOrEmpty(b.ApplicationName)) b.ApplicationName = "logminer";
-        b.MaxPoolSize = maxConnections; // one connection per transaction at a time, and calls wait in the sink, never for the pool
+        // one connection per transaction at a time, and calls wait in the sink, never for the pool; two more for the audit and the start
+        b.MaxPoolSize = maxConnections + 2;
         if (b.MinPoolSize > b.MaxPoolSize) b.MinPoolSize = b.MaxPoolSize;
         return new PostgresSinkOptions
         {

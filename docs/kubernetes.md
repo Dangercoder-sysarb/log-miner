@@ -284,7 +284,7 @@ whole `ConnectionString`, not both. Tables, guarantees and how to consume: [post
 | `ConnectionString` | | instead of all of the above: a whole Npgsql connection string (**secret** if it holds a password) |
 | `Schema` | `logminer` | the schema of the tables; lower-case letters, digits and `_` |
 | `ManageSchema` | `true` | create the schema and the tables when they are missing (never changes what exists) |
-| `MaxConnections` | 16 | transactions at a time, each on a pooled connection |
+| `MaxConnections` | 16 | transactions at a time, each on a pooled connection (the pool has two more, for the audit and the start) |
 | `MaxPayloadBytes` | 67108864 (64 MiB) | larger events come with their largest values marked as unavailable |
 | `AllowUndurableCommits` | `false` | `true`: accept a Postgres with `synchronous_commit` or `fsync` off, which may lose what it acknowledged in a crash |
 

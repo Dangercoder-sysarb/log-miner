@@ -63,6 +63,8 @@ public sealed class PostgresSink : ISink
         public readonly List<Chunk> Chunks = [];
         /// <summary>Streams the call has data of (names as stored).</summary>
         public string[] Databases = [];
+        /// <summary>Streams the call has data or heartbeats of: the destination must not have gone back in any of them.</summary>
+        public string[] Checked = [];
         /// <summary>Message id: place among the call's data, and stream.</summary>
         public readonly Dictionary<string, (int At, string? Database)> Data = new(StringComparer.Ordinal);
         /// <summary>The last heartbeat of each stream.</summary>
@@ -302,6 +304,7 @@ public sealed class PostgresSink : ISink
             if (database is not null) databases.Add(database);
         }
         b.Databases = [.. databases];
+        b.Checked = [.. databases.Union(b.Beats.Keys, StringComparer.Ordinal)];
         return b;
     }
 
@@ -336,14 +339,14 @@ public sealed class PostgresSink : ISink
         // what was acknowledged before the call began: every seq it gets is above it, and the destination still has it
         var floor = Interlocked.Read(ref _floor);
         var expected = new Dictionary<string, Ack>(StringComparer.Ordinal);
-        foreach (var db in b.Databases) if (_expected.TryGetValue(db, out var e)) expected[db] = e;
+        foreach (var db in b.Checked) if (_expected.TryGetValue(db, out var e)) expected[db] = e;
 
         await using var conn = await _source.OpenConnectionAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
         await using var batch = new NpgsqlBatch(conn, tx);
         batch.BatchCommands.Add(new NpgsqlBatchCommand($"SELECT current_setting('synchronous_commit'), current_setting('fsync'), (SELECT id FROM {_destination})"));
-        if (b.Databases.Length > 0)
-            batch.BatchCommands.Add(new NpgsqlBatchCommand($"SELECT database, seq, message_id FROM {_receipts} WHERE database = ANY($1)") { Parameters = { Array(b.Databases, NpgsqlDbType.Text) } });
+        if (b.Checked.Length > 0)
+            batch.BatchCommands.Add(new NpgsqlBatchCommand($"SELECT database, seq, message_id FROM {_receipts} WHERE database = ANY($1)") { Parameters = { Array(b.Checked, NpgsqlDbType.Text) } });
         foreach (var chunk in b.Chunks) batch.BatchCommands.Add(Insert(chunk));
         if (b.Beats.Count > 0) batch.BatchCommands.Add(Beat(b.Beats.Values));
 
@@ -357,8 +360,9 @@ public sealed class PostgresSink : ISink
             if (id != _id)
                 throw Fail(id is null ? $"{_destination} lost its row, the destination's identity: what was published before is not there"
                     : $"{_destination} is another destination now ({id}, not {_id}): the schema was created again, and what was published before is not there");
-            if (b.Databases.Length > 0)
+            if (b.Checked.Length > 0)
             {
+                // a heartbeat, too, is not acknowledged by a destination that went back: a position may move behind it
                 await r.NextResultAsync(ct);
                 while (await r.ReadAsync(ct)) before[r.GetString(0)] = new Ack(r.GetInt64(1), r.GetString(2));
                 foreach (var (db, e) in expected)

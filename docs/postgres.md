@@ -102,10 +102,11 @@ A Postgres restored from an older backup, or a standby promoted without the newe
 acknowledged, and the miner may already have let SQL Server truncate the log behind them. The sink notices it through `receipts`: they are committed
 with the rows, so they go back with them, while a consumer's deletes only touch `events`.
 
-- **Every call** checks, before it commits, that the receipts of its streams are not behind what this sink knew was acknowledged, and that every
-  number it got is above the highest one acknowledged before. **The audit** that the miner asks before it releases log checks the same for the
-  databases it is about to release. When the destination went back, the sink fails for good (the service starts the run again), stores nothing more,
-  and nothing is released: newer rows would otherwise come before the repetition of the lost ones.
+- **Every call** checks, before it commits, that the receipts of its streams (also of streams it has heartbeats of only: a position may move behind
+  a heartbeat) are not behind what this sink knew was acknowledged, and that every number it got is above the highest one acknowledged before.
+  **The audit** that the miner asks before it releases log checks the same for the databases it is about to release. When the destination went
+  back, the sink fails for good (the service starts the run again), stores nothing more, and nothing is released: newer rows would otherwise come
+  before the repetition of the lost ones.
 - **At every start** the miner shows the sink the receipts it saved with its positions: one whose stream the destination has behind it is `Lost`, and
   that database goes back to its safe position, whose log SQL Server still has, and publishes again by itself; another destination is a recorded gap.
 - **The identity is no witness.** After a crash Postgres sets an identity to the value it logged ahead: *measured* on Postgres 17.12 (`docker kill`),
@@ -149,11 +150,11 @@ Use the same rules as for the NATS stream ([nats.md](nats.md#writing-a-consumer)
   ```
 
   (`events_key_seq` serves it). Keys whose rows you have not seen yet: `SELECT DISTINCT key FROM logminer.events`, or the `receipts` table.
-- **Or the table as the queue.** One worker per key, or one worker for all, reads what is there in `seq` order, applies it, and deletes it in the
-  transaction that stores its positions; what commits later is still there at the next round:
+- **Or the table as the queue.** One worker for all keys (or one per key, with `WHERE key = $1`) reads what is there in `seq` order, applies it, and
+  deletes it in the transaction that stores its positions; what commits later is still there at the next round:
 
   ```sql
-  DELETE FROM logminer.events WHERE seq IN (SELECT seq FROM logminer.events ORDER BY seq LIMIT 1000) RETURNING seq, payload;   -- sort by seq
+  DELETE FROM logminer.events WHERE seq IN (SELECT seq FROM logminer.events ORDER BY seq LIMIT 1000) RETURNING seq, payload;   -- unordered: sort by seq
   ```
 
 - **Not one cursor over all keys** (`WHERE seq > $last`): it passes over a row that becomes visible after a higher one ([order](#order)).
@@ -187,4 +188,4 @@ alone, so the sink refuses such a table at the start.
 - *Not tested*: `fsync = off` (the same check as `synchronous_commit`, but it needs the server's setting changed); TLS (`SslMode`, certificates); a
   physical restore or a promoted standby (a restore is played by putting back a copy of the tables, with the identity as a crash leaves it); a
   partitioned `events` table (refused by the same check as a missing unique index, which is tested); `PartitionKey` `Table` or `RowKey` (several keys
-  of one stream at a time); throughput with 1,200 databases.
+  of one stream at a time); a role with only the rights listed above (the tests' roles own their schema); throughput with 1,200 databases.

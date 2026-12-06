@@ -415,9 +415,12 @@ public sealed class PostgresSinkTests(ITestOutputHelper output) : IAsyncLifetime
     }
 
     /// <summary>The same restore while the sink keeps sending, without an audit in between: the first call of the stream that went back is refused before
-    /// it commits (it would store newer rows before the repetition of the lost ones).</summary>
-    [Fact]
-    public async Task A_call_of_a_stream_that_went_back_is_refused()
+    /// it commits (it would store newer rows before the repetition of the lost ones), also one that holds a heartbeat only (a position may move behind
+    /// its acknowledgement).</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_call_of_a_stream_that_went_back_is_refused(bool heartbeat)
     {
         if (Skip()) return;
         var sink = await StartedAsync();
@@ -425,10 +428,11 @@ public sealed class PostgresSinkTests(ITestOutputHelper output) : IAsyncLifetime
         var backup = await BackupAsync(_schema);
         await SendAsync(sink, Msg("b"));
         await RestoreAsync(_schema, backup, identityAhead: 30); // the identity is no witness: the next seq is beyond everything acknowledged
-        var e = await Assert.ThrowsAnyAsync<Exception>(() => SendAsync(sink, Msg("c")));
+        var e = await Assert.ThrowsAnyAsync<Exception>(() => heartbeat ? SendAsync(sink, Beat("beat", "db")) : SendAsync(sink, Msg("c")));
         Assert.Contains("went back", e.Message, StringComparison.Ordinal);
         Assert.True(sink.Health.Failed);
         Assert.Equal(["a"], (await RowsAsync()).Select(r => r.Id));
+        Assert.Equal(0L, await ScalarAsync<long>($"SELECT count(*) FROM {_schema}.heartbeats"));
     }
 
     /// <summary>The rows deleted from the end and the identity reset, the receipts left as they were (no backup restores that): the identity is behind
