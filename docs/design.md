@@ -697,6 +697,42 @@ after 60 s; run to run, p99 varies between 7 and 14 ms):
 * Probes and metrics: `HealthPort` (`/livez`, `/readyz`, `/metrics`). The standby is ready, too. Liveness fails only for a run that neither works nor ends: what can
   be started over is started over inside the process.
 
+### One active pod and a standby, or several active ones?
+
+One pod captures an instance; the other waits. Spreading the databases over several active pods is possible, but at the load measured here it buys
+nothing and costs safety:
+
+* **The work does not need it.** 1,200 databases at 200 tx/s take 12-16 % of one core in `logminer` and 5-6 % in its SQL sessions (*measured*,
+  section 7); 1,000 tx/s kept p50 at 3.7 ms (*measured*, `lab e2e`). What one database can push is one round trip per message, whichever pod
+  reads it. CPU at 1,000 tx/s and beyond, and one pod's ceiling, were **not measured**.
+* **Scaling out does not make SQL Server's share smaller.** Every change is read once whoever reads it, and each active pod adds what a miner
+  costs whatever it captures: an event session whose forced dispatch is server-wide (section 2), its readers' connections, the audit of every log
+  file, the bookmark check, a lease. That overhead per pod was **not measured**.
+* **A database must have exactly one reader.** Releasing log is per database (`sp_repldone`), and the bookmark that makes gaps visible is "the
+  newest transaction the miner holds back". Two miners in one database release log behind each other's backs: that is a lost change, not a
+  slowdown. So active pods would have to split the databases, with one owner per database at every moment.
+* **Ways to split, and what each needs.**
+  * *Static, by configuration (works today):* several deployments, each with its own `ServerName` and its own `Databases` patterns. Each has its
+    own lease, positions and event session. But `ServerName` is also in subjects, `source.server` and message ids, so a database that moves to
+    another deployment arrives as a new stream (it resumes from SQL Server's own oldest unreleased transaction, nothing lost, but consumers see it
+    under another server name), and patterns that overlap put two readers in one database. Not recommended without the guard below.
+  * *Static shards with one logical server (needs code):* a lease per shard (`logminer:<server>:<shard>`), a per-database ownership check that
+    fences position saves and releases (so overlapping patterns are refused instead of losing changes), an event session per shard. Positions stay
+    keyed by database, so a database can move between shards while both are stopped.
+  * *Dynamic rebalancing, as Kafka Connect does with group heartbeats (needs much more code):* per-database leases and a hand-over (stop, save,
+    release, take over) on every membership change. That puts new code into the chain of custody (section 3), where every guarantee was found
+    the hard way. Not worth it at this load.
+* **What a second active pod would improve:** a smaller blast radius per pod, less to catch up after a takeover (with 1,200 databases the last one
+  is current ~20 s after one, because layouts are read again, *measured*), and room for several large transactions at once (`MaxBufferedMb` is per
+  database).
+* **What decides failover time instead.** A stopped or killed pod is replaced in 0.6-1.5 s; a pod cut off from the network holds its lease until
+  SQL Server's TCP keep-alive drops its session, 41-43 s (*measured*). The keep-alive is a setting of the instance (SQL Server Configuration
+  Manager, TCP/IP, *Keep Alive*, 30,000 ms by default); a shorter one should shorten that case, **not measured**. A pod that is frozen but still
+  connected keeps the lease until it is killed: Kubernetes' liveness probe does that (`/livez`).
+
+So: one active pod and a hot standby per instance, and one deployment per instance. Revisit only when one instance's change rate approaches what one
+pod can read (not measured yet), or when the ~20 s catch-up after a takeover matters; then static shards with a per-database ownership check.
+
 ## 8. Operations
 
 * `max text repl size = -1`; CDC enabled per captured table; capture/cleanup jobs dropped (`infra/sqlserver`).

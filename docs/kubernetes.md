@@ -12,7 +12,9 @@ JetStream. Everything a pod needs comes from environment variables: no file to e
 One Deployment per SQL Server instance, in a namespace of its own, with two pods. One holds the lease (an application lock in the instance's state
 database) and captures. The other waits and takes over when the first one goes away. Positions, gaps and requests for historical loads are kept
 in SQL Server, so a pod can be replaced at any time and nothing is lost. What changes when logminer runs off the database host (latency, the
-login's rights, failover times) is measured in [design.md](design.md#off-the-database-host-a-container-kubernetes).
+login's rights, failover times) is measured in [design.md](design.md#off-the-database-host-a-container-kubernetes). More replicas do not spread the
+work: a database must have exactly one reader, and one pod reads 1,200 databases with a fraction of a core; why, and what splitting the databases
+over several active pods would take: [design.md](design.md#one-active-pod-and-a-standby-or-several-active-ones).
 
 | Step | Once per |
 |---|---|
