@@ -391,8 +391,8 @@ published for other changes. *Measured* (`WholeServerRestoreTests`, the lab cont
 
 | | JetStream's duplicate window 10 minutes (the default) | a window of 2 s |
 |---|---|---|
-| changes made after the restore that are in no stored message | **72 of 105**: dropped as duplicates, counted as acknowledged, and their log released | 0 |
-| ids or positions in the stream for two different changes | 0 (the second never got in) | **138** |
+| changes made after the restore that are in no stored message | **72 of 105** (69 in a second run): dropped as duplicates, counted as acknowledged, and their log released | 0 |
+| ids or positions in the stream for two different changes | 0 (the second never got in) | **138** (136) |
 | a docs/nats.md consumer | passes over 6; its copy differs from the table in 166 places | passes over 80; 168 places |
 | `logminer.dbo.gaps` | nothing | nothing |
 | the service's log | the lost connection, the lost lease, "starting over from the last saved position" | the same |
@@ -426,10 +426,12 @@ below the old position is passed over as published: **30 of 60 rows written afte
 * *Consumers* then see a new `source.incarnation`: a new position (docs/nats.md: one per incarnation), so nothing is passed over and JetStream
   drops nothing; the load's end marker deletes what only the lost history had. The lost history stays in the stream under the old incarnation.
 
-**Until then**, after a whole-server restore: request a load of every captured database
-(`INSERT logminer.dbo.snapshot_requests (server_name, database_name, table_name) VALUES ('sql01', '*', NULL)`) and have the consumers forget their
-positions for that server's databases (or apply changes at or below them again). The loads bring back what JetStream dropped, and the reset
-position lets through what comes after them at positions that were used before.
+**Until then**, after a whole-server restore: have the consumers forget their positions for that server's databases, and request a load of every
+captured database (`INSERT logminer.dbo.snapshot_requests (server_name, database_name, table_name) VALUES ('sql01', '*', NULL)`) **once JetStream's
+duplicate window (10 minutes) has passed** since the newest message published before the restore. *Measured* (the same test, a load requested after
+10 of the 105 changes, a consumer that forgot its positions at the restore): with nothing dropped (the 2 s window) its copy was the table; inside
+the 10-minute window 59 of the 95 changes made after the load were dropped as duplicates, and the copy stayed 62 places off. What is dropped before the
+load, the load brings back.
 
 ## 4. Historical loads (snapshots)
 
@@ -668,8 +670,8 @@ after 60 s; run to run, p99 varies between 7 and 14 ms):
 * Check the stream against the tables: request a load (README) and run `logminer-verify`.
 * **Backups and restores** (Veeam and others; section 3, *Backups and restores*, all *measured*):
   * **After a whole-server restore** (VM restore, Instant Recovery, a snapshot of the disks put back) changes are lost without a gap, and nothing
-    in the service says so: request a load of every captured database (`'*'`) and have the consumers forget their positions for the server's
-    databases. Treat such a restore as an event to act on, like a gap.
+    in the service says so: have the consumers forget their positions for the server's databases and request a load of every captured database
+    (`'*'`) once JetStream's duplicate window (10 minutes) has passed since the restore. Treat such a restore as an event to act on, like a gap.
   * Log backups (Veeam's "truncate logs", its periodic log backups, native ones), full backups, SIMPLE and back, BULK_LOGGED never take log the miner
     has not released. Alert on the **size** of a captured database's log and on log-backup jobs that fail (the wait reason then goes from REPLICATION
     to LOG_BACKUP), not on REPLICATION as such.

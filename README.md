@@ -102,8 +102,9 @@ SELECT * FROM logminer.dbo.gaps WHERE acknowledged = 0;
 **Except after a whole-server restore** (a VM restore, Instant Recovery, a snapshot of the disks put back). SQL Server then comes back from older disks
 without a RESTORE, so its databases keep their incarnation, and what is written afterwards is published under positions and message ids that were
 already published for other changes: JetStream drops those inside its duplicate window, consumers pass over the rest. This is **not noticed yet**
-(*measured*; [docs/design.md](docs/design.md#backups-and-restores-veeam-and-others)). After such a restore, request a load of every database
-(`'*'`, see [Historical loads](#historical-loads)) and have the consumers forget their positions for that server's databases.
+(*measured*; [docs/design.md](docs/design.md#backups-and-restores-veeam-and-others)). After such a restore, have the consumers forget their positions for that
+server's databases, and request a load of every database (`'*'`, see [Historical loads](#historical-loads)) once JetStream's duplicate window
+(10 minutes) has passed since the restore: a load requested earlier is followed by changes that JetStream still drops.
 
 Backups do not take log the miner has not released: log backups (Veeam's "truncate logs" too), full backups, SIMPLE and back, BULK_LOGGED (*measured*).
 A log that is full (9002) because the miner or NATS is down is freed once they are back: the miner reads and releases on a full log, and the next log
