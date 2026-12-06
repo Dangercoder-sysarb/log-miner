@@ -12,7 +12,8 @@ alert. What is *measured* and what is not is at the end.
   (*measured*: 0.2 ns a batch with nobody listening, 9.3 ns with OpenTelemetry's meter provider, 19.6 ns with `/metrics`' listener).
 * **`/metrics`**: Prometheus text (format 0.0.4) of those instruments, through a listener of the service's own; every pod has it, the standby too.
   The names, types, help texts and label sets of what it printed before are unchanged, except the help texts of five counters that said "since this run
-  began" (below). New metrics come after them.
+  began" (below); some are there in more phases than before (the host's counters from the start, the source's numbers in the standby). New metrics come
+  after them.
 * **OTLP**: off unless `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is set. Then the meter `LogMiner` and the runtime's
   `System.Runtime` (`dotnet_gc_*`, `dotnet_process_*`, ...: OTLP only) are exported. Logs and traces are not.
 * **The names are the same on both ways**: the OTLP instruments are named as `/metrics` names them (`logminer_events_published_total`, with the unit
@@ -22,8 +23,9 @@ alert. What is *measured* and what is not is at the end.
 * **Counters count for the life of the process.** A run starts over inside the process (a lost lease, NATS not there at boot) and counts from zero; the
   counters add what the runs before it counted, and never go back within a run (a database that is dropped or restored takes its own numbers with it;
   the totals stay). The host's counters are there from the process's start, in every phase.
-* **The standby reports the log**: it samples the same statement as the active instance while it waits for the lease (once per
-  `HoldCheckIntervalSeconds`), so log held is visible while the active instance is gone or stuck.
+* **The log is reported in every phase**: the standby samples the same statement as the active instance while it waits for the lease (once per
+  `HoldCheckIntervalSeconds`), and every run samples it as it starts, so log held is visible while the active instance is gone or stuck, and while a run
+  starts over with nothing captured (NATS gone: the runs fail as they start, at most 30 s apart). The source's provider serves it, also between two runs.
 * **What only a run has to say** (the streams, the sink, the engine) is there only while the instance is active. On `/metrics` it is gone at once
   when a run ends. Over OTLP the SDK stops sending it, but Prometheus finds the last value for 5 minutes (*measured*: the active-only series' newest OTLP
   sample was 49 s old, and still returned, while the scraped series were gone): the rules check `logminer_active == 1` of the same target before they
@@ -157,15 +159,15 @@ value per database; the health line names the worst database of each.
 | `logminer_log_backup_age_max_seconds` | `s` | since the oldest last log backup of an included database in FULL or BULK_LOGGED recovery (since its creation if it never had one); not there without such a database |
 | `logminer_log_held_over_limit_max_seconds` | `s` | the longest an included database has held more than `MaxHeldLogMb` of active log waiting on REPLICATION, sampled without a break |
 
-A sample older than three hold check intervals is not reported (the checks failed meanwhile): better nothing than an old number.
+A sample older than three hold check intervals, and two minutes, is not reported (the checks failed meanwhile): better nothing than an old number.
 
 **REPLICATION as such is normal.** The newest captured transaction of every database is held back as its *bookmark* (design.md, section 3, *Gaps*), so
 the log of a captured database waits on REPLICATION nearly all the time. What tells is the size and for how long. The bookmark may hold at most
 `MaxHeldLogMb` (64): when a caught-up database's log grows beyond that (busy tables that are not captured), the hold check releases the bookmark too,
 once a log backup (in SIMPLE: a checkpoint) has cut the log at it. So more than `MaxHeldLogMb` by REPLICATION, for longer than a few log backups, means
-the miner is behind, down or blocked, or the bookmark cannot be released yet. In a quiet database that has no captured change, the bookmark waits for the
-log to begin in its VLF; on the lab a quiet database's bookmark kept 3 MB for the minute that was tried (*measured*; the next captured change, or
-`Heartbeat:ActionQuery`, moves it on).
+the miner is behind, down or blocked, or the bookmark cannot be released yet. A quiet database that has no captured change can keep it longer: on the lab
+a quiet database's bookmark kept 3 MB (with `MaxHeldLogMb` 1), with log backups every half second, for the minute that was tried (*measured*; why the hold check did not release it
+was not looked into, so how often that happens to quiet tenants is open). The next captured change, or `Heartbeat:ActionQuery`, moves it on.
 
 **Held over the limit** (`logminer_log_held_over_limit_max_seconds`) is an age by sampling: from the first sample that saw a database over the limit, as
 long as every sample after it did (so up to one interval late, and a gap between two samples starts it over). It is kept for the process, not the run.
@@ -280,6 +282,8 @@ A gap was recorded: changes of a database (or a table) may be missing between tw
   Consumers converge with it (docs/nats.md, *Historical loads*). With `Continue`, request one yourself (README, *Historical loads*).
 * Find who released the log, if that was the reason ([LogMinerForeignRelease](#logminerforeignrelease)), and stop it.
 * Then mark it: `UPDATE logminer.dbo.gaps SET acknowledged = 1 WHERE id = ...`.
+* The alert also fires for a counter that has no sample from an hour ago (`unless ... offset 1h`): a new process, or a target Prometheus could not scrape for
+  over an hour (or lost the data of). Then the gap it reports may be old: the table above says when (`detected_at`).
 
 ### LogMinerForeignRelease
 
@@ -363,8 +367,8 @@ A database has held more than `MaxHeldLogMb` of active log by REPLICATION, witho
 (`over <n> MB for the longest: <database>`). Normally a bookmark that holds that much is released after the next log backup.
 * Is the miner behind or down? `logminer_active`, faulted databases, the publish lag, `logminer_sink_healthy`.
 * Is release withheld or failing? [LogMinerReleaseBlocked](#logminerreleaseblocked), [LogMinerReleaseLag](#logminerreleaselag).
-* A quiet database with no captured change: its bookmark is released once the log begins in its VLF; the next captured change (or
-  `Heartbeat:ActionQuery`) moves it on.
+* A quiet database with no captured change: its bookmark can keep more than `MaxHeldLogMb` for a while (seen on the lab, not looked into); the next captured
+  change (or `Heartbeat:ActionQuery`) moves it on.
 * In the database: `DBCC OPENTRAN` shows the oldest unreleased replicated transaction; `SELECT log_reuse_wait_desc FROM sys.databases`.
 * Never `sp_repldone`, never CDC off ([Runbook](#runbook)).
 
@@ -438,7 +442,8 @@ normal wait reason of a captured database; alert on the size.
   service: the same 36 `logminer_*` series names; labels `job` and `instance` on both ways, `logminer_server` when promoted, `reason` and `le` where they
   belong; `target_info` carries the resource.
 * After a run ended (its lease session killed, NATS stopped), the SDK sent no more points of the active-only series (the newest 49 s old), and Prometheus
-  still returned them; the scraped ones were gone.
+  still returned them; the scraped ones were gone. The log series went on through a minute of runs that failed as they started (Retrying, Starting): the
+  newest sample 1 s old scraped, 2 s old over OTLP.
 * A `/metrics` request with 1,200 streams (a status built anew per read, as the SQL Server source builds it): 0.33 ms on average (p99 1.4 ms), 414 KB
   allocated, of which 0.10 ms and 358 KB are the source's status; an OpenTelemetry collection that reuses a reading of the last second: 0.06 ms.
 * The hold check's statement with 72 online user databases on the lab: as it was 381 µs of SQL Server CPU per run, as it is now 452 µs (about 6 µs
@@ -454,4 +459,4 @@ records itself is counted), `MonitoringRulesTests` and promtool (the rules), `Re
 
 *Not measured or not done*: an OpenTelemetry Collector and its Prometheus exporters (only Prometheus' own OTLP receiver), export over gRPC (only
 http/protobuf was sent end to end), the components on a real cluster with the Prometheus Operator (kustomize 5.8.3 builds them), the alerts in
-Alertmanager, 1,200 databases (the lab has a few), SQL Server on Windows.
+Alertmanager, the container image with the OpenTelemetry packages (not built here), 1,200 databases (the lab has a few), SQL Server on Windows.

@@ -120,7 +120,7 @@ public sealed class MonitoringTests(ITestOutputHelper output)
         for (var i = 0; i < 120; i++)
         {
             // the bookmarks move on, what lies behind them is released, and a checkpoint (a log backup) truncates it. (Without a captured change a quiet
-            // database's bookmark kept 3 MB here for the minute this was tried: it is released only once the log begins in its VLF)
+            // database's bookmark kept 3 MB here for the minute this was tried; why the hold check did not release it was not looked into)
             await TestServer.ExecAsync("INSERT dbo.tick DEFAULT VALUES; CHECKPOINT;", simple);
             await TestServer.ExecAsync($"INSERT dbo.tick DEFAULT VALUES; BACKUP LOG [{full}] TO DISK = 'NUL';", full);
             var now = (await GetAsync(other, "/metrics")).Body;
@@ -132,6 +132,37 @@ public sealed class MonitoringTests(ITestOutputHelper output)
             await Task.Delay(500);
         }
         Assert.Fail($"the log is still held after the takeover\n{(await GetAsync(other, "/metrics")).Body}\n{rig.StandbyOutput}");
+    }
+
+    /// <summary>
+    /// One instance whose destination is not there: every run fails as it starts and starts over, with pauses of 1, 2, 4, 8, 16 and 30 s. The log of the
+    /// databases is in /metrics all the time (every attempt samples it as it starts; the provider serves it between runs too), when it may grow most.
+    /// </summary>
+    [Fact]
+    public async Task The_log_is_reported_while_the_run_starts_over()
+    {
+        await using var rig = new ServiceRig(ThrowawayLab.RequireNats(), "lr");
+        var port = ServiceRig.FreePort();
+        await rig.CreateStateAsync();
+        await rig.CreateDatabaseAsync(Scenario.Ddl, "t", "tick");
+        rig.StartService(("HealthPort", port.ToString(CultureInfo.InvariantCulture)), ("HealthAddress", "127.0.0.1"), ("HoldCheckIntervalSeconds", "1")); // no NATS
+        await UntilMetricsAsync(rig, port, m => Metric(m, "logminer_runs_failed_total") >= 1, "a run fails");
+        var (polls, retrying, missing) = (0, 0, new List<string>());
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (sw.Elapsed < TimeSpan.FromSeconds(45)) // past the 16 s and into the 30 s pause
+        {
+            var ready = await GetAsync(port, "/readyz");
+            var metrics = (await GetAsync(port, "/metrics")).Body;
+            polls++;
+            if (ready.Body.StartsWith("Retrying", StringComparison.Ordinal)) retrying++;
+            if (Sum(metrics, "logminer_log_wait_databases") != 1) missing.Add($"{sw.Elapsed.TotalSeconds:F1} s ({ready.Body.Trim()}): {Sum(metrics, "logminer_log_wait_databases")}");
+            await Task.Delay(500);
+        }
+        var final = (await GetAsync(port, "/metrics")).Body;
+        output.WriteLine($"{polls} polls, {retrying} of them while Retrying; {Metric(final, "logminer_runs_failed_total")} runs failed; the log missing in {missing.Count}: {string.Join("; ", missing)}");
+        Assert.True(retrying > polls / 2, $"the run was not retrying most of the time ({retrying} of {polls})");
+        Assert.Empty(missing);
+        Assert.Equal(0, Metric(final, "logminer_active"));
     }
 
     private static string Reasons(string metrics) => string.Join(", ", new[] { "replication", "log_backup", "active_transaction", "other", "nothing" }

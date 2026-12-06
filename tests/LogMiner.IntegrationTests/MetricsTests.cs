@@ -39,9 +39,12 @@ public sealed class MetricsTests
     private static LogHoldSample Log() => new(T, 3, new Dictionary<string, int> { ["replication"] = 2, ["log_backup"] = 1, ["active_transaction"] = 0, ["other"] = 0, ["nothing"] = 0 },
         96.5, "tenant_a", 80, "tenant_b", 0.625, "tenant_b", 7200, "tenant_a", TimeSpan.FromMinutes(25));
 
-    /// <summary>The SQL Server source's metrics, by its own code: the engine's numbers and the log's.</summary>
+    /// <summary>The SQL Server source's metrics of a run, by its own code: the engine's numbers.</summary>
     private static List<SourceMetric> SqlServerMetrics() =>
-        SqlServerSource.Metrics(new SqlServerSource.EngineNumbers(1, 1, 0, false, true, 42, 3, 9, TimeSpan.FromSeconds(12.5), T.AddHours(-1)), Log());
+        SqlServerSource.EngineMetrics(new SqlServerSource.EngineNumbers(1, 1, 0, false, true, 42, 3, 9, TimeSpan.FromSeconds(12.5), T.AddHours(-1)));
+
+    /// <summary>The SQL Server source's numbers of no run (its provider's): the log.</summary>
+    private static List<SourceMetric> LogMetrics() => SqlServerSource.LogMetrics(Log());
 
     /// <summary>Three databases (one faulted, one that published nothing yet), heartbeats with failures, a healthy sink with messages in flight.</summary>
     private static SourceStatus Busy() => new(
@@ -126,6 +129,12 @@ public sealed class MetricsTests
         # HELP logminer_early_reads_total reads repeated because a pushed block was not on disk yet
         # TYPE logminer_early_reads_total counter
         logminer_early_reads_total 9
+        # HELP logminer_release_lag_max_seconds the longest acknowledged and saved log behind a bookmark has waited to be released (normally up to two release intervals)
+        # TYPE logminer_release_lag_max_seconds gauge
+        logminer_release_lag_max_seconds 12.5
+        # HELP logminer_lease_acquired_timestamp_seconds when this instance acquired the lease
+        # TYPE logminer_lease_acquired_timestamp_seconds gauge
+        logminer_lease_acquired_timestamp_seconds 1796548500.25
         # HELP logminer_log_replication_held_bytes active log of the included databases whose log waits on REPLICATION, together (the bookmark makes that the usual reason; the size tells)
         # TYPE logminer_log_replication_held_bytes gauge
         logminer_log_replication_held_bytes 101187584
@@ -148,12 +157,6 @@ public sealed class MetricsTests
         # HELP logminer_log_held_over_limit_max_seconds the longest an included database has held more than MaxHeldLogMb of active log waiting on REPLICATION, sampled without a break
         # TYPE logminer_log_held_over_limit_max_seconds gauge
         logminer_log_held_over_limit_max_seconds 1500
-        # HELP logminer_release_lag_max_seconds the longest acknowledged and saved log behind a bookmark has waited to be released (normally up to two release intervals)
-        # TYPE logminer_release_lag_max_seconds gauge
-        logminer_release_lag_max_seconds 12.5
-        # HELP logminer_lease_acquired_timestamp_seconds when this instance acquired the lease
-        # TYPE logminer_lease_acquired_timestamp_seconds gauge
-        logminer_lease_acquired_timestamp_seconds 1796548500.25
         # HELP logminer_runs_failed_total runs that ended with an error and were started again
         # TYPE logminer_runs_failed_total counter
         logminer_runs_failed_total 0
@@ -166,7 +169,7 @@ public sealed class MetricsTests
     [Fact]
     public void Active_with_everything()
     {
-        Assert.Equal(Lf(ActiveBusy), Render(Phase.Active, new FixedSource(Busy()), new FixedSink(new SinkHealth("nats-jetstream", true, 4))));
+        Assert.Equal(Lf(ActiveBusy), Render(Phase.Active, new FixedSource(Busy()), new FixedSink(new SinkHealth("nats-jetstream", true, 4)), LogMetrics()));
     }
 
     private const string ActiveQuiet = """
@@ -288,8 +291,17 @@ public sealed class MetricsTests
     [Fact]
     public void The_SQL_Server_source_waiting_for_the_lease()
     {
-        var status = new SourceStatus([], SqlServerSource.Metrics(null, Log()));
-        Assert.Equal(Lf(SqlServerStandby), Render(Phase.Standby, new FixedSource(status), new FixedSink(new SinkHealth("nats-jetstream", false))));
+        Assert.Equal(Lf(SqlServerStandby), Render(Phase.Standby, new FixedSource(SourceStatus.None), new FixedSink(new SinkHealth("nats-jetstream", false)), LogMetrics()));
+    }
+
+    /// <summary>A run that starts over (Retrying), or the pause between two runs, when there is no source to ask: the log is served all the same (the provider's
+    /// numbers), when it may grow most.</summary>
+    [Fact]
+    public void The_log_while_a_run_starts_over()
+    {
+        var expected = Lf(SqlServerStandby).Replace("logminer_standby 1\n", "logminer_standby 0\n", StringComparison.Ordinal);
+        Assert.Equal(expected, Render(Phase.Retrying, null, null, LogMetrics()));
+        Assert.Equal(expected, Render(Phase.Starting, new FixedSource(SourceStatus.None), new FixedSink(new SinkHealth("nats-jetstream", false)), LogMetrics()));
     }
 
     /// <summary>
@@ -302,6 +314,7 @@ public sealed class MetricsTests
         var (services, metrics) = NewMetrics();
         using var container = services;
         metrics.Phase = WorkerPhase.Active;
+        metrics.Serve(LogMetrics);
         metrics.Observe(new FixedSource(Busy()), new FixedSink(new SinkHealth("nats-jetstream", true, 4)));
         _ = metrics.Prometheus(); // the source's instruments are made when they are first seen
         var seen = new List<(Instrument Instrument, double Value, KeyValuePair<string, object?>[] Tags)>();
@@ -445,14 +458,15 @@ public sealed class MetricsTests
         return (services, services.GetRequiredService<LogMinerMetrics>());
     }
 
-    /// <summary>What /metrics says for this phase, source and sink.</summary>
-    private static string Render(Phase phase, ISource source, ISink sink)
+    /// <summary>What /metrics says for this phase, source and sink (none: between two runs), and the source's numbers of no run.</summary>
+    private static string Render(Phase phase, ISource? source, ISink? sink, IReadOnlyList<SourceMetric>? process = null)
     {
         var (services, metrics) = NewMetrics();
         using (services)
         {
             metrics.Phase = (WorkerPhase)(int)phase;
-            metrics.Observe(source, sink);
+            if (process is not null) metrics.Serve(() => process);
+            if (source is not null) metrics.Observe(source, sink!);
             return metrics.Prometheus();
         }
     }

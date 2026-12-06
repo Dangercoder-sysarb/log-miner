@@ -57,6 +57,7 @@ public sealed class CaptureWorker(IOptions<LogMinerSettings> settings, IConfigur
             Stop(2);
             return;
         }
+        metrics.Serve(() => source.Metrics(context)); // in every phase, also between runs
         if (source.Describe(context) is { } origin) log.LogInformation("{Source}", origin);
         if (provider.Describe(SinkSection(s)) is { } destination) log.LogInformation("sink {Type}: {Destination}", provider.Type, destination);
         var delay = TimeSpan.FromSeconds(1);

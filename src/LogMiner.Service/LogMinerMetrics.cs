@@ -37,8 +37,10 @@ public sealed class LogMinerMetrics : IDisposable
     /// <summary>The listener behind /metrics, from its first request on (until then nothing listens, and a histogram costs nothing).</summary>
     private PrometheusText? _text;
     private readonly Lock _gate = new();
-    /// <summary>/metrics in its order: the host's instruments, and the places where the source's go.</summary>
-    private readonly List<(Instrument? Instrument, MetricPlace Place)> _plan = [];
+    /// <summary>/metrics in its order: the host's instruments, the places where the run's numbers go, and (no place) where the source's go that belong to no run.</summary>
+    private readonly List<(Instrument? Instrument, MetricPlace? Place)> _plan = [];
+    /// <summary>The source's numbers that belong to no run (its provider's), served in every phase; null: none.</summary>
+    private Func<IReadOnlyList<SourceMetric>>? _process;
     private readonly ConcurrentDictionary<string, Lazy<Instrument>> _sourceInstruments = new(StringComparer.Ordinal);
     private volatile WorkerPhase _phase;
     private ISource? _source;
@@ -83,6 +85,7 @@ public sealed class LogMinerMetrics : IDisposable
         Gauge("logminer_sink_healthy", null, "1 while the destination is connected", s => s.Active && s.Sink is { } h ? [h.Healthy ? 1 : 0] : []);
         Gauge("logminer_sink_pending_messages", "{message}", "messages sent and not acknowledged", s => s.Active && s.Sink is { } h ? [h.PendingMessages] : []);
         Place(MetricPlace.End);
+        _plan.Add((null, null)); // the source's numbers of no run (the SQL Server source: the log), in every phase
         // what the host knows of every source, in every phase
         Counter("logminer_runs_failed_total", "{run}", "runs that ended with an error and were started again", s => [s.RunsFailed]);
         Gauge("logminer_publish_lag_max_seconds", "s",
@@ -109,6 +112,9 @@ public sealed class LogMinerMetrics : IDisposable
         get => _phase;
         set => _phase = value;
     }
+
+    /// <summary>Where the source's numbers that belong to no run come from (its provider's), for the life of the process.</summary>
+    internal void Serve(Func<IReadOnlyList<SourceMetric>> process) => _process = process;
 
     /// <summary>The source and sink of the run that is starting.</summary>
     internal void Observe(ISource source, ISink sink)
@@ -163,7 +169,8 @@ public sealed class LogMinerMetrics : IDisposable
         foreach (var (instrument, place) in _plan)
         {
             if (instrument is not null) { Write(instrument); continue; }
-            foreach (var name in (snapshot.Status?.Metrics ?? []).Where(m => m.Place == place).Select(m => m.Name).Distinct(StringComparer.Ordinal))
+            var names = place is { } p ? (snapshot.Status?.Metrics ?? []).Where(m => m.Place == p) : snapshot.Process;
+            foreach (var name in names.Select(m => m.Name).Distinct(StringComparer.Ordinal))
                 if (_sourceInstruments.TryGetValue(name, out var source)) Write(source.Value);
         }
         // a histogram once it has a value (OTLP has none before either)
@@ -181,18 +188,19 @@ public sealed class LogMinerMetrics : IDisposable
 
     private Measurement<double>[] Measure(Func<Snapshot, IEnumerable<double>> values) => values(Current()).Select(v => new Measurement<double>(v)).ToArray();
 
-    /// <summary>The source's own number as an instrument of its own, made when it is first seen: while it captures, and what it says while it waits as the
-    /// standby. A counter's value is what this process counted.</summary>
+    /// <summary>The source's own number as an instrument of its own, made when it is first seen: the run's while it captures, and what it says while it waits as
+    /// the standby (a counter's value is what this process counted); the provider's in every phase, as they are.</summary>
     private Instrument SourceInstrument(SourceMetric m)
     {
         var name = "logminer_" + m.Name;
+        static KeyValuePair<string, object?>[] Tags(SourceMetric x) => (x.Labels ?? []).Select(l => new KeyValuePair<string, object?>(l.Key, l.Value)).ToArray();
         Measurement<double>[] Values()
         {
             var s = Current();
-            if (!s.Active && !(s.Phase == WorkerPhase.Standby && s.Status is not null)) return [];
-            return s.Status!.Metrics.Where(x => x.Name == m.Name)
-                .Select(x => new Measurement<double>(x.Type == MetricType.Counter ? s.Counted.Source.GetValueOrDefault(Key(x)) : x.Value,
-                    (x.Labels ?? []).Select(l => new KeyValuePair<string, object?>(l.Key, l.Value)).ToArray())).ToArray();
+            var run = s.Active || (s.Phase == WorkerPhase.Standby && s.Status is not null)
+                ? s.Status!.Metrics.Where(x => x.Name == m.Name).Select(x => new Measurement<double>(x.Type == MetricType.Counter ? s.Counted.Source.GetValueOrDefault(Key(x)) : x.Value, Tags(x)))
+                : [];
+            return run.Concat(s.Process.Where(x => x.Name == m.Name).Select(x => new Measurement<double>(x.Value, Tags(x)))).ToArray();
         }
         return m.Type == MetricType.Counter ? _meter.CreateObservableCounter(name, Values, m.Unit, m.Help) : _meter.CreateObservableGauge(name, Values, m.Unit, m.Help);
     }
@@ -215,10 +223,11 @@ public sealed class LogMinerMetrics : IDisposable
             var (source, sink) = (_source, _sink);
             var status = source?.Status;
             if (status is not null) Remember(status);
+            var process = _process?.Invoke() ?? [];
             var now = DateTimeOffset.UtcNow;
             var lag = status?.Streams.Where(x => x.PublishLag is not null && now - x.PublishLagAt < Recently).Select(x => Math.Max(0, x.PublishLag!.Value.TotalSeconds)).DefaultIfEmpty(0).Max() ?? 0;
-            var snapshot = new Snapshot(_phase, status, sink?.Health, _ended + _run, _beating, _acting, _lastPublished, _lastHeartbeat, Interlocked.Read(ref _runsFailed), lag);
-            foreach (var m in status?.Metrics ?? [])
+            var snapshot = new Snapshot(_phase, status, sink?.Health, _ended + _run, _beating, _acting, _lastPublished, _lastHeartbeat, Interlocked.Read(ref _runsFailed), lag, process);
+            foreach (var m in (status?.Metrics ?? []).Concat(process))
             {
                 if (_sourceInstruments.ContainsKey(m.Name)) continue;
                 var lazy = _sourceInstruments.GetOrAdd(m.Name, _ => new Lazy<Instrument>(() => SourceInstrument(m)));
@@ -282,8 +291,9 @@ public sealed class LogMinerMetrics : IDisposable
     /// <param name="LastHeartbeat">When the newest heartbeat was acknowledged (Unix seconds; 0: none yet).</param>
     /// <param name="RunsFailed">Runs that ended with an error since the process started.</param>
     /// <param name="PublishLagMax">The largest publish lag of a database's newest batch acknowledged recently (seconds; 0: none).</param>
+    /// <param name="Process">The source's numbers that belong to no run.</param>
     private sealed record Snapshot(WorkerPhase Phase, SourceStatus? Status, SinkHealth? Sink, Counts Counted, bool Beating, bool Acting, double LastPublished, double LastHeartbeat,
-                                   long RunsFailed, double PublishLagMax)
+                                   long RunsFailed, double PublishLagMax, IReadOnlyList<SourceMetric> Process)
     {
         /// <summary>Capturing, with a source to say what.</summary>
         public bool Active => Phase == WorkerPhase.Active && Status is not null;

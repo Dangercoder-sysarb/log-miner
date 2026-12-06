@@ -105,6 +105,8 @@ public sealed class PluginTests
             Assert.False(sinks.Current!.Started);
             sources.EndStandby();
 
+            // active first: the counters are there in every phase, and the source may have published all before the host knows that it captures
+            await UntilAsync(port, "/metrics", 200, "active", "logminer_active 1\n", lines);
             var metrics = await UntilAsync(port, "/metrics", 200, "active, everything published", "logminer_events_published_total 10\n", lines);
             foreach (var line in new[]
             {

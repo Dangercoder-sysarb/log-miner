@@ -1,5 +1,5 @@
 # The alert rules of infra/monitoring/prometheus-rules.yaml as a PrometheusRule of the Prometheus Operator (the groups are the same, word for word:
-# MonitoringTests checks it). What each alert means and what to do: docs/monitoring.md. If your Prometheus selects rules by a label (ruleSelector,
+# MonitoringRulesTests checks it). What each alert means and what to do: docs/monitoring.md. If your Prometheus selects rules by a label (ruleSelector,
 # e.g. release: prometheus with kube-prometheus-stack), add it with a patch in the overlay.
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule

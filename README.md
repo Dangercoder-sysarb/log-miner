@@ -139,8 +139,8 @@ database once per interval, so that quiet databases have changes too. Details: [
 ## Monitoring
 
 `/metrics` (Prometheus text, on `HealthPort`) on both instances, and the same metrics over OTLP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set: the phase, the
-streams, what was published, the sink, heartbeats, and who holds the log of the instance's databases, how much and for how long (the standby says so too,
-while the active instance is gone or stuck). The alerting is the monitoring stack's: example rules in `infra/monitoring/prometheus-rules.yaml` (also as a
+streams, what was published, the sink, heartbeats, and who holds the log of the instance's databases, how much and for how long (in every phase: the
+standby says so too while the active instance is gone or stuck, and so does an instance whose runs start over). The alerting is the monitoring stack's: example rules in `infra/monitoring/prometheus-rules.yaml` (also as a
 `PrometheusRule`, `infra/k8s/components/monitoring`) for no active instance, a gap, log held too long or too large, release blocked, heartbeats and more,
 each with a runbook: [docs/monitoring.md](docs/monitoring.md).
 
