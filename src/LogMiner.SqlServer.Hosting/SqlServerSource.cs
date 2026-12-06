@@ -26,8 +26,24 @@ public sealed class SqlServerSourceProvider : ISourceProvider
         if (s.Signal.FullPollIntervalMs < 1 || s.Signal.HotPollIntervalMs < 1) return "the doorbell's poll intervals must be positive";
         if (string.IsNullOrWhiteSpace(s.ServerName)) return "ServerName is not set: set LogMiner__ServerName, the same in every instance (pod) that captures this SQL Server (it names the lease, the positions and the subjects)";
         if (EventEncoder.TemplateProblem(s.Routing.DestinationTemplate) is { } template) return template;
+        if (HeartbeatProblem(s) is { } heartbeat) return heartbeat;
         _ = SqlTarget.Resolve(s, OperatingSystem.IsWindows()); // an ArgumentException names the setting that is wrong
         return null;
+    }
+
+    public const int MaxHeartbeatIntervalSeconds = 3600;
+
+    /// <summary>Only what is used is checked: with heartbeats off (the default) a template of four parts for tables is as good as before.</summary>
+    private static string? HeartbeatProblem(SqlServerSourceSettings s)
+    {
+        var h = s.Heartbeat;
+        if (h.IntervalSeconds < 0) return "Heartbeat:IntervalSeconds must not be negative (0: no heartbeats)";
+        // more than a dead man's switch can use; and the action query's timer would end the engine above 49 days
+        if (h.IntervalSeconds > MaxHeartbeatIntervalSeconds) return $"Heartbeat:IntervalSeconds must be at most {MaxHeartbeatIntervalSeconds} (an hour)";
+        if (h.IntervalSeconds == 0)
+            return string.IsNullOrWhiteSpace(h.ActionQuery) ? null : "Heartbeat:ActionQuery runs once per Heartbeat:IntervalSeconds, which is 0 (off): set an interval, or remove the query";
+        if (h.ActionQueryTimeoutSeconds < 1) return "Heartbeat:ActionQueryTimeoutSeconds must be at least 1";
+        return EventEncoder.HeartbeatTemplateProblem(h.DestinationTemplate, s.Routing.DestinationTemplate) is { } why ? $"Heartbeat:DestinationTemplate: {why}" : null;
     }
 
     public string? Describe(SourceContext context) => $"SQL Server: {SqlTarget.Describe(SqlTarget.Resolve(Settings(context), OperatingSystem.IsWindows()))}";
@@ -58,6 +74,7 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
     private DoorbellSignal? _signal;
     private ICheckpointStore? _checkpoints;
     private SqlStateStore? _sqlState;
+    private TimeSpan _heartbeats;
 
     public async Task<int?> StartAsync(ISink sink, ISourceHost host, CancellationToken ct)
     {
@@ -99,7 +116,20 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
         }
         if (s.Routing.PartitionKey != PartitionKeyMode.Database)
             _log.LogWarning("messages are in order per {Key} only: consumers cannot compare positions (commit_lsn, seq) of a whole database, and historical loads cannot be verified", s.Routing.PartitionKey);
-        var encoder = new EventEncoder(new EncoderOptions { ServerName = s.ServerName, DestinationTemplate = s.Routing.DestinationTemplate, PartitionKey = s.Routing.PartitionKey });
+        var interval = TimeSpan.FromSeconds(Math.Max(0, s.Heartbeat.IntervalSeconds));
+        var actionQuery = string.IsNullOrWhiteSpace(s.Heartbeat.ActionQuery) ? null : s.Heartbeat.ActionQuery;
+        _heartbeats = interval;
+        if (interval > TimeSpan.Zero && context.AcknowledgedLocally)
+        {
+            // the acknowledgement of what came before would only mean "on this host's disk": the heartbeat's claim would be false at the destination
+            _heartbeats = TimeSpan.Zero;
+            _log.LogWarning("heartbeats are off: the spool acknowledges what is on this host's disk (Sink:Spool:AckOn=Spooled), and a heartbeat would claim that the destination has it{Action}",
+                actionQuery is null ? "" : " (the heartbeat action query still runs)");
+        }
+        var encoder = new EventEncoder(new EncoderOptions
+        {
+            ServerName = s.ServerName, DestinationTemplate = s.Routing.DestinationTemplate, PartitionKey = s.Routing.PartitionKey, HeartbeatDestinationTemplate = s.Heartbeat.DestinationTemplate,
+        });
         _signal = new DoorbellSignal(new DoorbellOptions
         {
             ConnectionString = connectionString,
@@ -115,7 +145,13 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
         {
             ConnectionString = connectionString,
             Scope = s.Scope,
-            Settings = new CaptureSettings { StartPosition = s.StartPosition, MaxRowsPerRead = s.MaxRowsPerRead, MaxBufferedBytes = Math.Max(1, s.MaxBufferedMb) * 1024L * 1024, OnGap = onGap },
+            Settings = new CaptureSettings
+            {
+                StartPosition = s.StartPosition, MaxRowsPerRead = s.MaxRowsPerRead, MaxBufferedBytes = Math.Max(1, s.MaxBufferedMb) * 1024L * 1024, OnGap = onGap, HeartbeatInterval = _heartbeats,
+            },
+            HeartbeatActionQuery = actionQuery,
+            HeartbeatActionInterval = interval,
+            HeartbeatActionTimeout = TimeSpan.FromSeconds(Math.Max(1, s.Heartbeat.ActionQueryTimeoutSeconds)),
             Gaps = gaps,
             MaxHeldLogMb = s.MaxHeldLogMb,
             Workers = s.Workers,
@@ -132,6 +168,18 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
         _log.LogInformation("logminer starting: server {Server}, sink {Sink}, scope {Scope}, start {Start}", s.ServerName, sink.Name, s.Scope, s.StartPosition);
         await _engine.StartAsync(ct);
         _log.LogInformation("capturing {Count} databases", _engine.Captures.Count);
+        if (_heartbeats > TimeSpan.Zero)
+        {
+            _log.LogInformation("heartbeats: one per database every {Seconds} s when its stream has caught up, on {Template}", s.Heartbeat.IntervalSeconds, s.Heartbeat.DestinationTemplate);
+            if (sink.HeartbeatRetention is { } kept)
+            {
+                // measured: a heartbeat of a database with a name of a usual length takes 518 bytes in a JetStream stream (file storage, nats-server 2.15.3)
+                var perDay = 86400.0 / s.Heartbeat.IntervalSeconds;
+                _log.LogWarning("heartbeats: {Retention}. With {Databases} databases that is about {Megabytes:F0} MB a day ({PerDay:F0} heartbeats of ~520 bytes per database)",
+                    kept, _engine.Captures.Count, _engine.Captures.Count * perDay * 520 / 1e6, perDay);
+            }
+        }
+        if (actionQuery is not null) _log.LogInformation("heartbeat action query: run in every captured database every {Seconds} s", s.Heartbeat.IntervalSeconds);
         return null;
     }
 
@@ -187,8 +235,11 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
             var (engine, signal) = (_engine, _signal);
             if (engine is null) return SourceStatus.None;
             var captures = engine.Captures;
+            var (beats, now) = (_heartbeats, DateTimeOffset.UtcNow);
             var streams = captures.Select(c => new StreamStatus(c.Name, c.State switch { CaptureState.Running => StreamState.Running, CaptureState.Faulted => StreamState.Faulted, _ => StreamState.Idle },
-                c.Fault, c.State == CaptureState.Faulted ? c.RetryAt : null, c.EventsPublished, c.LastPublishedAt == default ? null : c.LastPublishedAt, c.Gaps, c.OpenTransactions)).ToArray();
+                c.Fault, c.State == CaptureState.Faulted ? c.RetryAt : null, c.EventsPublished, c.LastPublishedAt == default ? null : c.LastPublishedAt, c.Gaps, c.OpenTransactions,
+                c.HeartbeatsSent, c.HeartbeatFailures, c.LastHeartbeatAt, c.HeartbeatError, c.HeartbeatErrorAt,
+                HeartbeatStale: beats > TimeSpan.Zero && now - (c.LastHeartbeatAt ?? c.Started) > 3 * beats)).ToArray();
             var metrics = new List<SourceMetric>
             {
                 new("databases_not_opened", MetricType.Gauge, "included databases that cannot be opened and are not captured", engine.NotOpened.Count, MetricPlace.Streams),
@@ -203,7 +254,11 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
                 metrics.Add(new("doorbell_found_by_audit_total", MetricType.Counter, "log writes the audit found before the push", signal.FoundByAudit));
             }
             metrics.Add(new("early_reads_total", MetricType.Counter, "reads repeated because a pushed block was not on disk yet", engine.BellRetries));
-            return new SourceStatus(streams, metrics);
+            // with spooled acknowledgements there are no heartbeat messages, but the action query runs all the same
+            var actions = settings.Heartbeat.IntervalSeconds > 0 && !string.IsNullOrWhiteSpace(settings.Heartbeat.ActionQuery);
+            var heartbeats = beats <= TimeSpan.Zero && !actions ? null
+                : new HeartbeatStatus(beats, engine.HeartbeatActionRuns, engine.HeartbeatActionFailures, engine.HeartbeatActionError, engine.HeartbeatActionErrorAt);
+            return new SourceStatus(streams, metrics, heartbeats);
         }
     }
 

@@ -54,6 +54,17 @@ public sealed class CaptureWorker(IOptions<LogMinerSettings> settings, IConfigur
         Source(MetricPlace.Publishing);
         // with nothing published yet the time is 0001-01-01, as it always was; without a stream there is no time
         if (streams.Count > 0) Metric("last_published_timestamp_seconds", "gauge", "when the newest event was acknowledged", (streams.Max(s => s.LastPublishedAt) ?? default).ToUnixTimeMilliseconds() / 1000.0);
+        if (status.Heartbeats is { } beats) // only when the source sends them: with heartbeats off, /metrics is what it was
+        {
+            if (beats.Interval > TimeSpan.Zero) // (zero: only the action query runs, with spooled acknowledgements)
+            {
+                Metric("heartbeats_total", "counter", "heartbeats the destination acknowledged since this run began (none of them is an event)", streams.Sum(s => s.HeartbeatsSent));
+                Metric("heartbeat_failures_total", "counter", "heartbeats that failed since this run began (the data is not affected)", streams.Sum(s => s.HeartbeatFailures));
+                Metric("heartbeat_last_success_timestamp_seconds", "gauge", "when the newest heartbeat was acknowledged (0: none yet)", (streams.Max(s => s.LastHeartbeatAt) is { } last ? last.ToUnixTimeMilliseconds() : 0) / 1000.0);
+                Metric("heartbeat_stale_databases", "gauge", "databases without a heartbeat for three intervals: stuck, faulted or not caught up", streams.Count(s => s.HeartbeatStale));
+            }
+            Metric("heartbeat_action_failures_total", "counter", "runs of the heartbeat action query that failed since this run began", beats.ActionFailures);
+        }
         if (sink is not null)
         {
             var h = sink.Health;
@@ -225,14 +236,29 @@ public sealed class CaptureWorker(IOptions<LogMinerSettings> settings, IConfigur
     private void LogHealth()
     {
         if (_source is not { } source || _sink is not { } sink) return;
-        var streams = source.Status.Streams;
+        var status = source.Status;
+        var streams = status.Streams;
         var faulted = streams.Where(s => s.State == StreamState.Faulted).ToList();
         var h = sink.Health;
         if (h.LastError is not null && h.LastErrorAt > DateTimeOffset.UtcNow - TimeSpan.FromMinutes(5)) log.LogWarning("health: sink error at {At:O}: {Error}", h.LastErrorAt, h.LastError);
         log.LogInformation("health: {Dbs} databases, {Events} events, {Open} open txns, {Faulted} faulted; sink {Sink} healthy={Healthy} pending={Pending} oldest={Oldest}",
             streams.Count, streams.Sum(s => s.EventsPublished), streams.Sum(s => s.OpenTransactions), faulted.Count, h.Sink, h.Healthy, h.PendingMessages, h.OldestPendingAge);
+        if (status.Heartbeats is { } beats) LogHeartbeats(streams, beats);
         source.LogHealth();
         foreach (var f in faulted.Take(5)) log.LogWarning("faulted: {Database}: {Fault} (retry at {Retry:O})", f.Name, f.Fault, f.RetryAt);
+    }
+
+    /// <summary>Only what is wrong: databases that went silent, heartbeats that failed lately, an action query that fails.</summary>
+    private void LogHeartbeats(IReadOnlyList<StreamStatus> streams, HeartbeatStatus beats)
+    {
+        var recently = DateTimeOffset.UtcNow - TimeSpan.FromMinutes(5);
+        var stale = streams.Where(s => s.HeartbeatStale).ToList();
+        if (stale.Count > 0)
+            log.LogWarning("health: {Count} database(s) have sent no heartbeat for {Seconds:F0} s (stuck, faulted or not caught up), e.g. {Db}", stale.Count, 3 * beats.Interval.TotalSeconds, stale[0].Name);
+        if (streams.Where(s => s.HeartbeatErrorAt > recently).MaxBy(s => s.HeartbeatErrorAt) is { } failing)
+            log.LogWarning("health: heartbeats failed {Failures} time(s) since the start, the newest of {Db} at {At:O}: {Error}", streams.Sum(s => s.HeartbeatFailures), failing.Name, failing.HeartbeatErrorAt, failing.HeartbeatError);
+        if (beats.ActionErrorAt > recently)
+            log.LogWarning("health: the heartbeat action query failed {Failures} of {Runs} time(s) since the start, the newest at {At:O}: {Error}", beats.ActionFailures, beats.ActionRuns, beats.ActionErrorAt, beats.ActionError);
     }
 
     public override async Task StopAsync(CancellationToken cancellationToken)

@@ -84,9 +84,10 @@ internal static class Program
         // while following, a difference is said when it is found; the report comes at the end
         if (follow) verifier.OnDifference = d => Console.Error.WriteLine($"DIFFERENT {d}");
         var notes = new List<string>();
+        var facts = new StreamFacts();
         try
         {
-            await ReadAsync(verifier, connection, stream, subject, follow, notes, stop.Token).ConfigureAwait(false);
+            await ReadAsync(verifier, connection, stream, subject, follow, notes, facts, stop.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
         {
@@ -99,6 +100,14 @@ internal static class Program
         }
 
         var report = verifier.Report();
+        if (facts.Deleted > 0)
+        {
+            // A roll-up of heartbeats leaves a hole where each one it replaced was, and the server keeps no subject of what it removed: on a stream that allows
+            // roll-ups and holds heartbeats the holes cannot be told from deleted changes. A change that is missing is what the comparisons find.
+            notes.Add(facts.Rollups && report.Heartbeats > 0
+                ? string.Create(CultureInfo.InvariantCulture, $"{facts.Deleted} message(s) inside the stream are not there any more: it allows roll-ups and keeps only the newest heartbeat of each database, and what a roll-up replaced cannot be told from a deleted change (the server keeps no subject of either); a change that is missing shows below, in the comparisons")
+                : string.Create(CultureInfo.InvariantCulture, $"{facts.Deleted} message(s) inside the stream are gone (deleted, or removed by a limit per subject)"));
+        }
         if (json) Console.Out.WriteLine(report.ToJson());
         else
         {
@@ -113,7 +122,14 @@ internal static class Program
         return !report.Clean ? 1 : strict && report.Count(Verdict.NotVerifiedYet) + report.Count(Verdict.CannotBeVerified) > 0 ? 3 : 0;
     }
 
-    private static async Task ReadAsync(StreamVerifier verifier, NatsConnectionOptions connection, string streamName, string subject, bool follow, List<string> notes, CancellationToken ct)
+    /// <summary>What the stream's state says before it is read: messages inside it that are not there, and whether it allows roll-ups.</summary>
+    private sealed class StreamFacts
+    {
+        public long Deleted;
+        public bool Rollups;
+    }
+
+    private static async Task ReadAsync(StreamVerifier verifier, NatsConnectionOptions connection, string streamName, string subject, bool follow, List<string> notes, StreamFacts facts, CancellationToken ct)
     {
         var nats = new NatsConnection(connection.ApplyTo(NatsOpts.Default with
         {
@@ -130,7 +146,8 @@ internal static class Program
             var state = stream.Info.State;
             notes.Add(string.Create(CultureInfo.InvariantCulture, $"stream {streamName} at {connection.Servers}: {state.Messages} message(s), sequence {state.FirstSeq} to {state.LastSeq}, the first of {state.FirstTs}; subject {subject}"));
             if (state.FirstSeq > 1) notes.Add(string.Create(CultureInfo.InvariantCulture, $"the stream no longer holds its first {state.FirstSeq - 1} message(s) (limits or a purge): a table is verified from its first complete load that is still in the stream"));
-            if (state.NumDeleted > 0) notes.Add(string.Create(CultureInfo.InvariantCulture, $"{state.NumDeleted} message(s) inside the stream are gone (deleted, or removed by a limit per subject)"));
+            // what this says depends on whether heartbeats are among what is read: said after the read
+            (facts.Deleted, facts.Rollups) = (state.NumDeleted, stream.Info.Config.AllowRollupHdrs && !stream.Info.Config.DenyPurge);
             foreach (var n in notes) Console.Error.WriteLine(n);
 
             var consumer = await js.CreateOrderedConsumerAsync(streamName, new NatsJSOrderedConsumerOpts { FilterSubjects = [subject], DeliverPolicy = ConsumerConfigDeliverPolicy.All }, ct).ConfigureAwait(false);

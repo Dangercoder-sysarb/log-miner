@@ -33,6 +33,14 @@ public sealed record Checkpoint(string Database, string Incarnation, Lsn Restart
     public Checkpoint? Rewound() => Safe is not { } s ? null
         : this with { RestartLsn = s.Held ? s.CommitLsn : s.RestartLsn, LastCommitLsn = s.CommitLsn, LastBeginLsn = s.BeginLsn, Held = s.Held, Settled = false, Receipt = null };
 
+    /// <summary>
+    /// The position to go on from when the destination has lost what it acknowledged and there is no safe position (<see cref="Rewound"/> is null):
+    /// everything the log still holds is published again, from <paramref name="oldest"/>, the record it begins with now. What began before that may be
+    /// lost: the gap reaches up to it. Reading starts there and not wherever the log begins by then, so a truncation before the first read is noticed
+    /// like any other.
+    /// </summary>
+    public Checkpoint StartingOver(Lsn oldest) => this with { RestartLsn = oldest, LastCommitLsn = default, LastBeginLsn = default, Held = false, Settled = false, Receipt = null };
+
     public string Serialize() => string.Create(CultureInfo.InvariantCulture,
         $"{RestartLsn}|{LastCommitLsn}|{LastBeginLsn}|{UpdatedAt.ToUnixTimeMilliseconds()}|{Incarnation}|{(Held ? 1 : 0)}|{ResumedAt}|{(ResumedInGap ? 1 : 0)}|{(Settled ? 1 : 0)}|{Uri.EscapeDataString(Receipt ?? "")}|{Safe?.RestartLsn}|{Safe?.CommitLsn}|{Safe?.BeginLsn}|{Safe?.Held}");
 

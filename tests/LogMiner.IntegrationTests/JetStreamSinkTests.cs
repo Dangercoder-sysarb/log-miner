@@ -14,13 +14,14 @@ using NATS.Client.Core;
 using NATS.Client.JetStream;
 using NATS.Client.JetStream.Models;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace LogMiner.IntegrationTests;
 
 /// <summary>The JetStream sink against a real server that is stopped, restarted, purged and lied about. Skipped (passes trivially) when no
 /// nats-server is found (LOGMINER_NATS_SERVER, or ~/tools/nats-server).</summary>
 #pragma warning disable CA1001
-public sealed class JetStreamSinkTests : IDisposable
+public sealed class JetStreamSinkTests(ITestOutputHelper output) : IDisposable
 {
     private static readonly string? Exe = Executables.NatsServer;
 
@@ -28,6 +29,7 @@ public sealed class JetStreamSinkTests : IDisposable
     private readonly int _port = FreePort();
     private readonly int _monitor = FreePort();
     private Process? _server;
+    private string _login = ""; // user:password@ of the test's own connections, when the server has users
 
     private static int FreePort()
     {
@@ -36,12 +38,20 @@ public sealed class JetStreamSinkTests : IDisposable
         return ((IPEndPoint)l.LocalEndpoint).Port;
     }
 
-    private string Url => $"nats://127.0.0.1:{_port}";
+    private string Url => $"nats://{_login}127.0.0.1:{_port}";
 
-    private async Task StartServerAsync()
+    /// <param name="settings">More of the server's configuration (users and their permissions), or null: none.</param>
+    private async Task StartServerAsync(string? settings = null)
     {
         Directory.CreateDirectory(_dir);
-        _server = Process.Start(new ProcessStartInfo(Exe!, $"-a 127.0.0.1 -p {_port} -m {_monitor} -js -sd \"{_dir}\"") { UseShellExecute = false, RedirectStandardError = true, RedirectStandardOutput = true, CreateNoWindow = true })!;
+        var arguments = $"-a 127.0.0.1 -p {_port} -m {_monitor} -js -sd \"{_dir}\"";
+        if (settings is not null)
+        {
+            var conf = Path.Combine(_dir, "nats.conf");
+            await File.WriteAllTextAsync(conf, $"listen: \"127.0.0.1:{_port}\"\nhttp: \"127.0.0.1:{_monitor}\"\njetstream {{ store_dir: \"{_dir.Replace('\\', '/')}\" }}\n{settings}\n");
+            arguments = $"-c \"{conf}\"";
+        }
+        _server = Process.Start(new ProcessStartInfo(Exe!, arguments) { UseShellExecute = false, RedirectStandardError = true, RedirectStandardOutput = true, CreateNoWindow = true })!;
         _server.BeginErrorReadLine(); _server.BeginOutputReadLine();
         for (var i = 0; i < 200; i++)
         {
@@ -65,9 +75,17 @@ public sealed class JetStreamSinkTests : IDisposable
         try { Directory.Delete(_dir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
 
-    private JetStreamSink Sink(double ackTimeout = 2, double duplicateWindow = 120) => new(new JetStreamSinkOptions { Url = Url, StreamName = "T", AckTimeout = TimeSpan.FromSeconds(ackTimeout), DuplicateWindow = TimeSpan.FromSeconds(duplicateWindow) });
+    private JetStreamSink Sink(double ackTimeout = 2, double duplicateWindow = 120, bool allowRollup = false) =>
+        new(new JetStreamSinkOptions { Url = Url, StreamName = "T", AckTimeout = TimeSpan.FromSeconds(ackTimeout), DuplicateWindow = TimeSpan.FromSeconds(duplicateWindow), AllowRollup = allowRollup });
 
     private static SinkMessage Msg(string id, string key = "db", string? payload = null) => new() { Database = key, Destination = "cdc.s." + new string(key.Where(char.IsAsciiLetterOrDigit).ToArray()), Key = key, MessageId = id, Payload = Encoding.UTF8.GetBytes(payload ?? id) };
+
+    /// <summary>A heartbeat of the database: on a subject of its own (a roll-up purges the rest of its subject).</summary>
+    private static SinkMessage Beat(string id, string key = "db", string? destination = null) => new()
+    {
+        Database = key, Kind = SinkMessageKind.Heartbeat, Destination = destination ?? "cdc.s." + new string(key.Where(char.IsAsciiLetterOrDigit).ToArray()) + "._heartbeat", Key = key,
+        MessageId = id, Payload = Encoding.UTF8.GetBytes(id),
+    };
 
     private static async Task SendAsync(JetStreamSink sink, params SinkMessage[] messages) => await (await sink.SendAsync(messages, CancellationToken.None)).WaitAsync(TimeSpan.FromSeconds(20));
 
@@ -102,16 +120,21 @@ public sealed class JetStreamSinkTests : IDisposable
         return list;
     }
 
-    private async Task<List<(string Id, string Data)>> StoredAsync()
+    private async Task<List<(string Id, string Data)>> StoredAsync() => (await StoredWithHeadersAsync()).Select(m => (m.Id, m.Data)).ToList();
+
+    /// <summary>What the stream holds, in its order (what a roll-up or a delete removed is not there).</summary>
+    private async Task<List<(string Id, string Data, string Headers)>> StoredWithHeadersAsync()
     {
         await using var nats = new NatsConnection(new NatsOpts { Url = Url, HeaderEncoding = Encoding.UTF8 });
         var stream = await new NatsJSContext(nats).GetStreamAsync("T");
-        var list = new List<(string, string)>();
+        var list = new List<(string, string, string)>();
         for (var seq = stream.Info.State.FirstSeq; seq <= stream.Info.State.LastSeq && stream.Info.State.Messages > 0; seq++)
         {
-            var m = (await stream.GetAsync(new StreamMsgGetRequest { Seq = seq })).Message;
-            var headers = Encoding.UTF8.GetString(Convert.FromBase64String(m.Hdrs!));
-            list.Add((headers.Split("\r\n").First(h => h.StartsWith("Nats-Msg-Id: ", StringComparison.Ordinal))["Nats-Msg-Id: ".Length..], Encoding.UTF8.GetString(m.Data.ToArray())));
+            StreamMsgGetResponse got;
+            try { got = await stream.GetAsync(new StreamMsgGetRequest { Seq = seq }); }
+            catch (NatsJSApiException ex) when (ex.Error.Code == 404) { continue; }
+            var headers = Encoding.UTF8.GetString(Convert.FromBase64String(got.Message.Hdrs!));
+            list.Add((headers.Split("\r\n").First(h => h.StartsWith("Nats-Msg-Id: ", StringComparison.Ordinal))["Nats-Msg-Id: ".Length..], Encoding.UTF8.GetString(got.Message.Data.ToArray()), headers));
         }
         return list;
     }
@@ -246,6 +269,31 @@ public sealed class JetStreamSinkTests : IDisposable
         Assert.Empty(await sink.AuditAsync(["db"], CancellationToken.None));
     }
 
+    /// <summary>An audit while acknowledgements come in: what was acknowledged is taken before the stream is read, so one that comes in between is not taken
+    /// for a message the stream lost. Found in the logs of service runs ("the stream ends at 20, but acknowledged 21"): a false CRITICAL that held back
+    /// every release.</summary>
+    [Fact]
+    public async Task An_audit_while_acknowledgements_come_in_finds_nothing_missing()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using var sink = Sink();
+        await sink.StartAsync(CancellationToken.None);
+        var databases = Enumerable.Range(0, 8).Select(i => $"db{i}").ToArray();
+        using var stop = new CancellationTokenSource();
+        var sending = databases.Select(db => Task.Run(async () =>
+        {
+            for (var i = 0; !stop.IsCancellationRequested; i++) await SendAsync(sink, Msg($"{db}-{i}", db));
+        })).ToArray();
+        var (problems, audits) = (new List<string>(), 0);
+        for (var sw = Stopwatch.StartNew(); sw.Elapsed < TimeSpan.FromSeconds(5); audits++)
+            foreach (var (db, why) in await sink.AuditAsync(databases, CancellationToken.None)) problems.Add($"{db}: {why}");
+        await stop.CancelAsync();
+        await Task.WhenAll(sending);
+        output.WriteLine($"{audits} audits while {databases.Length} databases were sent to; {problems.Count} problem(s), e.g. {problems.FirstOrDefault()}");
+        Assert.True(problems.Count == 0, $"{problems.Count} problem(s) in {audits} audits, e.g. {problems.FirstOrDefault()}");
+    }
+
     /// <summary>A heartbeat is acknowledged like any message but is no message of its stream (ISink): the receipt, and what the audit looks for,
     /// stay with the newest change, so a heartbeat the stream does not keep is not missing.</summary>
     [Fact]
@@ -258,11 +306,261 @@ public sealed class JetStreamSinkTests : IDisposable
         await SendAsync(sink, Msg("a"), Msg("b"));
         var receipt = sink.ReceiptOf("db");
         Assert.EndsWith("|2|b", receipt, StringComparison.Ordinal);
-        await SendAsync(sink, new SinkMessage { Database = "db", Kind = SinkMessageKind.Heartbeat, Destination = "cdc.s.db", Key = "db", MessageId = "beat", Payload = Encoding.UTF8.GetBytes("beat") });
+        await SendAsync(sink, Beat("beat"));
         Assert.Equal(receipt, sink.ReceiptOf("db"));
         await using var nats = new NatsConnection(new NatsOpts { Url = Url });
         await (await new NatsJSContext(nats).GetStreamAsync("T")).DeleteMessageAsync(new StreamMsgDeleteRequest { Seq = 3 });
         Assert.Empty(await sink.AuditAsync(["db"], CancellationToken.None));
+    }
+
+    /// <summary>Heartbeats of two databases interleaved with their data, on subjects of their own: a stream it creates with AllowRollup allows roll-ups, so
+    /// it keeps the newest heartbeat of each subject and every data message; receipts are those of the newest changes, and the audit is clean.</summary>
+    [Fact]
+    public async Task Heartbeats_are_rolled_up_and_receipts_and_the_audit_stay_with_the_data()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using var sink = Sink(allowRollup: true);
+        await sink.StartAsync(CancellationToken.None);
+        Assert.Null(sink.HeartbeatRetention);
+        for (var i = 0; i < 5; i++)
+        {
+            await SendAsync(sink, Msg($"a{i}", "db1"));
+            await SendAsync(sink, Beat($"hb-a{i}", "db1"));
+            await SendAsync(sink, Msg($"b{i}", "db2"), Msg($"b{i}x", "db2"));
+            await SendAsync(sink, Beat($"hb-b{i}", "db2"));
+        }
+        var stored = await StoredWithHeadersAsync();
+        Assert.Equal([.. Enumerable.Range(0, 4).SelectMany(i => new[] { $"a{i}", $"b{i}", $"b{i}x" }), "a4", "hb-a4", "b4", "b4x", "hb-b4"], stored.Select(s => s.Id));
+        Assert.All(stored.Where(s => s.Id.StartsWith("hb-", StringComparison.Ordinal)), s => Assert.Contains("Nats-Rollup: sub\r\n", s.Headers, StringComparison.Ordinal));
+        Assert.All(stored.Where(s => !s.Id.StartsWith("hb-", StringComparison.Ordinal)), s => Assert.DoesNotContain("Nats-Rollup", s.Headers, StringComparison.Ordinal));
+        Assert.EndsWith("|a4", sink.ReceiptOf("db1"), StringComparison.Ordinal);
+        Assert.EndsWith("|b4x", sink.ReceiptOf("db2"), StringComparison.Ordinal);
+        Assert.Empty(await sink.AuditAsync(["db1", "db2"], CancellationToken.None));
+        // and another process that is shown the receipts finds them
+        await using var next = Sink(allowRollup: true);
+        await next.StartAsync(CancellationToken.None);
+        var states = await next.VerifyAsync(new Dictionary<string, string> { ["db1"] = sink.ReceiptOf("db1")!, ["db2"] = sink.ReceiptOf("db2")! }, CancellationToken.None);
+        Assert.Equal([ReceiptState.Present, ReceiptState.Present], states.OrderBy(s => s.Key).Select(s => s.Value));
+    }
+
+    /// <summary>The power fails on the NATS host when the newest message it acknowledged is a heartbeat: that heartbeat is gone, nothing else. A new
+    /// connection is checked against the newest change, which it has, so the sink goes on (were it checked against the heartbeat, it would fail for good
+    /// and the run would start again for nothing).</summary>
+    [Fact]
+    public async Task A_heartbeat_that_a_power_failure_took_is_no_loss()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using var sink = Sink();
+        await sink.StartAsync(CancellationToken.None);
+        await SendAsync(sink, Msg("a"));
+        StopServer();
+        var copy = _dir + "-copy";
+        CopyDirectory(_dir, copy); // what NATS has on disk at its last sync
+        await StartServerAsync();
+        await SendUntilAsync(sink, Beat("beat"));
+        StopServer();
+        Directory.Delete(_dir, recursive: true);
+        Directory.Move(copy, _dir);
+        await StartServerAsync();
+        await SendUntilAsync(sink, Msg("b"));
+        Assert.False(sink.Health.Failed);
+        Assert.Equal(["a", "b"], (await StoredAsync()).Select(s => s.Id));
+        Assert.Empty(await sink.AuditAsync(["db"], CancellationToken.None));
+    }
+
+    /// <summary>A heartbeat whose subject the stream does not capture (no responders) fails, alone in its lane: the data before and after it is stored,
+    /// over the same connection, and the audit is clean.</summary>
+    [Fact]
+    public async Task A_heartbeat_the_stream_does_not_capture_costs_only_itself()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using var sink = Sink();
+        await sink.StartAsync(CancellationToken.None);
+        await SendAsync(sink, Msg("a"));
+        var refused = await Assert.ThrowsAnyAsync<Exception>(() => SendAsync(sink, Beat("beat", destination: "hb.s.db")));
+        Assert.Contains("no JetStream stream captures 'hb.s.db'", refused.Message, StringComparison.Ordinal);
+        await SendAsync(sink, Msg("b"), Msg("c"));
+        Assert.Equal(["a", "b", "c"], (await StoredAsync()).Select(s => s.Id));
+        Assert.Equal(1, sink.Connections);
+        Assert.True(sink.Health.Healthy);
+        Assert.Empty(await sink.AuditAsync(["db"], CancellationToken.None));
+    }
+
+    /// <summary>
+    /// A heartbeat nobody answers fails alone, at its deadline: the connection stays, and another database's changes go on over it meanwhile, as fast as
+    /// before (a heartbeat sent late says nothing untrue, and it is no custody). Nobody answers when the account may not publish to its subject (the server
+    /// tells only the connection), or when the stream does not capture it while somebody listens on it (then there is no "no responders"). The same when
+    /// its key is that database's changes' key (two databases named so): a heartbeat's lane is never a change's. Found by a review: the connection was
+    /// given up with every database's changes in it, at every heartbeat.
+    /// </summary>
+    [Theory]
+    [InlineData("not permitted", "db1")]
+    [InlineData("not captured, listened to", "db1")]
+    [InlineData("not permitted", "db2")]
+    public async Task A_heartbeat_nobody_answers_fails_alone(string why, string key)
+    {
+        if (Exe is null) return;
+        const string subject = "cdc.s.db1._heartbeat";
+        var permitted = why != "not permitted";
+        await StartServerAsync(permitted ? null : """
+            authorization { users: [
+              { user: admin, password: pw }
+              { user: lm, password: pw, permissions: { publish: { allow: ["cdc.s.*", "$JS.API.>"] }, subscribe: { allow: ["_INBOX.>"] } } }
+            ] }
+            """);
+        var connection = $"nats://{(permitted ? "" : "lm:pw@")}127.0.0.1:{_port}";
+        if (!permitted) _login = "admin:pw@";
+        await using var admin = new NatsConnection(new NatsOpts { Url = Url });
+        if (permitted) await new NatsJSContext(admin).CreateStreamAsync(new StreamConfig("T", ["cdc.s.*"])); // the heartbeat's subject is not in it
+        await using var listener = await admin.SubscribeCoreAsync<byte[]>("cdc.s.*._heartbeat"); // a dead man's switch on plain NATS
+        await using var sink = new JetStreamSink(new JetStreamSinkOptions { Url = connection, StreamName = "T", AckTimeout = TimeSpan.FromSeconds(2) });
+        await sink.StartAsync(CancellationToken.None);
+        await SendAsync(sink, Msg("warm", "db2"));
+
+        var clock = Stopwatch.StartNew();
+        var beat = await sink.SendAsync([Beat("beat", key, subject)], CancellationToken.None); // handed over, not waited for
+        var times = new List<double>();
+        var (failed, first) = (0, (string?)null);
+        for (var i = 0; clock.Elapsed < TimeSpan.FromSeconds(4); i++)
+        {
+            var sent = Stopwatch.StartNew();
+            try { await SendAsync(sink, Msg($"d{i}", "db2")); times.Add(sent.Elapsed.TotalMilliseconds); await Task.Delay(5); }
+            catch (Exception ex) when (ex is not Xunit.Sdk.XunitException)
+            {
+                failed++;
+                first ??= $"at {clock.Elapsed.TotalSeconds:F2} s: {ex.GetType().Name}: {ex.Message}";
+                await Task.Delay(5);
+            }
+        }
+        var outcome = await Record.ExceptionAsync(() => beat.WaitAsync(TimeSpan.FromSeconds(20)));
+        output.WriteLine($"{why}, key {key}: {times.Count} changes of db2 acknowledged in 4 s, {failed} failed (first {first}); round trip ms: median {Median(times):F2}, max {(times.Count > 0 ? times.Max() : 0):F2}; " +
+                         $"connections opened {sink.Connections}; the heartbeat: {outcome?.GetType().Name}: {outcome?.Message}");
+        Assert.True(failed == 0 && sink.Connections == 1, $"{failed} change(s) of db2 failed ({first}), connections opened: {sink.Connections}");
+        Assert.True(times.Max() < 1000, $"a change of db2 took {times.Max():F0} ms");
+        Assert.Contains("no JetStream acknowledgement", outcome?.Message, StringComparison.Ordinal);
+        Assert.True(sink.Health.Healthy);
+        Assert.Equal(["warm", .. Enumerable.Range(0, times.Count).Select(i => $"d{i}")], (await StoredAsync()).Select(s => s.Id));
+        Assert.Empty(await sink.AuditAsync(["db1", "db2"], CancellationToken.None));
+    }
+
+    private static double Median(List<double> values) => values.Count == 0 ? 0 : values.Order().ElementAt(values.Count / 2);
+
+    /// <summary>
+    /// Whether a stream allows roll-ups is not fixed per connection. One edited to refuse them rejects the next heartbeat's roll-up: that heartbeat fails,
+    /// alone, the data goes on, the sink reads the stream again at once, and the next heartbeat goes without a roll-up, over the same connection. Edited
+    /// back, the next audit reads it, and heartbeats are rolled up again. Found by a review: after such an edit every heartbeat of every database was
+    /// rejected until the connection happened to be replaced, and the documented fix did nothing until then either.
+    /// </summary>
+    [Fact]
+    public async Task An_edit_of_the_stream_changes_what_the_next_heartbeats_do()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using var nats = new NatsConnection(new NatsOpts { Url = Url });
+        var js = new NatsJSContext(nats);
+        await js.CreateStreamAsync(new StreamConfig("T", ["cdc.>"]) { AllowRollupHdrs = true });
+        await using var sink = Sink();
+        await sink.StartAsync(CancellationToken.None);
+        Assert.Null(sink.HeartbeatRetention);
+        await SendAsync(sink, Msg("a"));
+        await SendAsync(sink, Beat("beat1"));
+        var config = (await js.GetStreamAsync("T")).Info.Config;
+        await js.UpdateStreamAsync(config with { AllowRollupHdrs = false });
+        var rejected = await Assert.ThrowsAnyAsync<Exception>(() => SendAsync(sink, Beat("beat2")));
+        Assert.Contains("rollup not permitted", rejected.Message, StringComparison.Ordinal);
+        await SendAsync(sink, Msg("b"));
+        for (var i = 0; i < 100 && sink.HeartbeatRetention is null; i++) await Task.Delay(20); // read again at once, in the background
+        Assert.Contains("nats stream edit T --allow-rollup", sink.HeartbeatRetention, StringComparison.Ordinal);
+        await SendAsync(sink, Beat("beat3"));
+        Assert.Equal(1, sink.Connections);
+        var stored = await StoredWithHeadersAsync();
+        Assert.Equal(["a", "beat1", "b", "beat3"], stored.Select(s => s.Id));
+        Assert.DoesNotContain("Nats-Rollup", stored[^1].Headers, StringComparison.Ordinal);
+        Assert.Empty(await sink.AuditAsync(["db"], CancellationToken.None));
+        // and back again: the next audit reads it
+        await js.UpdateStreamAsync(config with { AllowRollupHdrs = true });
+        Assert.Empty(await sink.AuditAsync(["db"], CancellationToken.None));
+        Assert.Null(sink.HeartbeatRetention);
+        await SendAsync(sink, Beat("beat4"));
+        Assert.Equal(["a", "b", "beat4"], (await StoredAsync()).Select(s => s.Id)); // what it rolls up: the heartbeats before it on its subject
+        Assert.Equal(1, sink.Connections);
+    }
+
+    /// <summary>
+    /// A stream it creates allows roll-ups only when asked (AllowRollup): one that allows them lets anybody who may publish to it purge a subject, a table's
+    /// too, with one message. By default heartbeats go without a roll-up, the stream keeps every one and the sink says so, and a roll-up of a table's subject
+    /// is refused. Found by a review: every stream it created allowed them, with heartbeats off as well. Measured besides: what a heartbeat takes in a stream.
+    /// </summary>
+    [Fact]
+    public async Task A_stream_it_creates_allows_roll_ups_only_when_asked()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using var nats = new NatsConnection(new NatsOpts { Url = Url, HeaderEncoding = Encoding.UTF8 });
+        var js = new NatsJSContext(nats);
+        await using (var sink = Sink())
+        {
+            await sink.StartAsync(CancellationToken.None);
+            Assert.False((await js.GetStreamAsync("T")).Info.Config.AllowRollupHdrs);
+            Assert.Contains("nats stream edit T --allow-rollup", sink.HeartbeatRetention, StringComparison.Ordinal);
+            await SendAsync(sink, Msg("a"));
+            // what one takes: as the engine makes it, of a database with a name of a usual length
+            var encoder = new EventEncoder(new EncoderOptions { ServerName = "sql01" });
+            var before = (await js.GetStreamAsync("T")).Info.State.Bytes;
+            for (var i = 0; i < 100; i++)
+                await SendAsync(sink, encoder.EncodeHeartbeat("tenant_0042", "942A93C48466E6D7A2FDBE2C93EAEC2B-2026-12-0610:00:00.000", new Lsn(0x3D, 0x5A0, 3), DateTimeOffset.UtcNow, new Lsn(0x3D, 0x558, 0x46), TimeSpan.FromSeconds(60), 1796552100250 + i));
+            var bytes = ((await js.GetStreamAsync("T")).Info.State.Bytes - before) / 100.0;
+            output.WriteLine(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"one heartbeat takes {bytes:F0} bytes in the stream (file storage, as nats-server counts it)"));
+            var stored = await StoredWithHeadersAsync();
+            Assert.Equal(101, stored.Count); // every one kept
+            Assert.All(stored, s => Assert.DoesNotContain("Nats-Rollup", s.Headers, StringComparison.Ordinal));
+            // and nobody purges a table's subject with one message
+            var ack = await js.PublishAsync("cdc.s.db", "purge"u8.ToArray(), headers: new NatsHeaders { ["Nats-Rollup"] = "sub" });
+            Assert.ThrowsAny<NatsJSException>(() => ack.EnsureSuccess());
+            Assert.Equal(101, (await StoredAsync()).Count);
+        }
+        await js.DeleteStreamAsync("T");
+        await using (var sink = Sink(allowRollup: true))
+        {
+            await sink.StartAsync(CancellationToken.None);
+            Assert.True((await js.GetStreamAsync("T")).Info.Config.AllowRollupHdrs);
+            Assert.Null(sink.HeartbeatRetention);
+            await SendAsync(sink, Msg("a"));
+            await SendAsync(sink, Beat("beat1"));
+            await SendAsync(sink, Beat("beat2"));
+            Assert.Equal(["a", "beat2"], (await StoredAsync()).Select(s => s.Id));
+        }
+    }
+
+    /// <summary>A stream that exists is not changed: one that does not allow roll-ups keeps every heartbeat, and the sink says so and how to change it; one
+    /// that denies purges cannot allow them (nats-server 2.15 refuses both together, and an edit cannot cancel deny_purge).</summary>
+    [Fact]
+    public async Task Whether_a_stream_keeps_every_heartbeat_is_told()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using var nats = new NatsConnection(new NatsOpts { Url = Url });
+        var js = new NatsJSContext(nats);
+        await js.CreateStreamAsync(new StreamConfig("T", ["cdc.>"]));
+        await using (var sink = Sink())
+        {
+            await sink.StartAsync(CancellationToken.None);
+            Assert.Equal("the stream T does not allow roll-ups, so it keeps every heartbeat for as long as its limits let it (it has no MaxAge); to keep only the newest of each database: nats stream edit T --allow-rollup " +
+                         "(AllowRollup for a stream logminer creates), which lets anybody who may publish to it purge it", sink.HeartbeatRetention);
+            await SendAsync(sink, Beat("beat1"));
+            await SendAsync(sink, Beat("beat2"));
+            Assert.Equal(["beat1", "beat2"], (await StoredAsync()).Select(s => s.Id));
+            Assert.False((await js.GetStreamAsync("T")).Info.Config.AllowRollupHdrs);
+        }
+        await js.CreateStreamAsync(new StreamConfig("P", ["purge.>"]) { DenyPurge = true, MaxAge = TimeSpan.FromDays(3) });
+        await using var denies = new JetStreamSink(new JetStreamSinkOptions { Url = Url, StreamName = "P", StreamSubjects = ["purge.>"] });
+        await denies.StartAsync(CancellationToken.None);
+        Assert.Equal("the stream P denies purges, which roll-ups need, and that cannot be changed: it keeps every heartbeat for 3 days (its MaxAge)", denies.HeartbeatRetention);
+        var refused = await Assert.ThrowsAnyAsync<NatsJSApiException>(() => js.CreateStreamAsync(new StreamConfig("Q", ["q.>"]) { DenyPurge = true, AllowRollupHdrs = true }).AsTask());
+        Assert.Equal(10052, refused.Error.ErrCode);
     }
 
     /// <summary>What has expired is not missing, and what is wrong with one database does not concern the others.</summary>
@@ -316,7 +614,10 @@ public sealed class JetStreamSinkTests : IDisposable
         }
         Assert.Equal((ReceiptState.Present, ReceiptState.Present), (await StateAsync(a), await StateAsync(b)));
         Assert.Equal(ReceiptState.OtherDestination, await StateAsync(a, "OTHER"));
-        Assert.Equal(ReceiptState.Unknown, await StateAsync("something else"));
+        // another kind of sink's receipt: another destination (a recorded gap and a load); one of this kind that cannot be read: it cannot tell
+        Assert.Equal(ReceiptState.OtherDestination, await StateAsync("pg|lm|1|2|x"));
+        Assert.Equal(ReceiptState.OtherDestination, await StateAsync("something else"));
+        Assert.Equal(ReceiptState.Unknown, await StateAsync("js|T|not a time|2|x"));
         StopServer();
         Directory.Delete(_dir, recursive: true);
         Directory.Move(copy, _dir);
@@ -404,9 +705,12 @@ public sealed class JetStreamSinkTests : IDisposable
     }
 
     /// <summary>SQL Server, NATS (one replica) and the miner on one host; the power fails between two syncs of NATS. The position (durable at once) is
-    /// behind rows 4 and 5, the stream (durable at the next sync) is not. Found by a review: they were lost, and nothing said so.</summary>
-    [Fact]
-    public async Task What_the_stream_lost_in_a_power_failure_is_published_again()
+    /// behind rows 4 and 5, the stream (durable at the next sync) is not. Found by a review: they were lost, and nothing said so. With heartbeats
+    /// between the changes (every database's, rolled up), too: they are no receipts, so the loss is noticed the same way.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task What_the_stream_lost_in_a_power_failure_is_published_again(bool heartbeats)
     {
         if (Exe is null) return;
         await StartServerAsync();
@@ -417,17 +721,20 @@ public sealed class JetStreamSinkTests : IDisposable
             var store = new MemoryCheckpointStore();
             async Task<(CaptureEngine Engine, JetStreamSink Sink)> RunAsync()
             {
-                var sink = Sink();
+                var sink = Sink(allowRollup: heartbeats);
                 var engine = new CaptureEngine(new CaptureOptions
                 {
                     ConnectionString = TestServer.ConnectionString(), DatabaseFilter = n => n == db, Workers = 1, CheckpointInterval = TimeSpan.FromMilliseconds(50), ReleaseInterval = TimeSpan.FromSeconds(2),
-                    Settings = new CaptureSettings { StartPosition = StartPosition.Latest }, SweepInterval = TimeSpan.FromSeconds(1), HoldCheckInterval = TimeSpan.FromHours(1),
+                    Settings = new CaptureSettings { StartPosition = StartPosition.Latest, HeartbeatInterval = heartbeats ? TimeSpan.FromMilliseconds(300) : TimeSpan.Zero },
+                    SweepInterval = TimeSpan.FromSeconds(1), HoldCheckInterval = TimeSpan.FromHours(1),
                 }, new DmvPollSignal(TestServer.ConnectionString(), TimeSpan.FromMilliseconds(5)), new EventEncoder(new EncoderOptions { ServerName = "it" }), sink, store);
                 await engine.StartAsync(CancellationToken.None);
                 for (var i = 0; i < 400 && engine.Captures.Any(c => !c.Live || c.HoldingForBaseline); i++) await Task.Delay(20);
                 return (engine, sink);
             }
-            async Task<List<int>> IdsAsync() => (await StoredAsync()).DistinctBy(m => m.Id).Select(m => System.Text.Json.JsonDocument.Parse(m.Data).RootElement.GetProperty("after").GetProperty("id").GetInt32()).ToList();
+            async Task<List<int>> IdsAsync() => (await StoredAsync()).DistinctBy(m => m.Id).Select(m => System.Text.Json.JsonDocument.Parse(m.Data).RootElement)
+                .Where(m => m.GetProperty("op").GetString() != "h").Select(m => m.GetProperty("after").GetProperty("id").GetInt32()).ToList();
+            async Task<int> BeatsAsync() => (await StoredAsync()).Count(m => System.Text.Json.JsonDocument.Parse(m.Data).RootElement.GetProperty("op").GetString() == "h");
             async Task InsertAsync(int id)
             {
                 await TestServer.ExecAsync($"INSERT dbo.t VALUES ({id}, {id});", db);
@@ -458,6 +765,9 @@ public sealed class JetStreamSinkTests : IDisposable
             Assert.Equal([1, 2, 3, 4, 5, 6, 7], await IdsAsync());
             Assert.Null(engine.AuditProblem);
             Assert.Empty(engine.ForeignReleases);
+            // one heartbeat of the database is kept (rolled up), and it came after the newest change
+            Assert.Equal(heartbeats ? 1 : 0, await BeatsAsync());
+            if (heartbeats) Assert.True(engine.Captures.Single().HeartbeatsSent > 5 && engine.Captures.Single().HeartbeatFailures == 0, $"{engine.Captures.Single().HeartbeatsSent} sent, {engine.Captures.Single().HeartbeatFailures} failed");
             await engine.DisposeAsync();
             await sink.DisposeAsync();
         }

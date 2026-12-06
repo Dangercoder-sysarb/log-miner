@@ -122,7 +122,7 @@ public sealed class PluginTests
             Assert.False(sink.SentBeforeStart);
             foreach (var stream in new[] { "s1", "s2" })
             {
-                var of = sink.Messages.Where(m => m.Key == stream).ToList();
+                var of = sink.Messages.Where(m => m.Database == stream).ToList();
                 Assert.Equal(Enumerable.Range(1, 5).Select(n => $"{stream}:{n}").Append($"{stream}:heartbeat:5"), of.Select(m => m.MessageId));
                 Assert.All(of.SkipLast(1), m => Assert.Equal(SinkMessageKind.Change, m.Kind));
                 Assert.Equal(SinkMessageKind.Heartbeat, of[^1].Kind);

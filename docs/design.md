@@ -458,6 +458,59 @@ duplicate window (10 minutes) has passed** since the newest message published be
 the 10-minute window 59 of the 95 changes made after the load were dropped as duplicates, and the copy stayed 62 places off. What is dropped before the
 load, the load brings back.
 
+### Heartbeats
+Optional, off by default (`Heartbeat:IntervalSeconds`, as Debezium's `heartbeat.interval.ms`): a database's stream says how far it has read, also when
+nothing of it changes, and a consumer or an alert can tell a quiet database from a stuck one. The claim of a heartbeat: *the log was read through LSN X by
+a read that began at T, and every change committed at or before X that is published at all was acknowledged by the destination before this message*.
+That is progress, not completeness: what is inside a recorded gap is not published. The format and how to use it: [nats.md](nats.md#heartbeats).
+* **Sent from the pump, not from a timer.** Only at the end of a pump is it known what was read and that all of it was acknowledged, and a reader that is
+  stuck or faulted then goes silent by itself, which is the alarm. A heartbeat goes out after a read that reached the end of the log on disk, with
+  nothing ready or being prepared, not during a `Latest` catch-up and not while that holds for its start point (nothing is promised before it is
+  durable), and at most once per interval. The interval is counted from the last try, not the last success, so a destination that refuses heartbeats is
+  not asked at every pump. The engine reads a database whose heartbeat is due even if its log was not written (the sweep comes every 30 s; an
+  incremental read costs 0.09 ms), spread over the interval as the sweep is: no more per tick than twice the number that reaches every database
+  once per interval, so databases that are due together (at a start, after an outage) are reached within half an interval, not queued in one tick
+  (*tested*: `HeartbeatScheduleTests`). The interval is at most an hour. A transaction whose commit had completed before a heartbeat's read began is at
+  or before its LSN (*tested* on the lab, `HeartbeatEngineTests`). The model checks that `read_at` is when the read began (a stamp taken later differs on
+  its clock) and that `last_commit_lsn` is the newest change at or before the lsn that the capture saw acknowledged, not an older one (found by a review:
+  neither was checked so that a wrong one failed).
+* **Made once its data is acknowledged, on a key of its own, and not waited for.** It is stored behind every change it speaks of because it is made
+  only after those are acknowledged. Its key (`<db>/_heartbeat`) is no change's, and the pump hands it over and goes on: a heartbeat that is refused, or
+  that nobody ever answers, can neither hold up a worker nor fail a change. *Measured* (`HeartbeatEngineTests`, lab): six quiet databases sending a
+  heartbeat every second to a subject the account may not publish to, and the changes of a seventh reached the stream in 0.013 to 0.024 s, as with
+  heartbeats that are answered (0.016 to 0.022 s), over one connection; before, each such heartbeat held a worker for the acknowledgement timeout and
+  then took the connection with every database's changes in it (the review measured 9 to 12 s). A database has at most one heartbeat unanswered, and
+  is not read for the next while it is; what became of one is counted when that comes (`logminer_heartbeat_failures_total`) and **never faults the
+  stream**. A change committed later may be stored before it. It is never a receipt, never the newest message a new connection is checked against,
+  never an event, transaction or load, and its acknowledgement moves no position (*tested*: the pipeline model, with a destination that never answers
+  some heartbeats; JetStream).
+* **Not through a spool.** A spool forwards strictly in order, so a heartbeat the destination refuses would hold up every database behind it. With
+  `AckOn=Delivered` heartbeats go to the destination directly: what came before them was acknowledged because the destination has it. With
+  `AckOn=Spooled` an acknowledgement only means "on this disk", the claim would be false at the destination, and heartbeats are off (a warning at start;
+  the spool refuses them). A spool that a run with `AckOn=Spooled` left records in keeps them when it is started with `AckOn=Delivered`, and delivers
+  them; their streams moved on behind them, so it refuses heartbeats until they are delivered (found by a review: a heartbeat overtook them; *tested*:
+  `HeartbeatTests`, and the model, which changes `AckOn` at restarts).
+* **JetStream** keeps the newest heartbeat of each database where the stream allows roll-ups: heartbeats then carry `Nats-Rollup: sub`, on a subject
+  that can never be a table's (it has another number of parts, or the service does not start: a roll-up purges the rest of its subject). Whether the
+  stream allows them is read at every connect, at every audit, about once a minute while heartbeats are sent, and at once when a roll-up is refused, so
+  an edit of the stream either way applies to the next heartbeats over the same connection (found by a review: it was fixed per connection, and an edit
+  that took roll-ups away silenced every database; *tested*). A subject the stream does not capture, a roll-up it rejects, or no answer by the deadline
+  (a subject the account may not publish to, or one the stream does not capture while somebody listens on it) fails that heartbeat alone, and the
+  connection stays: a heartbeat's lane is never a change's, and one sent late still says nothing untrue (*tested*). What a stream that allows roll-ups
+  allows everybody who may publish to it (*measured*, nats-server 2.15.3): one message with `Nats-Rollup: sub` purges its subject, a table's too, and
+  one with `Nats-Rollup: all` the whole stream. The audit looks at the newest acknowledged message of each database only, so it notices such a loss only
+  when one of those is among it (`NO LOG IS RELEASED`). So a stream logminer creates allows roll-ups only when asked (`AllowRollup`, off by default;
+  found by a review: every stream it created allowed them, heartbeats on or off), and then nobody but logminer may publish there. Without roll-ups the
+  stream keeps every heartbeat: about 520 bytes each (*measured*, nats-server 2.15.3, file storage), 0.9 GB a day for 1,200 databases at 60 s.
+* **The action query** (`Heartbeat:ActionQuery`, Debezium's `heartbeat.action.query`) runs a statement in every captured database once per interval, on
+  a connection of its own, in the database's context with its identity checked as for every other statement there, with a command timeout. Failures
+  are counted and logged once a minute at most, never fatal. It never leaves a transaction open for the next database (found by a review: one that
+  failed or timed out inside its transaction left it open on the reused connection, and every later database's statement ran inside it, committed
+  nothing and held its locks): it runs with `XACT_ABORT`, a transaction it leaves open without an error is rolled back and counted as a failure, and
+  after any failure its connection, which is not pooled, is closed, which ends whatever a timeout left (*tested*: `HeartbeatActionQueryTests`). With a
+  CDC-enabled table it makes quiet databases publish changes, which also keeps their bookmarks fresh (*Bounded*, above). It writes to every captured
+  database.
+
 ## 4. Historical loads (snapshots)
 
 Watermark chunking, as in Netflix DBLog, run inside each database's ordered stream. No table lock, no long transaction, no
@@ -536,7 +589,8 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
 | `LogFlushDecoderProperties` | generated packets decode in order; damaged or arbitrary ones are refused as a whole; fields are found by the column list; recorded packets of the real engine account for every byte written |
 | `LogWriteAuditProperties` | writes, late, early and lost events in any order: a lost one is found by the next poll, a pushed one is not read again; outages; stalls |
 | `DoorbellTests` (integration) | commits pushed within milliseconds with their log block; session dropped, stopped, robbed of its event, stream or dispatcher killed → still noticed, and the push comes back; missing permission; stuck reader; prompt stop; **stateful: with the sweep off the doorbell alone must wake the capture while all of that happens** |
-| `CapturePipelineProperties` (more) | a checkpoint taken while a transaction is being prepared, then a fault or a crash; a transaction that cannot be decoded holds back what follows and nothing else; a restart position moved anywhere later loses nothing; read and batch sizes are drawn; **power failures of the destination (what it had acknowledged and not synced is gone), with the release interval; log blocks, and the log beginning inside the block of the position; a consumer that uses load markers: behind gaps, too, its replica equals the table** |
+| `CapturePipelineProperties` (more) | a checkpoint taken while a transaction is being prepared, then a fault or a crash; a transaction that cannot be decoded holds back what follows and nothing else; a restart position moved anywhere later loses nothing; read and batch sizes are drawn; **power failures of the destination (what it had acknowledged and not synced is gone), with the release interval, also before there is a safe position; log blocks, and the log beginning inside the block of the position; a consumer that uses load markers: behind gaps, too, its replica equals the table** |
+| `CapturePipelineProperties` (heartbeats) | heartbeats at every pump that may send one or once per interval of the model's clock, directly or past a spool that acknowledges on delivery, with `Latest` starts that catch up silently: **whenever one is sent, the read before it reached the end of the log at the record it names, a `Latest` start point was durable, and every committed change up to that record that is published at all was acknowledged before it**; never a receipt; on a key no change has, with none unanswered before it; a sink that fails them (not stored, stored and unacknowledged, refused at once, never answered) faults nothing, holds up no pump and loses nothing, also when it orders by key alone |
 | `EventProperties` | message ids are equal for the same change only (any names, servers, incarnations, readings); any nvarchar value as JSON, any varchar bytes in 17 code pages, numbers bit by bit; headers, destinations, oversized events; keys equal exactly when their values are |
 | `DurabilityProperties` | spool records and their damage; spool directories with files flipped, cut, zeroed, deleted, renamed: everything acknowledged is delivered or it refuses to start; checkpoint files; event files |
 | `StreamIntegrityTests` (integration) | a commit that is not on disk is not published; a start that is not in the log is refused; every kind of partial rollback under RCSI and ADR, with SQL Server's own record counts; undone transactions are released; ordinary truncation is not a gap |
@@ -546,8 +600,13 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
 | `PostgresSinkTests` (integration) | a real Postgres: order per key with 16 keys in parallel; sessions killed at random moments (a property) and a call killed in the middle of its insert and at its `COMMIT`: nothing partial, each message once, acknowledged only after the commit; a call of more than one statement; a `COMMIT` whose outcome is unknown; restarted; undurable commits refused, also a role's default; consumers' deletes and `TRUNCATE` are not losses, a schema created again is another destination, an older backup put back is lost (the identity as it was, and ahead as after a crash), an identity reset by hand is refused; heartbeats; a lone surrogate byte for byte; **with the real engine, an older backup put back while it runs: nothing released, published again by the next run**; one older than the safe position: noticed, not published again, no gap (the limit, measured) |
 | `PostgresSinkCustodyTests` (integration) | a synchronous standby that never answers: a COMMIT is not acknowledged by the command timeout, a disposal or a cancelled wait, and messages sent again wait for it; **a real streaming standby: what was acknowledged is on it**, and with both hosts named the sink uses the primary; a call sent again behind a COMMIT still running gets the newest receipt; the audit beside calls (26,928 and 25,110 audits in two runs, no false alarm) and on connections closed while idle; two keys of one stream commit in `seq` order; two miners refused in one schema; another sink's receipt is another destination; a message a trigger kept out faults; UNLOGGED tables refused; an identity moved forward accepted; a start beside a consumer's open transaction; roles with exactly the documented rights; a row key of 5,121 bytes |
 | `PostgresServiceTests` (integration) | the real `logminer.exe` into Postgres: every change of three databases, in commit order per database; Postgres restarted and restored from an older backup under it: it comes back and publishes what was lost by itself; settings that cannot work: exit code 2 |
-| `JetStreamSinkTests` (integration) | a real server stopped, restarted, purged, put back, its stream deleted, others answering: stored in order, nothing late, only its acknowledgement counts, the audit notices; **a power failure that takes acknowledged messages: published again by itself** |
-| `ServiceTests` (integration) | the real `logminer.exe`: no NATS at boot, lease killed, NATS stopped, state database offline, a captured database offline, every session killed → the same process delivers everything; killed and started again; a standby takes over |
+| `JetStreamSinkTests` (integration) | a real server stopped, restarted, purged, put back, its stream deleted, others answering: stored in order, nothing late, only its acknowledgement counts, the audit notices; **a power failure that takes acknowledged messages: published again by itself, also with heartbeats between them**; heartbeats rolled up to one per database with receipts and the audit unchanged, a heartbeat a power failure took is no loss, one the stream does not capture or rejects fails alone, **one nobody answers fails alone at its deadline while another database's changes go on over the same connection (also on the same key)**, what a stream that exists does with them is told; **a stream it creates allows roll-ups only when asked, and a roll-up of a table's subject is refused by default; an edit of the stream either way applies to the next heartbeats over the same connection; an audit while acknowledgements come in finds nothing missing; another kind of sink's receipt is another destination** |
+| `HeartbeatTests` | the heartbeat as literals (id, headers, subject, payload), on a key no change has, subjects that could be a table's refused, a spool that passes them on (`Delivered`) or refuses them (`Spooled`), **and refuses them after a switch from `Spooled` until what that run left is delivered**; one the destination refuses holds up nothing |
+| `HeartbeatEngineTests` (integration) | the real engine into a real stream: every database, quiet ones too and with no sweep, sends heartbeats on its subject, each behind every change up to its lsn, naming the newest; a faulted database goes silent while the other goes on; **heartbeats nobody answers (a subject the account may not publish to) leave the other databases' changes as fast as before, over one connection; a quiet database whose heartbeats go unanswered is read once per timeout, not at every tick**; the action query makes databases publish changes and counts where it fails; behind a spool |
+| `HeartbeatScheduleTests` | databases whose heartbeats are due together are read spread over the interval: at most twice the rate that reaches each once per interval, every one within half an interval |
+| `HeartbeatActionQueryTests` (integration) | an action query that fails or times out inside its transaction leaves nothing open: the next database's runs commit and publish every round, seen from a session of its own |
+| `TakeOverTests` (integration) | the destination lost what it acknowledged, with no safe position, and one database cannot be looked at during the take-over: the others are taken over, that one is not (nothing written for it) and is taken over later, its gap recorded once |
+| `ServiceTests` (integration) | the real `logminer.exe`: no NATS at boot, lease killed, NATS stopped, state database offline, a captured database offline, every session killed → the same process delivers everything; killed and started again; a standby takes over; heartbeats of every database, `/metrics`, a faulted database counted stale and named in the health line; heartbeats behind a spool, off with `AckOn=Spooled` |
 | `SelfTestTests` (integration) | passes here, leaves nothing behind, never drops a database it did not create |
 | `StreamVerificationTests` (integration) | tables against the stream, end to end, with `logminer-verify`: nothing differs, and every event that is taken away is noticed |
 | `StreamVerifierProperties` | the verifier against simulated tables, streams and losses |
@@ -603,6 +662,21 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
   `Unknown`, `UNLOGGED` tables, Npgsql's `SslMode` for a whole connection string, DDL at every start, `RESTART WITH` refused, the index on the key
   itself, no `Target Session Attributes`, `Command Timeout=0`, no TCP keepalive, a message the insert did not store taken for a duplicate, a message
   without a stream, the owner not taken from the service's `ServerName` ([postgres.md](postgres.md#what-was-tested-and-what-was-not)).
+* **Heartbeats, the pipeline model (5 of 5 caught):** sent before what was read is acknowledged, after a read that did not reach the end of the log,
+  at the end of a silent `Latest` catch-up, not marked as a heartbeat (a destination takes it for a receipt), a failed heartbeat faulting the stream.
+* **Heartbeats, `JetStreamSink` on a real server (4 of 4 caught):** a heartbeat taken for the receipt and what the audit looks for, taken for the
+  newest message a new connection is checked against, sent without a roll-up, sent with a roll-up to a stream that does not allow it.
+* **After a review of heartbeats (18 of 18 caught):** the pump waiting for a heartbeat's acknowledgement (the model: a pump waited 20 s for one nobody
+  answers; the engine: changes waited 9 to 12 s behind such heartbeats although JetStream failed them alone), a heartbeat on its changes' key, a second
+  heartbeat while one is unanswered, a database due for its heartbeat while one is unanswered (read 28 times in 10 s instead of 3), an unanswered
+  heartbeat giving up the connection, one lane for a heartbeat and a change of the same key, `read_at` stamped when sent, `last_commit_lsn` set once,
+  or taken from the position, due databases queued all at once, a spool that passes heartbeats while a `Spooled` run's records are undelivered (also
+  found by the random model, with `AckOn` changed at restarts), every stream it creates allowing roll-ups, a refused roll-up not read again, an audit
+  that does not read whether roll-ups are allowed, an audit that reads the stream before the acknowledgements (3,835 false losses in 3,223 audits),
+  another sink's receipt taken for one nobody can tell about, the verifier calling replaced heartbeats gone, a database that a take-over left out (its
+  log_min_lsn could not be read) captured all the same from its position. Every other test added with them failed on
+  the code before its fix: the stream edited, the take-over with a database in single-user mode, the action query, the password in a connection
+  string, the interval's bound.
 * Five of these survived the first run and were only caught after the tests were strengthened (a model that tolerated self-healing faults, no
   `DROP COLUMN` inside a transaction, no real mid-page split, no second capture instance created while down).
 
@@ -617,7 +691,10 @@ dropped silently when the log was read after it** (restart, sink outage, lagging
 back to a savepoint cancelled unrelated earlier changes of the transaction; a log released by someone else was skipped silently; CDC switched
 off and on for a table lost the changes in between silently; metadata-only `date` defaults came out as datetimes; a checkpoint written while
 the log was re-read after a restart, or a sink failure during a checkpoint save, moved the durable position back (duplicates, and after a
-truncation a gap that was none); a restart right after a truncated position forgot that transactions were cut and published the rest of one;
+truncation a gap that was none); a restart right after a truncated position forgot that transactions were cut and published the rest of one; when
+the destination lost what it had acknowledged before there was a safe position, the gap that was recorded reached up to the lost position only, and
+changes behind it that somebody else had released meanwhile were missing outside any recorded gap (the branch is hard to reach: a read of the engine
+always returns the record it starts at, so a stream has a safe position from its first read on);
 while log backups failed, SQL Server still said REPLICATION and the hold check released the bookmark (nothing lost; a later truncation could not be
 verified). **Open:** after a whole-server restore what is written is published under ids and positions that were used before, and lost without a gap
 (section 3, *Backups and restores*).

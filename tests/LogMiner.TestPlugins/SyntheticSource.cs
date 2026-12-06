@@ -100,7 +100,7 @@ public sealed class SyntheticSource(SyntheticOptions options, int run, Task stan
         }
         await await sink.SendAsync([new SinkMessage
         {
-            Database = stream, Stream = stream + "#1", Kind = SinkMessageKind.Heartbeat, Destination = "synthetic." + stream + ".heartbeat", Key = stream,
+            Database = stream, Stream = stream + "#1", Kind = SinkMessageKind.Heartbeat, Destination = "synthetic." + stream + ".heartbeat", Key = stream + "/_heartbeat", // a key no change has (ISink)
             MessageId = string.Create(CultureInfo.InvariantCulture, $"{stream}:heartbeat:{options.Messages}"), Payload = Array.Empty<byte>(),
         }], ct);
     }

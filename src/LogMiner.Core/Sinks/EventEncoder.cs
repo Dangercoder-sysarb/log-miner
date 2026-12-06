@@ -25,6 +25,9 @@ public sealed class EncoderOptions
     /// <summary>Destination template. Tokens: {server} {db} {schema} {table} {op}. Each token is sanitised to [A-Za-z0-9_-].</summary>
     public string DestinationTemplate { get; init; } = "cdc.{server}.{db}.{schema}.{table}";
     public PartitionKeyMode PartitionKey { get; init; } = PartitionKeyMode.Database;
+    /// <summary>Destination of a database's heartbeats. Tokens: {server} {db}. Never one of <see cref="DestinationTemplate"/>
+    /// (<see cref="EventEncoder.HeartbeatTemplateProblem"/>): a sink may keep only the newest message of it.</summary>
+    public string HeartbeatDestinationTemplate { get; init; } = "cdc.{server}.{db}._heartbeat";
 }
 
 /// <summary>Turns change events into transport-neutral <see cref="SinkMessage"/>s (JSON envelope, routing, idempotency key).</summary>
@@ -81,6 +84,60 @@ public sealed class EventEncoder(EncoderOptions options)
         return message; // the destination will say no
     }
 
+    /// <summary>
+    /// A heartbeat of a database: its log was read through <paramref name="readThrough"/> by a read that began at <paramref name="readAt"/>, and every change
+    /// committed at or before that which is published at all was acknowledged by the destination before this message (changes in a recorded gap are
+    /// not published). Not a change: no position, no receipt. On a key of its own (<see cref="HeartbeatKey"/>), so that nothing that happens to it
+    /// happens to the database's changes; it comes behind those it speaks of because it is made only once they are acknowledged.
+    /// </summary>
+    /// <param name="database">The database.</param>
+    /// <param name="incarnation">Its incarnation.</param>
+    /// <param name="readThrough">The last record the read returned.</param>
+    /// <param name="readAt">When the read began.</param>
+    /// <param name="lastCommit">The commit of the newest change at or before <paramref name="readThrough"/> that the destination acknowledged (zero: none).</param>
+    /// <param name="interval">How often the database sends one.</param>
+    /// <param name="sentAt">When it is sent, Unix milliseconds, different for every heartbeat of the database: its id and ts_ms.</param>
+    public SinkMessage EncodeHeartbeat(string database, string incarnation, Lsn readThrough, DateTimeOffset readAt, Lsn lastCommit, TimeSpan interval, long sentAt)
+    {
+        var buffer = new ArrayBufferWriter<byte>(320);
+        using (var w = new Utf8JsonWriter(buffer, new JsonWriterOptions { Indented = false }))
+        {
+            w.WriteStartObject();
+            w.WriteString("op"u8, "h");
+            w.WriteNull("key"u8);
+            w.WriteNull("before"u8);
+            w.WriteNull("after"u8);
+            w.WriteStartObject("source"u8);
+            w.WriteString("server"u8, Options.ServerName);
+            w.WriteString("db"u8, database);
+            w.WriteString("incarnation"u8, ChangeEvent.IncarnationId(incarnation));
+            w.WriteString("lsn"u8, readThrough.ToString());
+            w.WriteEndObject();
+            w.WriteStartObject("heartbeat"u8);
+            w.WriteString("read_at"u8, readAt.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", System.Globalization.CultureInfo.InvariantCulture));
+            if (lastCommit.IsZero) w.WriteNull("last_commit_lsn"u8); else w.WriteString("last_commit_lsn"u8, lastCommit.ToString());
+            w.WriteNumber("interval_ms"u8, (long)interval.TotalMilliseconds);
+            w.WriteEndObject();
+            w.WriteNumber("ts_ms"u8, sentAt);
+            w.WriteEndObject();
+        }
+        return new SinkMessage
+        {
+            Database = database,
+            Kind = SinkMessageKind.Heartbeat,
+            Destination = Options.HeartbeatDestinationTemplate.Replace("{server}", Token(Options.ServerName), StringComparison.Ordinal).Replace("{db}", Token(database), StringComparison.Ordinal),
+            Key = HeartbeatKey(database),
+            MessageId = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{Uri.EscapeDataString(Options.ServerName)}:{Uri.EscapeDataString(database)}:{ChangeEvent.IncarnationId(incarnation)}:hb:{sentAt}"),
+            Payload = buffer.WrittenMemory,
+            ContentType = "application/json",
+            Headers = [new("lm-db", HeaderValue(database)), new("lm-op", "h")],
+        };
+    }
+
+    /// <summary>The ordering key of a database's heartbeats: never one of its changes' (those are the database, or database/schema.table with a dot
+    /// after the slash), so a heartbeat that fails or goes unanswered fails no change.</summary>
+    public static string HeartbeatKey(string database) => database + "/_heartbeat";
+
     private static RowImage? Copy(RowImage? image) => image is null ? null : new RowImage(image.Layout, [.. image.Values]);
     private static long Size(object? v) => v switch { string s => 6L * s.Length, byte[] b => b.Length * 4L / 3, RawText t => t.Bytes.Length * 4L / 3, _ => 0 };
 
@@ -132,6 +189,26 @@ public sealed class EventEncoder(EncoderOptions options)
         return rest.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-') ? null
             : $"the destination template '{template}' may only contain {{server}}, {{db}}, {{schema}}, {{table}}, {{op}}, letters, digits, '_', '-' and '.'";
     }
+
+    /// <summary>
+    /// Why a heartbeat destination template cannot work beside the routing template, or null. A sink may keep only the newest message of a heartbeat's
+    /// destination (a JetStream roll-up purges the rest of its subject), so it must never be a table's: rendered, the two have a different number of
+    /// parts (a token never holds a dot). Each database has its own (<c>{db}</c>), or one database's heartbeat would take another's place.
+    /// </summary>
+    public static string? HeartbeatTemplateProblem(string template, string routingTemplate)
+    {
+        var rest = template.Replace("{server}", "x", StringComparison.Ordinal).Replace("{db}", "x", StringComparison.Ordinal);
+        if (rest.Length == 0 || rest.Split('.').Any(part => part.Length == 0)) return $"the heartbeat destination template '{template}' has an empty part";
+        if (!rest.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-'))
+            return $"the heartbeat destination template '{template}' may only contain {{server}}, {{db}}, letters, digits, '_', '-' and '.'";
+        if (!template.Contains("{db}", StringComparison.Ordinal)) return $"the heartbeat destination template '{template}' has no {{db}}: every database needs a destination of its own";
+        if (Parts(template) == Parts(routingTemplate))
+            return $"the heartbeat destination template '{template}' has as many parts as the destination template '{routingTemplate}', so a table's subject could be a heartbeat's, and a roll-up of heartbeats would purge it; give it one part more or fewer";
+        return null;
+    }
+
+    /// <summary>Parts of what a template renders to: tokens are sanitised, so the dots are the template's own.</summary>
+    private static int Parts(string template) => template.Count(c => c == '.') + 1;
 
     public static string OpCode(ChangeOp op) => op switch { ChangeOp.Create => "c", ChangeOp.Update => "u", ChangeOp.Delete => "d", ChangeOp.LoadBegin or ChangeOp.LoadEnd => "l", _ => "r" };
 

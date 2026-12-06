@@ -38,6 +38,7 @@ public sealed class NatsJetStreamSinkProvider : ISinkProvider
             MaxAge = TimeSpan.FromDays(section.GetValue("MaxAgeDays", o.MaxAge.TotalDays)),
             AckTimeout = TimeSpan.FromSeconds(section.GetValue("AckTimeoutSeconds", o.AckTimeout.TotalSeconds)),
             ManageStream = section.GetValue("ManageStream", o.ManageStream),
+            AllowRollup = section.GetValue("AllowRollup", o.AllowRollup),
         };
     }
 }

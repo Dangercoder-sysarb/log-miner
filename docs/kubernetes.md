@@ -127,7 +127,12 @@ Once per instance, as a sysadmin. SQL Server 2022, on Windows or Linux, with TCP
   subscribe: [ "_INBOX.>" ]
   ```
 
-  Without `ManageStream`, `$JS.API.STREAM.CREATE.LOGMINER` is not needed.
+  Without `ManageStream`, `$JS.API.STREAM.CREATE.LOGMINER` is not needed. Heartbeats (off by default) go to `cdc.<server>.<db>._heartbeat`, which
+  `cdc.>` covers; with another `Heartbeat__DestinationTemplate`, publishing to it must be permitted, too. A publish that is not permitted gets no
+  answer, only an error of the connection (nats-server 2.15.3, measured with natscli). A change that is not answered in time gives up the connection
+  with everything in it, for every database; a heartbeat that is not answered fails alone and the changes go on as before (*measured*, see
+  [design.md](design.md#heartbeats)), but no heartbeat arrives then. **Nobody else should publish to the stream**, and nobody else **may** when it
+  allows roll-ups (`AllowRollup`, off by default): then one message with `Nats-Rollup: all` purges all of it (measured on nats-server 2.15.3).
 - **TLS.** With a `tls://` URL, `TlsMode=Require`, a CA or a client certificate, the connection is encrypted. The server's certificate is checked
   against `TlsCaFile` if you set it, otherwise against the image's CAs.
 
@@ -259,6 +264,7 @@ All of these start with `LogMiner__Sink__NatsJetStream__`. `logminer-verify` rea
 | `TlsCertFile` / `TlsKeyFile` | | client certificate and key (PEM), if the server checks clients by certificate |
 | `TlsInsecureSkipVerify` | `false` | `true`: any server certificate is accepted (tests only) |
 | `ManageStream` | `true` | create the stream when it is missing (never changes one that exists) |
+| `AllowRollup` | `false` | a stream it creates allows roll-ups: it keeps only the newest heartbeat of each database, and anybody who may publish to it can purge a subject or all of it with one message |
 | `Subjects__0` | `cdc.>` | subjects of a stream it creates |
 | `Replicas` | 1 | replicas of a stream it creates |
 | `MaxAgeDays` | 7 | age limit of a stream it creates |
@@ -321,6 +327,25 @@ table), and a schema of another miner, are refused when a run starts (the log sa
 | `LogMiner__Routing__DestinationTemplate` | `cdc.{server}.{db}.{schema}.{table}` | the subject of an event |
 | `LogMiner__Routing__PartitionKey` | `Database` | order per `Database`, `Table` or `RowKey` |
 
+### Heartbeats
+
+A message per database and interval that says how far its log was read, also when nothing of it changes; a database that is stuck or faulted goes
+silent ([nats.md](nats.md#heartbeats)). Off by default. Switch them on after `logminer-verify` is of this version or later: an older one counts each
+heartbeat as a message it cannot read and reports `RESULT: DIFFERENT`.
+
+| Variable | Default | |
+|---|---|---|
+| `LogMiner__Heartbeat__IntervalSeconds` | 0 | a heartbeat per database at most this often, when its stream has caught up; 0: none; at most 3600 |
+| `LogMiner__Heartbeat__DestinationTemplate` | `cdc.{server}.{db}._heartbeat` | their subject: `{server}` and `{db}` (required); another number of parts than `Routing__DestinationTemplate` |
+| `LogMiner__Heartbeat__ActionQuery` | | a statement run in **every captured database** once per interval, e.g. `UPDATE dbo.lm_heartbeat SET beat = SYSUTCDATETIME() WHERE id = 1`; the table must exist there and be CDC-enabled for it to publish changes; failures are counted, never fatal; a transaction it leaves open is rolled back |
+| `LogMiner__Heartbeat__ActionQueryTimeoutSeconds` | 10 | how long it may take in one database |
+
+/metrics then has `logminer_heartbeats_total`, `logminer_heartbeat_failures_total`, `logminer_heartbeat_last_success_timestamp_seconds`,
+`logminer_heartbeat_stale_databases` (no heartbeat for three intervals) and `logminer_heartbeat_action_failures_total` (with a spool that acknowledges
+on its own disk there are no heartbeats, and only the last of these, when the action query is set). A stream that does not allow roll-ups (the default
+for the stream logminer creates) keeps every heartbeat, about 520 bytes each: 1,200 databases at 60 s take about 0.9 GB a day, 6.3 GB over 7 days. One
+that allows them keeps the newest of each database, and lets anybody who may publish to it purge it: `Sink__NatsJetStream__AllowRollup` (below).
+
 ### Push of log flushes (the doorbell)
 
 | Variable | Default | |
@@ -364,5 +389,7 @@ pod.
 | `logminer-verify` does not end | its NATS user may not create or delete a consumer: the read permissions in [3. Prepare NATS](#3-prepare-nats) |
 | `logminer-verify`: `RESULT: nothing to verify` although the stream has messages | its NATS user may not fetch (`$JS.API.CONSUMER.MSG.NEXT...`). The exit code is still 0 |
 | `NO LOG IS RELEASED` | the stream does not hold what it acknowledged; see [the README](../README.md#missing-changes-are-never-silent) |
+| `heartbeats: the stream LOGMINER does not allow roll-ups, so it keeps every heartbeat ...` | the default, with the storage it takes. To keep only the newest of each database: `AllowRollup` for a stream logminer creates, `nats stream edit LOGMINER --allow-rollup` (natscli 0.5.2) for one that exists (applies to the next heartbeats, no restart); then anybody who may publish to the stream can purge it. One with `deny_purge` cannot, its MaxAge decides |
+| `health: N database(s) have sent no heartbeat for ...` | their streams are stuck, faulted (`faulted:` lines) or behind; or they wait for a destination that does not answer |
 
 A pod in `CrashLoopBackOff` is usually a configuration problem (exit code 2): `kubectl -n logminer-sql01 logs deploy/logminer --previous`.

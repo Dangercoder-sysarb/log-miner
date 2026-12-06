@@ -99,6 +99,8 @@ public sealed class VerificationReport
     public long Unreadable { get; init; }
     public required IReadOnlyList<string> UnreadableExamples { get; init; }
     public long UnknownOperations { get; init; }
+    /// <summary>Heartbeats of databases: passed over, they are no changes.</summary>
+    public long Heartbeats { get; init; }
     /// <summary>What happened to whole databases: incarnations that changed.</summary>
     public required IReadOnlyList<string> Notes { get; init; }
     public required IReadOnlyList<TableReport> Tables { get; init; }
@@ -137,6 +139,7 @@ public sealed class VerificationReport
             foreach (var u in UnreadableExamples) sb.Append("    ").Append(u).Append('\n');
         }
         if (UnknownOperations > 0) sb.Append(c, $"{UnknownOperations} message(s) with an operation this verifier does not know were passed over\n");
+        if (Heartbeats > 0) sb.Append(c, $"{Heartbeats} heartbeat(s) passed over\n");
         sb.Append(c, $"{Messages} messages");
         if (LastSequence != 0) sb.Append(c, $" (stream sequence {FirstSequence} to {LastSequence})");
         sb.Append(c, $", {Tables.Count} tables: {Count(Verdict.Verified)} verified, {Count(Verdict.NotVerifiedYet)} not verified yet, {Count(Verdict.CannotBeVerified)} cannot be verified, {Count(Verdict.Different)} DIFFERENT; {Rows} rows in {StateBytes} bytes of state\n");
@@ -157,6 +160,7 @@ public sealed class VerificationReport
             w.WriteNumber("differences", Differences);
             w.WriteNumber("unreadable", Unreadable);
             w.WriteNumber("unknown_operations", UnknownOperations);
+            w.WriteNumber("heartbeats", Heartbeats);
             w.WriteNumber("verified", Count(Verdict.Verified));
             w.WriteNumber("not_verified_yet", Count(Verdict.NotVerifiedYet));
             w.WriteNumber("cannot_be_verified", Count(Verdict.CannotBeVerified));

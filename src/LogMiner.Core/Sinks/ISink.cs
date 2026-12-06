@@ -63,9 +63,13 @@ public sealed record SinkHealth(
 /// <para><b>Retries.</b> A sink must not retry in a way that reorders messages. The simplest correct choice is not to
 /// retry at all and fault the acknowledgement; the pipeline (or <see cref="SpoolSink"/>) resends in order.</para>
 /// <para><b>Heartbeats.</b> A message of <see cref="SinkMessageKind.Heartbeat"/> says that its stream is alive (at its position) and carries no data.
-/// It is ordered and acknowledged like any other message of its key, but it is never counted as a message of its stream: not as the newest
-/// acknowledged one (<see cref="ReceiptOf"/>, <see cref="AuditAsync"/>), not as a published event. A sink may store it apart from the data
-/// (another subject or table, only the newest of a stream).</para>
+/// It comes alone in its call, on a key of its own that no change has (SQL Server: <c>&lt;db&gt;/_heartbeat</c>); the caller does not wait for its
+/// acknowledgement before it sends changes again, and keeps at most one heartbeat of a stream unacknowledged. A sink lets it fail alone: one that is
+/// refused or gets no answer never fails or holds up a change (JetStreamSink: an unanswered heartbeat fails at its deadline, and the connection stays).
+/// It is never counted as a message of its stream: not as the newest acknowledged one (<see cref="ReceiptOf"/>, <see cref="AuditAsync"/>, a check that
+/// the destination went back), not as a published event, and its acknowledgement never moves a source's position. A sink may store it apart from the
+/// data (another subject or table) and keep only the newest of a destination (a JetStream roll-up), so a heartbeat's
+/// <see cref="SinkMessage.Destination"/> is never one that data goes to.</para>
 /// <para>Streams are named by <see cref="SinkMessage.Database"/> in the members below (the name predates other sources: SQL Server's streams are its
 /// databases).</para>
 /// </summary>
@@ -101,6 +105,10 @@ public interface ISink : IAsyncDisposable
 
     /// <summary>Asked before anything is sent: does the destination still have these messages? (Streams that are not in the answer: it cannot tell.)</summary>
     ValueTask<IReadOnlyDictionary<string, ReceiptState>> VerifyAsync(IReadOnlyDictionary<string, string> receipts, CancellationToken ct) => ValueTask.FromResult<IReadOnlyDictionary<string, ReceiptState>>(new Dictionary<string, ReceiptState>());
+
+    /// <summary>After <see cref="StartAsync"/>, for the log: null when the destination keeps only the newest heartbeat of a stream (or cannot tell);
+    /// otherwise that it keeps every one, and how to change that, in a sentence.</summary>
+    string? HeartbeatRetention => null;
 }
 
 public enum ReceiptState
@@ -111,6 +119,7 @@ public enum ReceiptState
     Unknown,
     /// <summary>The destination is the same and does not have what it acknowledged: it went back.</summary>
     Lost,
-    /// <summary>It is another destination (created again, or configured differently): nothing that was published is there.</summary>
+    /// <summary>It is another destination (created again, configured differently, or another kind of sink, whose receipt this is): nothing that was
+    /// published is there.</summary>
     OtherDestination,
 }

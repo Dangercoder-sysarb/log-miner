@@ -145,6 +145,67 @@ public sealed class ConsoleTests : IDisposable
         Assert.Contains($"{stream[lost].Table.Db.Server}/{stream[lost].Table.Db.Name}/{stream[lost].Table.Schema}.{stream[lost].Table.Name}: DIFFERENT", damaged.Output, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// A stream that allows roll-ups and keeps only the newest heartbeat of each database has a hole wherever a heartbeat it replaced was. The server keeps no
+    /// subject of what it removed (measured on nats-server 2.15.3: the deleted sequences, and "no message found" for each), so those cannot be told from
+    /// a deleted change, and they are not called gone; a change that is missing is still found by the comparisons. Found by a review: with roll-ups, "inside
+    /// the stream are gone" came on every run.
+    /// </summary>
+    [Fact]
+    public async Task Heartbeats_a_roll_up_replaced_are_not_called_gone()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        var (sim, loads) = History();
+        var stream = sim.Out;
+        var lost = Enumerable.Range(0, loads).Last(i =>
+        {
+            if (!stream[i].IsChange || !stream[i].Table.Keyed || stream.Count(e => e.Id == stream[i].Id) > 1) return false;
+            var oracle = new Oracle();
+            for (var j = 0; j < loads; j++) if (j != i) oracle.Add(stream[j]);
+            oracle.CompareWithTables(sim.Dbs.SelectMany(d => d.Tables));
+            return oracle.Seen is not null;
+        });
+        var sequences = new ulong[stream.Count];
+        var beats = 0;
+        await using (var nats = new NatsConnection(new NatsOpts { Url = Url, HeaderEncoding = Encoding.UTF8 }))
+        {
+            var js = new NatsJSContext(nats);
+            await js.CreateStreamAsync(new StreamConfig("CDC", ["cdc.>"]) { DuplicateWindow = TimeSpan.FromMilliseconds(100), AllowRollupHdrs = true });
+            var seen = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+            for (var i = 0; i < stream.Count; i++)
+            {
+                if (seen.TryGetValue(stream[i].Id, out var at) && DateTime.UtcNow - at < TimeSpan.FromMilliseconds(400)) await Task.Delay(400);
+                var ack = await js.PublishAsync(stream[i].Subject, stream[i].Payload, headers: new NatsHeaders { ["Nats-Msg-Id"] = stream[i].Id, ["lm-op"] = stream[i].Op.ToString() });
+                ack.EnsureSuccess();
+                (sequences[i], seen[stream[i].Id]) = (ack.Seq, DateTime.UtcNow);
+                if (i % 40 != 39) continue;
+                // a heartbeat of the database, rolled up: the stream keeps the newest of its subject (four parts: never a table's)
+                var db = stream[i].Table.Db;
+                var subject = "cdc." + string.Join(".", new[] { db.Server, db.Name }.Select(p => new string([.. p.Select(c => char.IsAsciiLetterOrDigit(c) ? c : '_')]))) + "._heartbeat";
+                var beat = $$"""{"op":"h","key":null,"before":null,"after":null,"source":{"server":{{Sim.Quote(db.Server)}},"db":{{Sim.Quote(db.Name)}},"incarnation":"X","lsn":"00000001:00000001:0001"},"heartbeat":{"read_at":"2026-12-06T10:15:00.125Z","last_commit_lsn":null,"interval_ms":60000},"ts_ms":{{i}}}""";
+                (await js.PublishAsync(subject, Encoding.UTF8.GetBytes(beat), headers: new NatsHeaders { ["Nats-Msg-Id"] = $"hb{i}", ["Nats-Rollup"] = "sub" })).EnsureSuccess();
+                beats++;
+            }
+            var state = (await js.GetStreamAsync("CDC")).Info.State;
+            Assert.True(state.NumDeleted > 0, $"{beats} heartbeats, {state.NumDeleted} deleted"); // the ones that were replaced
+        }
+
+        var rolled = await RunAsync("--url", Url, "--stream", "CDC");
+        Assert.True(rolled.ExitCode == 0, rolled.Output + rolled.Error);
+        Assert.DoesNotContain("are gone", rolled.Output, StringComparison.Ordinal);
+        Assert.Contains("message(s) inside the stream are not there any more: it allows roll-ups and keeps only the newest heartbeat of each database", rolled.Output, StringComparison.Ordinal);
+        Assert.Contains("heartbeat(s) passed over", rolled.Output, StringComparison.Ordinal);
+
+        // a change deleted besides: the comparisons find it, and the holes are still not called gone
+        await using (var nats = new NatsConnection(new NatsOpts { Url = Url }))
+            Assert.True((await new NatsJSContext(nats).DeleteMessageAsync("CDC", new StreamMsgDeleteRequest { Seq = sequences[lost] })).Success);
+        var damaged = await RunAsync("--url", Url, "--stream", "CDC");
+        Assert.True(damaged.ExitCode == 1, $"deleted: {stream[lost]}\n{damaged.Output}{damaged.Error}");
+        Assert.Contains("RESULT: DIFFERENT", damaged.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("are gone", damaged.Output, StringComparison.Ordinal);
+    }
+
     /// <summary>How fast the program reads a stream from a server on this machine: the number goes to perf-console.txt beside the tests.</summary>
     [Fact]
     public async Task A_stream_of_a_hundred_thousand_messages_is_read_to_its_end()
