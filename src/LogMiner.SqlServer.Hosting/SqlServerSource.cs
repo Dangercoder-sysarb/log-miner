@@ -95,14 +95,16 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
     {
         ArgumentNullException.ThrowIfNull(sink);
         ArgumentNullException.ThrowIfNull(host);
-        // until the engine samples it itself (its hold check): while this waits for the lease, and while it starts
-        using var sampling = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var sampler = SampleLogAsync(sampling.Token, ct);
+        // until the engine samples it itself (its hold check): while this waits for the lease, and while it starts. Not linked to ct, so it holds no
+        // registration and has nothing to dispose; the finally ends it whatever ends the start
+        var sampling = new CancellationTokenSource();
+        _ = SampleLogAsync(sampling.Token, ct);
         try { return await StartCoreAsync(sink, host, ct); }
         finally
         {
-            await sampling.CancelAsync();
-            await sampler;
+            // ends the waiting between samples, not a sample under way: that one finishes by itself (it writes only the process's LogHolds), so neither does
+            // a run that fails at once lose it nor does a start (a takeover) wait for it
+            sampling.Cancel();
         }
     }
 
@@ -128,7 +130,7 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
                 }
             } while (await timer.WaitForNextTickAsync(stop));
         }
-        catch (OperationCanceledException) { }
+        catch (Exception) when (stop.IsCancellationRequested || ct.IsCancellationRequested) { } // stopping: whatever a cancelled command throws
     }
 
     private async Task<int?> StartCoreAsync(ISink sink, ISourceHost host, CancellationToken ct)

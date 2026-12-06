@@ -90,7 +90,8 @@ way by default (not measured here).
 
 ## The metrics
 
-All gauges unless the type says otherwise. *Active*: only while the instance captures. *Both*: the standby reports it too.
+All gauges unless the type says otherwise. *Active*: only while the instance captures. *Every phase*: also while it waits as the standby, starts, or
+starts over.
 
 ### The service
 
@@ -143,7 +144,7 @@ said "since this run began" before; they count for the process now.
 | `logminer_doorbell_found_by_audit_total` | counter | `{write}` | log writes the audit found before the push |
 | `logminer_early_reads_total` | counter | `{read}` | reads repeated because a pushed block was not on disk yet |
 
-### The log of the SQL Server instance, *both*
+### The log of the SQL Server instance, *every phase*
 
 From one statement of master per `HoldCheckIntervalSeconds` (60), the one the hold check has always run, with more columns:
 `sys.databases CROSS APPLY sys.dm_db_log_stats(database_id)` for every online database. Neither enters a database, so a restore is never in their way
@@ -263,7 +264,8 @@ Both instances run and neither captures: each starts over (Retrying), starts (th
 
 ### LogMinerNoStandby
 
-One instance captures and none waits to take over: a failover would wait for a new pod.
+One instance captures and none waits to take over: a failover would wait for a new pod. Where only one instance runs by design (a Windows service on one
+host), drop this alert.
 * `kubectl -n <namespace> get pods`: the other pod's events and its last log (exit codes as above), an affinity that finds no second node.
 
 ### LogMinerRunsRestarting
