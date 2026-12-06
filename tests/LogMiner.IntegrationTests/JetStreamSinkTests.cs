@@ -693,6 +693,84 @@ public sealed class JetStreamSinkTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// The stream comes back from a copy made before the safe position, and a load had ended after the copy, long (more than a minute and two release
+    /// intervals) before the last position was saved: the stream goes back to the newest change it still holds, which the log still reaches, and the load
+    /// that ended after that change is requested again (the log has no rows of loads). Found by a review (before, only loads that had ended shortly before
+    /// the last position was saved were requested again, and this one's rows were gone with no gap and no load).
+    /// </summary>
+    [Fact]
+    public async Task A_load_that_a_stream_restored_from_before_the_safe_position_lost_is_requested_again()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        var db = await TestServer.CreateDatabaseAsync("CREATE TABLE dbo.t (id int NOT NULL PRIMARY KEY, v int NOT NULL);", "t");
+        var state = "lm_state_" + Guid.NewGuid().ToString("N")[..10];
+        await TestServer.ExecAsync($"CREATE DATABASE [{state}];");
+        var copy = _dir + "-copy";
+        var gaps = new List<CaptureGap>();
+        try
+        {
+            async Task<(CaptureEngine Engine, SqlStateStore Store, JetStreamSink Sink)> RunAsync()
+            {
+                var store = new SqlStateStore(TestServer.ConnectionString(state), "srv");
+                await store.EnsureSchemaAsync(CancellationToken.None);
+                await store.AcquireLeaseAsync(null, CancellationToken.None);
+                var sink = Sink();
+                var engine = new CaptureEngine(new CaptureOptions
+                {
+                    ConnectionString = TestServer.ConnectionString(), DatabaseFilter = n => n == db, Workers = 1, CheckpointInterval = TimeSpan.FromMilliseconds(50), ReleaseInterval = TimeSpan.FromSeconds(1),
+                    Settings = new CaptureSettings { StartPosition = StartPosition.Earliest }, SweepInterval = TimeSpan.FromSeconds(1), HoldCheckInterval = TimeSpan.FromHours(1), Gaps = new GapList(gaps),
+                    SnapshotRequests = new SnapshotRequests(TestServer.ConnectionString(state), "srv"),
+                }, new DmvPollSignal(TestServer.ConnectionString(), TimeSpan.FromMilliseconds(5)), new EventEncoder(new EncoderOptions { ServerName = "it" }), sink, store);
+                await engine.StartAsync(CancellationToken.None);
+                return (engine, store, sink);
+            }
+            async Task<List<string>> OpsAsync() => (await StoredAsync()).DistinctBy(m => m.Id).Select(m =>
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(m.Data);
+                var op = doc.RootElement.GetProperty("op").GetString()!;
+                return op == "l" ? "l " + doc.RootElement.GetProperty("load").GetProperty("phase").GetString() : $"{op} {doc.RootElement.GetProperty("after").GetProperty("id").GetInt32()}";
+            }).ToList();
+            async Task InsertAsync(int id)
+            {
+                await TestServer.ExecAsync($"INSERT dbo.t VALUES ({id}, {id});", db);
+                for (var i = 0; i < 400 && !(await OpsAsync()).Contains($"c {id}"); i++) await Task.Delay(20);
+            }
+            async Task<string?> StatusAsync() => await ThrowawayLab.ScalarAsync("SELECT TOP (1) status FROM dbo.snapshot_requests", state) as string;
+
+            var (engine, store, sink) = await RunAsync();
+            await InsertAsync(1);
+            await InsertAsync(2);
+            await Task.Delay(3500); // several looks: 1 and 2 are behind the safe position
+            StopServer(); CopyDirectory(_dir, copy); await StartServerAsync(); // the copy: changes 1 and 2
+            for (var i = 0; i < 400 && !sink.Health.Healthy; i++) await Task.Delay(20);
+            await TestServer.ExecAsync($"INSERT dbo.snapshot_requests (server_name, database_name, table_name, chunk_size) VALUES ('srv', '{db}', NULL, 7);", state);
+            for (var i = 0; i < 300 && await StatusAsync() != "done"; i++) await Task.Delay(50);
+            Assert.Equal("done", await StatusAsync());
+            for (var id = 3; id <= 6; id++) { await InsertAsync(id); await Task.Delay(2200); } // several looks: the safe position moves on, the log behind it is released
+            await engine.DisposeAsync(); await store.DisposeAsync(); await sink.DisposeAsync();
+            Assert.Contains("l end", await OpsAsync());
+            StopServer(); Directory.Delete(_dir, recursive: true); Directory.Move(copy, _dir); await StartServerAsync();
+            Assert.Equal(["c 1", "c 2"], await OpsAsync());
+            // positions were saved for an hour more after the load ended (it ended long before the last one)
+            await TestServer.ExecAsync("UPDATE dbo.checkpoints SET updated_at = DATEADD(hour, 1, updated_at);", state);
+            (engine, store, sink) = await RunAsync();
+            for (var i = 0; i < 300 && !(await OpsAsync()).Contains("l end"); i++) await Task.Delay(100);
+            var ops = await OpsAsync();
+            await engine.DisposeAsync(); await store.DisposeAsync(); await sink.DisposeAsync();
+            Assert.Equal(["c 1", "c 2", "c 3", "c 4", "c 5", "c 6"], ops.Where(o => o[0] == 'c'));
+            Assert.Empty(gaps); // the log still reaches back: published again
+            Assert.True(ops.Contains("l end") && ops.Where(o => o[0] == 'r').Distinct().Count() >= 2, $"the load was not requested again: {string.Join(", ", ops)}");
+        }
+        finally
+        {
+            await TestServer.DropDatabaseAsync(db);
+            await TestServer.DropDatabaseAsync(state);
+            try { Directory.Delete(copy, recursive: true); } catch (DirectoryNotFoundException) { }
+        }
+    }
+
     private static void CopyDirectory(string from, string to)
     {
         Directory.CreateDirectory(to);
