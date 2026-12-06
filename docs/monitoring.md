@@ -491,7 +491,7 @@ logminer reports metrics, but no sample of the log: the one statement (per `Hold
 fails or does not come back within its 60 s, for longer than a sample is kept (three hold check intervals, two minutes at least) and then the alert's 10
 minutes. Meanwhile every alert on the log is silent: a firing one resolves.
 * The log says why: `checking the held log failed` (the active instance's hold check, which also releases bookmarks that hold too much: it does not run
-  either) or `the log of the databases cannot be sampled` (a standby, a run that starts).
+  either) or `the log of the databases cannot be sampled` (the source's own sampler: a standby, a run that starts, or the active instance filling in).
 * The login's `VIEW SERVER STATE`; a database that makes `sys.dm_db_log_stats` fail; a server so slow (a full log disk) that the statement times out.
 * Meanwhile watch the log with the instance's own monitoring ([When logminer itself is down](#when-logminer-itself-is-down)).
 * For a source that reports no log (a plugin source), drop this alert.

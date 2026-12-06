@@ -311,13 +311,13 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
             var (engine, signal) = (_engine, _signal);
             if (engine is null) return SourceStatus.None; // (what the log looks like meanwhile, the provider says: SqlServerSourceProvider.Metrics)
             var captures = engine.Captures;
-            var (beats, now, s) = (_heartbeats, DateTimeOffset.UtcNow, settings);
+            var (beats, now) = (_heartbeats, DateTimeOffset.UtcNow);
             var streams = captures.Select(c => new StreamStatus(c.Name, c.State switch { CaptureState.Running => StreamState.Running, CaptureState.Faulted => StreamState.Faulted, _ => StreamState.Idle },
                 c.Fault, c.State == CaptureState.Faulted ? c.RetryAt : null, c.EventsPublished, c.LastPublishedAt == default ? null : c.LastPublishedAt, c.Gaps, c.OpenTransactions,
                 c.HeartbeatsSent, c.HeartbeatFailures, c.LastHeartbeatAt, c.HeartbeatError, c.HeartbeatErrorAt,
                 HeartbeatStale: beats > TimeSpan.Zero && now - (c.LastHeartbeatAt ?? c.Started) > 3 * beats, PublishLag: c.PublishLag, PublishLagAt: c.PublishLagAt)).ToArray();
             var numbers = new EngineNumbers(engine.NotOpened.Count, captures.Count(c => c.UntrackedTables.Count > 0), engine.ForeignReleases.Count, engine.AuditProblem is not null,
-                s.Signal.Push ? signal is { Pushing: true } : null, signal?.Pushed, signal?.FoundByAudit, engine.BellRetries, settings.ReleaseLog ? LongestReleaseWait(captures)?.Lag ?? TimeSpan.Zero : null,
+                settings.Signal.Push ? signal is { Pushing: true } : null, signal?.Pushed, signal?.FoundByAudit, engine.BellRetries, settings.ReleaseLog ? LongestReleaseWait(captures)?.Lag ?? TimeSpan.Zero : null,
                 _leaseAcquired, engine.LongestPump?.Since ?? TimeSpan.Zero);
             var metrics = EngineMetrics(numbers);
             // with spooled acknowledgements there are no heartbeat messages, but the action query runs all the same
