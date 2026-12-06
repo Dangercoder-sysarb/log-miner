@@ -1,3 +1,4 @@
+using LogMiner.Hosting;
 using LogMiner.Service;
 using LogMiner.SqlServer;
 using Microsoft.Extensions.Configuration;

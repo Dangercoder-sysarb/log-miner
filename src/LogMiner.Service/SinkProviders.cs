@@ -1,22 +1,11 @@
+using LogMiner.Hosting;
 using LogMiner.Nats;
 using LogMiner.Sinks;
 using Microsoft.Extensions.Configuration;
 
 namespace LogMiner.Service;
 
-/// <summary>
-/// Creates a sink from its configuration section ("LogMiner:Sink:{Type}"). Register additional providers in DI to add
-/// destinations (Kafka, Event Hubs, HTTP...) without touching the capture pipeline.
-/// </summary>
-public interface ISinkProvider
-{
-    string Type { get; }
-    ISink Create(IConfigurationSection section);
-    /// <summary>What is wrong with the section (null: nothing), checked before anything starts: the service then exits with code 2.</summary>
-    string? Problem(IConfigurationSection section) => null;
-    /// <summary>Where the sink sends to, for the log; never with a secret.</summary>
-    string? Describe(IConfigurationSection section) => null;
-}
+// The built-in sinks (ISinkProvider is in LogMiner.Abstractions, for sinks of their own project: docs/extending.md).
 
 public sealed class NatsJetStreamSinkProvider : ISinkProvider
 {

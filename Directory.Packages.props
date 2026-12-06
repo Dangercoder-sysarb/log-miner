@@ -8,6 +8,8 @@
     <PackageVersion Include="System.IO.Hashing" Version="10.0.10" />
     <PackageVersion Include="System.Diagnostics.PerformanceCounter" Version="10.0.15" />
     <PackageVersion Include="Microsoft.Extensions.Hosting" Version="11.0.0" />
+    <PackageVersion Include="Microsoft.Extensions.Configuration.Abstractions" Version="11.0.0" />
+    <PackageVersion Include="Microsoft.Extensions.Configuration.Binder" Version="11.0.0" />
     <PackageVersion Include="Microsoft.Extensions.Logging.Abstractions" Version="11.0.0" />
     <PackageVersion Include="Microsoft.Extensions.Hosting.WindowsServices" Version="11.0.0" />
     <!-- Hegel.Xunit targets xUnit v2 only and pins the exact Hegel version -->

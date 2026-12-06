@@ -1,5 +1,6 @@
 using System.Text.RegularExpressions;
 using LogMiner.Capture;
+using LogMiner.Hosting;
 using LogMiner.Pipeline;
 using LogMiner.Sinks;
 using LogMiner.SqlServer;

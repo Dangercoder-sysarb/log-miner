@@ -1,5 +1,6 @@
 <Solution>
   <Folder Name="/src/">
+    <Project Path="src/LogMiner.Abstractions/LogMiner.Abstractions.csproj" />
     <Project Path="src/LogMiner.Core/LogMiner.Core.csproj" />
     <Project Path="src/LogMiner.Nats/LogMiner.Nats.csproj" />
     <Project Path="src/LogMiner.Service/LogMiner.Service.csproj" />
