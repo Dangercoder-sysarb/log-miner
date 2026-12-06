@@ -235,7 +235,7 @@ internal sealed record StreamMessage(ulong Seq, string Subject, string? Id, byte
 /// <summary>The real logminer.exe and its own NATS server (JetStream on disk), against the lab server.</summary>
 internal sealed class ServiceRig(string natsServer, string prefix = "bk") : IAsyncDisposable
 {
-    private readonly StringBuilder _output = new(), _natsOutput = new();
+    private readonly StringBuilder _output = new(), _natsOutput = new(); // nats-server's output is read so that it never waits on a full pipe
     private Process? _nats;
     private (string Key, string Value)[] _more = [];
 
