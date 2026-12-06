@@ -90,38 +90,54 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
     private SqlStateStore? _sqlState;
     private TimeSpan _heartbeats;
     private DateTimeOffset? _leaseAcquired;
+    private CancellationTokenSource? _sampling;
 
     public async Task<int?> StartAsync(ISink sink, ISourceHost host, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(sink);
         ArgumentNullException.ThrowIfNull(host);
-        // until the engine samples it itself (its hold check): while this waits for the lease, and while it starts. Not linked to ct, so it holds no
-        // registration and has nothing to dispose; the finally ends it whatever ends the start
-        var sampling = new CancellationTokenSource();
+        // for the whole run: while this waits for the lease and while it starts it is what says how the log is; while the engine captures it fills in for the
+        // engine's hold check. Not linked to ct, so it holds no registration and has nothing to dispose; a start that does not capture ends it at once
+        var sampling = _sampling = new CancellationTokenSource();
         _ = SampleLogAsync(sampling.Token, ct);
-        try { return await StartCoreAsync(sink, host, ct); }
+        var capturing = false;
+        try
+        {
+            var exit = await StartCoreAsync(sink, host, ct);
+            capturing = exit is null;
+            return exit;
+        }
         finally
         {
             // ends the waiting between samples, not a sample under way: that one finishes by itself (it writes only the process's LogHolds), so neither does
             // a run that fails at once lose it nor does a start (a takeover) wait for it
-            sampling.Cancel();
+            if (!capturing) sampling.Cancel();
         }
     }
 
-    /// <summary>One statement of master per hold check interval (what the hold check asks): never fails the run. <paramref name="stop"/> ends the waiting,
-    /// not a sample under way: a run that fails at once (NATS gone) must not cancel the only sample it took. <paramref name="ct"/>: the process stops.</summary>
+    /// <summary>
+    /// One statement of master per hold check interval (what the hold check asks): never fails the run. While this run does not capture (it waits for the
+    /// lease, it starts) nobody else names the worst databases in the log, so this writes the log's part of the health line. While the engine captures, its
+    /// hold check samples, and this only fills in when that has not happened for an interval (a round of bookmark checks that takes long, with many
+    /// databases), so that the sample does not go stale and the log's series do not go away. <paramref name="stop"/> ends the waiting, not a sample under way:
+    /// a run that fails at once (NATS gone) must not cancel the only sample it took. <paramref name="ct"/>: the process stops.
+    /// </summary>
     private async Task SampleLogAsync(CancellationToken stop, CancellationToken ct)
     {
         var failing = false;
+        var health = TimeSpan.FromSeconds(Math.Max(1, settings.HealthLogIntervalSeconds));
         try
         {
             using var timer = new PeriodicTimer(_holdCheck);
             do
             {
+                var capturing = _engine is not null;
+                if (capturing && _holds.Latest is { } latest && DateTimeOffset.UtcNow - latest.At < _holdCheck) continue; // the hold check sampled
                 try
                 {
-                    await _holds.SampleAsync(connectionString, ct);
+                    var log = await _holds.SampleAsync(connectionString, ct);
                     failing = false;
+                    if (!capturing && _holds.HealthDue(log.At, health)) LogTheLog(log, release: null);
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
@@ -251,12 +267,14 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
     /// <summary>The engine saves what was acknowledged; if it waits for the destination, the host's disposing the sink releases it.</summary>
     public async Task StopAsync()
     {
+        _sampling?.Cancel();
         if (_engine is { } engine) await engine.DisposeAsync();
     }
 
     /// <summary>The state store last: the lease ends with it.</summary>
     public async ValueTask DisposeAsync()
     {
+        _sampling?.Cancel();
         switch (_checkpoints)
         {
             case IAsyncDisposable a: await a.DisposeAsync(); break;
@@ -370,7 +388,7 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
         metrics.Add(new("log_used_max_ratio", MetricType.Gauge, "the largest part of its log files an included database's active log fills (of their size now, not of what they may grow to)",
             log.FullestRatio, Unit: "1"));
         if (log.OldestBackupDb is not null)
-            metrics.Add(new("log_backup_age_max_seconds", MetricType.Gauge, "since the oldest last log backup of an included database in FULL or BULK_LOGGED recovery (a full backup counts; one without a backup since its creation needs none)",
+            metrics.Add(new("log_backup_age_max_seconds", MetricType.Gauge, "since the oldest last log backup of an included database in FULL or BULK_LOGGED recovery (a full backup counts; one that never had a backup needs none)",
                 log.OldestBackupSeconds, Unit: "s"));
         metrics.Add(new("log_held_over_limit_max_seconds", MetricType.Gauge, "the longest an included database has held more than MaxHeldLogMb of active log waiting on REPLICATION, sampled without a break",
             log.HeldLongest.TotalSeconds, Unit: "s"));
@@ -380,18 +398,27 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
         return metrics;
     }
 
+    /// <summary>The log's part of the health line: the worst database of each number (/metrics has no label per database). <paramref name="release"/>: the
+    /// longest wait for a release, which only a capturing engine knows (null: this instance does not capture).</summary>
+    private void LogTheLog(LogHoldSample log, (string Database, TimeSpan Lag)? release)
+    {
+        if (release is { } wait)
+            _log.LogInformation("health: log of {Databases} database(s): REPLICATION holds {ReplicationMb:F0} MB, the most {MostMb:F0} MB in {MostDb}; over {Limit} MB for the longest: {HeldDb} ({HeldMinutes:F0} min); "
+                + "the fullest: {FullDb} ({FullPercent:F0} % of its files); the oldest log backup: {BackupDb} ({BackupHours:F1} h ago); the longest wait for a release: {ReleaseDb} ({ReleaseSeconds:F0} s)",
+                log.Databases, log.ReplicationMb, log.MostReplicationMb, log.MostReplicationDb ?? "-", settings.MaxHeldLogMb, log.HeldLongestDb ?? "-", log.HeldLongest.TotalMinutes,
+                log.FullestDb ?? "-", log.FullestRatio * 100, log.OldestBackupDb ?? "-", log.OldestBackupSeconds / 3600.0, wait.Database, wait.Lag.TotalSeconds);
+        else
+            _log.LogInformation("health: log of {Databases} database(s), sampled while this instance does not capture: REPLICATION holds {ReplicationMb:F0} MB, the most {MostMb:F0} MB in {MostDb}; "
+                + "over {Limit} MB for the longest: {HeldDb} ({HeldMinutes:F0} min); the fullest: {FullDb} ({FullPercent:F0} % of its files); the oldest log backup: {BackupDb} ({BackupHours:F1} h ago)",
+                log.Databases, log.ReplicationMb, log.MostReplicationMb, log.MostReplicationDb ?? "-", settings.MaxHeldLogMb, log.HeldLongestDb ?? "-", log.HeldLongest.TotalMinutes,
+                log.FullestDb ?? "-", log.FullestRatio * 100, log.OldestBackupDb ?? "-", log.OldestBackupSeconds / 3600.0);
+    }
+
     public void LogHealth()
     {
         if (_engine is not { } engine) return;
         var captures = engine.Captures;
-        if (Fresh(_holds, _holdCheck) is { } log)
-        {
-            var wait = LongestReleaseWait(captures);
-            _log.LogInformation("health: log of {Databases} database(s): REPLICATION holds {ReplicationMb:F0} MB, the most {MostMb:F0} MB in {MostDb}; over {Limit} MB for the longest: {HeldDb} ({HeldMinutes:F0} min); "
-                + "the fullest: {FullDb} ({FullPercent:F0} % of its files); the oldest log backup: {BackupDb} ({BackupHours:F1} h ago); the longest wait for a release: {ReleaseDb} ({ReleaseSeconds:F0} s)",
-                log.Databases, log.ReplicationMb, log.MostReplicationMb, log.MostReplicationDb ?? "-", settings.MaxHeldLogMb, log.HeldLongestDb ?? "-", log.HeldLongest.TotalMinutes,
-                log.FullestDb ?? "-", log.FullestRatio * 100, log.OldestBackupDb ?? "-", log.OldestBackupSeconds / 3600.0, wait?.Database ?? "-", wait?.Lag.TotalSeconds ?? 0);
-        }
+        if (Fresh(_holds, _holdCheck) is { } log) LogTheLog(log, LongestReleaseWait(captures) ?? ("-", TimeSpan.Zero));
         if (engine.AuditProblem is { } audit) _log.LogCritical("health: no log is released: {Problem}", audit);
         if (engine.LongestPump is { } pump && pump.Since > TimeSpan.FromSeconds(60)) _log.LogError("health: {Database} has been waiting for the destination or the server for {Seconds:F0} s", pump.Database, pump.Since.TotalSeconds);
         if (_signal is { Pushing: true } d) _log.LogInformation("health: doorbell pushing, {Pushed} log flushes, {Audit} found by the audit, {Retries} early reads repeated, {GivenUp} given up", d.Pushed, d.FoundByAudit, engine.BellRetries, captures.Sum(c => c.BellsGivenUp));

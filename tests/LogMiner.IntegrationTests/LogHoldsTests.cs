@@ -50,12 +50,14 @@ public sealed class LogHoldsTests(ITestOutputHelper output)
     /// <summary>
     /// A database in FULL recovery that never had a backup is in auto-truncate mode: SQL Server truncates its log at checkpoints, and a log backup is not
     /// possible (measured: log_backup_time 1900-01-01, log_reuse_wait NOTHING after writes and a checkpoint). Such a database has no backup age, so a tenant
-    /// created after the night's full backup does not look like log backups that stopped. Its first full backup gives it one.
+    /// created after the night's full backup does not look like log backups that stopped. Its first full backup gives it one, and a rename after it (which
+    /// sets create_date, measured) does not take it away.
     /// </summary>
     [Fact]
     public async Task A_FULL_database_without_a_backup_has_no_backup_age()
     {
         var db = "lm_it_" + Guid.NewGuid().ToString("N")[..12];
+        var renamed = db + "_rn";
         try
         {
             await TestServer.ExecAsync($"CREATE DATABASE [{db}]; ALTER DATABASE [{db}] SET RECOVERY FULL;");
@@ -63,7 +65,7 @@ public sealed class LogHoldsTests(ITestOutputHelper output)
             await TestServer.RetryOnDeadlockAsync(() => TestServer.ExecAsync("EXEC sys.sp_cdc_enable_db; EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N't', @role_name = NULL;", db));
             await TestServer.RetryOnDeadlockAsync(() => TestServer.ExecAsync("IF EXISTS (SELECT 1 FROM msdb.dbo.cdc_jobs WHERE database_id = DB_ID() AND job_type = N'capture') EXEC sys.sp_cdc_drop_job @job_type = N'capture';", db));
             await TestServer.RetryOnDeadlockAsync(() => TestServer.ExecAsync("IF EXISTS (SELECT 1 FROM msdb.dbo.cdc_jobs WHERE database_id = DB_ID() AND job_type = N'cleanup') EXEC sys.sp_cdc_drop_job @job_type = N'cleanup';", db));
-            var holds = new LogHolds(64, n => n == db);
+            var holds = new LogHolds(64, n => n == db || n == renamed);
             var before = holds.Sample(await QueryAsync(), DateTimeOffset.UtcNow);
             output.WriteLine($"without a backup: the oldest log backup {before.OldestBackupDb ?? "-"} ({before.OldestBackupSeconds} s)");
             Assert.Equal(1, before.Databases);
@@ -74,8 +76,19 @@ public sealed class LogHoldsTests(ITestOutputHelper output)
             output.WriteLine($"after a full backup: the oldest log backup {after.OldestBackupDb ?? "-"} ({after.OldestBackupSeconds} s)");
             Assert.Equal(db, after.OldestBackupDb);
             Assert.InRange(after.OldestBackupSeconds, 0, 60);
+
+            await Task.Delay(1500);
+            await TestServer.ExecAsync($"ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; ALTER DATABASE [{db}] MODIFY NAME = [{renamed}]; ALTER DATABASE [{renamed}] SET MULTI_USER;");
+            var later = holds.Sample(await QueryAsync(), DateTimeOffset.UtcNow);
+            output.WriteLine($"renamed after it: the oldest log backup {later.OldestBackupDb ?? "-"} ({later.OldestBackupSeconds} s)");
+            Assert.Equal(renamed, later.OldestBackupDb);
+            Assert.InRange(later.OldestBackupSeconds, after.OldestBackupSeconds + 1, 60);
         }
-        finally { await TestServer.DropDatabaseAsync(db); }
+        finally
+        {
+            await TestServer.DropDatabaseAsync(db);
+            await TestServer.DropDatabaseAsync(renamed);
+        }
     }
 
     private static readonly DateTimeOffset T0 = new(2026, 12, 6, 12, 0, 0, TimeSpan.Zero);

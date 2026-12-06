@@ -11,9 +11,10 @@ namespace LogMiner.SqlServer;
 /// <param name="Recovery">SIMPLE, FULL or BULK_LOGGED.</param>
 /// <param name="ActiveMb">The active log: what cannot be truncated now.</param>
 /// <param name="TotalMb">The size of its log files now (not what they may grow to).</param>
-/// <param name="BackupAgeSeconds">Since its last log backup (a full backup and a restore set that time too; the server's clock against itself). Null: none since it
-/// was created. In FULL recovery such a database is in auto-truncate mode: SQL Server truncates its log at checkpoints and no log backup is possible
-/// (measured: log_backup_time 1900-01-01, log_reuse_wait NOTHING after writes and a checkpoint; a restored copy had a log_backup_time after its create_date).</param>
+/// <param name="BackupAgeSeconds">Since its last log backup (a full backup and a restore set that time too; the server's clock against itself). Null: it never had
+/// one (log_backup_time 1900-01-01). In FULL recovery such a database is in auto-truncate mode: SQL Server truncates its log at checkpoints and no log backup
+/// is possible (measured: log_reuse_wait NOTHING after writes and a checkpoint; a restored copy had a log_backup_time of its restore). Not create_date: a
+/// rename sets that too (measured), and a database renamed after its last backup is not one that never had one.</param>
 /// <param name="Min">Where its log begins (log_min_lsn).</param>
 public sealed record LogStats(int DatabaseId, string Name, int Wait, bool CdcEnabled, string Recovery, double ActiveMb, double TotalMb, long? BackupAgeSeconds, Lsn? Min);
 
@@ -26,7 +27,7 @@ public sealed record LogStats(int DatabaseId, string Name, int Wait, bool CdcEna
 /// <param name="MostReplicationMb">Its active log.</param>
 /// <param name="FullestDb">The one whose active log fills the largest part of its log files.</param>
 /// <param name="FullestRatio">That part (0 to 1).</param>
-/// <param name="OldestBackupDb">The FULL or BULK_LOGGED one whose last log backup is the oldest, of those that had a backup since they were created (null: none).</param>
+/// <param name="OldestBackupDb">The FULL or BULK_LOGGED one whose last log backup is the oldest, of those that ever had a backup (null: none).</param>
 /// <param name="OldestBackupSeconds">How old.</param>
 /// <param name="HeldLongestDb">The one that has held more than MaxHeldLogMb while waiting on REPLICATION for the longest, without a break (one or two samples that
 /// do not see it are no break: <see cref="LogHolds.MissesForgiven"/>).</param>
@@ -62,6 +63,20 @@ public sealed class LogHolds(int maxHeldLogMb, Func<string, bool>? included)
     /// <summary>The newest sample (null: none yet).</summary>
     public LogHoldSample? Latest => Volatile.Read(ref _latest);
 
+    private DateTimeOffset _healthAt = DateTimeOffset.MinValue;
+
+    /// <summary>Whether the log's health line is due, at most once per <paramref name="every"/> in the process whichever run asks (a run that starts over
+    /// every few seconds would write it at every start); if so, it counts as written now.</summary>
+    public bool HealthDue(DateTimeOffset now, TimeSpan every)
+    {
+        lock (_gate)
+        {
+            if (now - _healthAt < every) return false;
+            _healthAt = now;
+            return true;
+        }
+    }
+
     public static string Reason(int logReuseWait) => logReuseWait switch { 6 => "replication", 2 => "log_backup", 4 => "active_transaction", 0 => "nothing", _ => "other" };
 
     /// <summary>
@@ -74,7 +89,7 @@ public sealed class LogHolds(int maxHeldLogMb, Func<string, bool>? included)
         ArgumentNullException.ThrowIfNull(conn);
         await using var cmd = new SqlCommand("""
             SELECT d.database_id, d.name, d.log_reuse_wait, d.is_cdc_enabled, s.recovery_model, s.active_log_size_mb, s.total_log_size_mb,
-                   CASE WHEN s.log_backup_time > d.create_date THEN DATEDIFF_BIG(second, s.log_backup_time, SYSDATETIME()) END, s.log_min_lsn
+                   CASE WHEN s.log_backup_time > '19000101' THEN DATEDIFF_BIG(second, s.log_backup_time, SYSDATETIME()) END, s.log_min_lsn
             FROM sys.databases d CROSS APPLY sys.dm_db_log_stats(d.database_id) s
             WHERE d.state = 0 AND d.database_id > 4 AND d.source_database_id IS NULL AND d.is_cdc_enabled = 1
             """, conn) { CommandTimeout = 60 };
@@ -99,7 +114,7 @@ public sealed class LogHolds(int maxHeldLogMb, Func<string, bool>? included)
         var replication = mine.Where(r => r.Wait == 6).ToList();
         var most = replication.MaxBy(r => r.ActiveMb);
         var fullest = mine.Where(r => r.TotalMb > 0).MaxBy(r => r.ActiveMb / r.TotalMb);
-        // (one without a backup since it was created needs none: in FULL recovery its log is truncated at checkpoints until its first full backup)
+        // (one that never had a backup needs none: in FULL recovery its log is truncated at checkpoints until its first full backup)
         var oldest = mine.Where(r => r.Recovery is "FULL" or "BULK_LOGGED" && r.BackupAgeSeconds is not null).MaxBy(r => r.BackupAgeSeconds);
         LogHoldSample sample;
         lock (_gate)

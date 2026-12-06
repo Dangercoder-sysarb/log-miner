@@ -111,6 +111,12 @@ public sealed class MonitoringTests(ITestOutputHelper output)
                          $"the most {Metric(standby, "logminer_log_replication_held_max_bytes") / Megabyte:F1} MB, over the limit for {Metric(standby, "logminer_log_held_over_limit_max_seconds")} s; " +
                          $"the fullest log {Metric(standby, "logminer_log_used_max_ratio"):P0}");
         Assert.True(Metric(standby, "logminer_log_wait_databases", Reason("replication")) >= 1, Reasons(standby));
+        // and names the database in its own log: the active instance, whose health line names it otherwise, is not there to
+        var named = $"over 1 MB for the longest: {simple}";
+        string StandbyLog() { lock (rig.StandbyOutput) return rig.StandbyOutput.ToString(); }
+        for (var i = 0; i < 40 && !StandbyLog().Contains(named, StringComparison.Ordinal); i++) await Task.Delay(250);
+        Assert.True(StandbyLog().Contains(named, StringComparison.Ordinal), $"'{named}' is not in the standby's log\n{StandbyLog()[Math.Max(0, StandbyLog().Length - 4000)..]}");
+        output.WriteLine(StandbyLog().Split('\n').Last(l => l.Contains(named, StringComparison.Ordinal)).Trim());
 
         // the lease is free: the standby takes over, publishes and releases, and a checkpoint truncates what was held
         await lease.CloseAsync();
