@@ -238,6 +238,8 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
             var metrics = new List<SourceMetric>
             {
                 new("databases_not_opened", MetricType.Gauge, "included databases that cannot be opened and are not captured", engine.NotOpened.Count, MetricPlace.Streams),
+                new("databases_not_compared", MetricType.Gauge, "captured databases the destination said nothing comparable of at their take-over: a whole-server restore is noticed for them from the log alone",
+                    engine.NotCompared.Count, MetricPlace.Streams),
                 new("databases_with_untracked_tables", MetricType.Gauge, "captured databases with tables that are not CDC-enabled", captures.Count(c => c.UntrackedTables.Count > 0), MetricPlace.Streams),
                 new("foreign_releases", MetricType.Gauge, "databases whose log somebody else releases", engine.ForeignReleases.Count, MetricPlace.Publishing),
                 new("release_blocked", MetricType.Gauge, "1 while no log is released because the destination does not have what it acknowledged", engine.AuditProblem is null ? 0 : 1, MetricPlace.Publishing),
@@ -269,6 +271,8 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
         if (engine.ForeignReleases is { Count: > 0 } foreign) _log.LogError("health: someone else releases the log of {Count} database(s), e.g. {Db}", foreign.Count, foreign.First());
         if (engine.NotCapturable is { Count: > 0 } no) _log.LogWarning("health: {Count} database(s) are included but cannot be captured as they are, e.g. {Db}: {Reason}", no.Count, no.First().Database, no.First().Reason);
         if (engine.NotOpened is { Count: > 0 } closed) _log.LogError("health: {Count} database(s) cannot be opened and are NOT captured, e.g. {Db}: {Reason}", closed.Count, closed.First().Database, closed.First().Reason);
+        if (engine.NotCompared is { Count: > 0 } uncompared)
+            _log.LogWarning("health: {Count} database(s) were not compared with the destination at their take-over, e.g. {Db}: a whole-server restore that took their position back is not noticed", uncompared.Count, uncompared.First());
         var untracked = captures.Where(c => c.UntrackedTables.Count > 0).ToList();
         if (untracked.Count > 0)
             _log.LogWarning("{Count} captured database(s) have tables that are not CDC-enabled (not captured), e.g. {Db}: {Tables}",
