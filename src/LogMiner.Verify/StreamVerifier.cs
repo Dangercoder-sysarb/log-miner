@@ -43,7 +43,7 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
     private TableState? _last;
     private byte[] _id = new byte[256], _scratch = new byte[256], _ka = new byte[64], _kb = new byte[64];
     private int[] _map = new int[32], _keyColumns = new int[8];
-    private long _messages, _unreadable, _unknown;
+    private long _messages, _unreadable, _unknown, _heartbeats;
     private ulong _firstSequence, _lastSequence;
     private DateTimeOffset? _firstTime;
 
@@ -85,6 +85,8 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
 
     private void Process(ReadOnlySpan<byte> doc, in Envelope e, string? messageId, ulong sequence, DateTimeOffset time)
     {
+        // a heartbeat says how far a database's log was read, and has no table: nothing of it is a change (docs/nats.md, "Heartbeats")
+        if (e.Op == (byte)'h' && e.Server.Present && e.Db.Present) { _heartbeats++; return; }
         if (!e.Server.Present || !e.Db.Present || !e.Schema.Present || !e.Table.Present) throw new JsonException("no source with server, db, schema and table");
         if (e.Op is not ((byte)'c' or (byte)'u' or (byte)'d' or (byte)'r' or (byte)'l')) { _unknown++; return; }
         var table = Table(doc, in e);
@@ -470,7 +472,7 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
     public VerificationReport Report() => new()
     {
         Messages = _messages, FirstSequence = _firstSequence, LastSequence = _lastSequence, FirstTime = _firstTime, Unreadable = _unreadable,
-        UnreadableExamples = [.. _unreadableExamples], UnknownOperations = _unknown, Notes = [.. _notes], Tables = [.. _order.Select(TableReport)],
+        UnreadableExamples = [.. _unreadableExamples], UnknownOperations = _unknown, Heartbeats = _heartbeats, Notes = [.. _notes], Tables = [.. _order.Select(TableReport)],
     };
 
     private static TableReport TableReport(TableState t)

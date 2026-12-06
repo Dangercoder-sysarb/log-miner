@@ -271,6 +271,23 @@ public class StreamVerifierTests
         Assert.Single(report.UnreadableExamples);
     }
 
+    /// <summary>A heartbeat (docs/nats.md) has no table and is no change: passed over and counted, never unreadable (that would make the result unclean,
+    /// exit code 1), and nothing else changes.</summary>
+    [Fact]
+    public void Heartbeats_are_passed_over()
+    {
+        Change("c", "{\"id\":1}", null, "{\"id\":1,\"v\":1}");
+        Add("{\"op\":\"h\",\"key\":null,\"before\":null,\"after\":null,\"source\":{\"server\":\"srv\",\"db\":\"db\",\"incarnation\":\"i1\",\"lsn\":\"0000002A:00000099:0001\"}," +
+            "\"heartbeat\":{\"read_at\":\"2026-12-06T10:15:00.125Z\",\"last_commit_lsn\":\"0000002A:00000011:0001\",\"interval_ms\":60000},\"ts_ms\":1796551200250}");
+        Change("u", "{\"id\":1}", "{\"id\":1,\"v\":1}", "{\"id\":1,\"v\":2}");
+        var report = _v.Report();
+        Assert.True(report.Clean);
+        Assert.Equal((0L, 0L, 1L, 3L), (report.Unreadable, report.UnknownOperations, report.Heartbeats, report.Messages));
+        Assert.Equal((0L, 2L), (T().Differences, T().Changes));
+        Assert.Contains("1 heartbeat(s) passed over", report.ToText(), StringComparison.Ordinal);
+        Assert.Contains("\"heartbeats\": 1", report.ToJson(), StringComparison.Ordinal);
+    }
+
     [Fact]
     public void An_operation_that_is_not_known_is_counted_and_harmless()
     {
