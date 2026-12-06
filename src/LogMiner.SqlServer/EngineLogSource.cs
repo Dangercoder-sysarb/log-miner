@@ -9,9 +9,10 @@ namespace LogMiner.SqlServer;
 
 /// <summary>
 /// Production <see cref="ILogSource"/>: sys.fn_full_dblog on the worker's long-lived connection; layout (catalog) queries on a
-/// separate pooled connection, because a schema reload can be needed while the log reader is still open on the first one.
+/// separate pooled connection, because a schema reload can be needed while the log reader is still open on the first one. With
+/// <paramref name="serverStarted"/> every read checks that SQL Server did not start again since (<see cref="EngineLogReader"/>).
 /// </summary>
-public sealed class EngineLogSource(SqlConnection readerConnection, string connectionString, CaptureScope scope) : ILogSource
+public sealed class EngineLogSource(SqlConnection readerConnection, string connectionString, CaptureScope scope, long serverStarted = 0) : ILogSource
 {
     private DatabaseRef? _held;
 
@@ -19,7 +20,7 @@ public sealed class EngineLogSource(SqlConnection readerConnection, string conne
 
     public async IAsyncEnumerable<LogRecord> ReadAsync(DatabaseRef database, Lsn? start, int maxRows, [EnumeratorCancellation] CancellationToken ct, bool settled = false)
     {
-        var reader = new EngineLogReader(readerConnection);
+        var reader = new EngineLogReader(readerConnection, serverStarted);
         Unhardened = false;
         try
         {

@@ -544,6 +544,56 @@ public sealed class WholeServerRestoreTests(ITestOutputHelper output)
         }
     }
 
+    /// <summary>
+    /// A run that outlives SQL Server starting again (killed and started; a restore of the whole server starts it again, too) ends before it reads again, so
+    /// that the next run compares every database with the destination before anything is read: SQL Server may have come back from older disks, and a capture
+    /// that read on from its position would publish under its identity what the destination may hold of another history. Found with the restore model (a
+    /// capture that outlived a restore read on from a position inside the restored log). Every read says when SQL Server started, since a connection the
+    /// client opens again by itself (idle connection resiliency) is no new connection.
+    /// </summary>
+    [Fact]
+    public async Task A_run_that_outlives_SQL_Server_starting_again_ends_before_it_reads_again()
+    {
+        var lab = LabContainer.Require();
+        var host = await lab.InspectAsync();
+        var db = await TestServer.CreateDatabaseAsync(Backups.Ddl, "t");
+        var sink = new LogMiner.Sinks.MemorySink();
+        LogMiner.SqlServer.CaptureEngine? engine = null;
+        try
+        {
+            engine = new LogMiner.SqlServer.CaptureEngine(new LogMiner.SqlServer.CaptureOptions
+            {
+                ConnectionString = TestServer.ConnectionString(), DatabaseFilter = n => n == db, Workers = 1, CheckpointInterval = TimeSpan.FromMilliseconds(100),
+                ReleaseInterval = TimeSpan.FromSeconds(1), SweepInterval = TimeSpan.FromSeconds(1), HoldCheckInterval = TimeSpan.FromHours(1),
+                Settings = new LogMiner.Capture.CaptureSettings { StartPosition = LogMiner.Capture.StartPosition.Earliest },
+            }, new LogMiner.SqlServer.DmvPollSignal(TestServer.ConnectionString(), TimeSpan.FromMilliseconds(20)), new LogMiner.Sinks.EventEncoder(new LogMiner.Sinks.EncoderOptions { ServerName = "it" }),
+                sink, new LogMiner.Pipeline.MemoryCheckpointStore());
+            await engine.StartAsync(CancellationToken.None);
+            HashSet<int> Stored() => sink.Snapshot().Select(m => System.Text.Json.JsonDocument.Parse(m.Payload).RootElement)
+                .Where(e => e.GetProperty("op").GetString() == "c").Select(e => e.GetProperty("after").GetProperty("id").GetInt32()).ToHashSet();
+            for (var i = 1; i <= 3; i++) await TestServer.ExecAsync($"INSERT dbo.t (id, v) VALUES ({i}, {i});", db);
+            for (var i = 0; i < 600 && !Stored().IsSupersetOf([1, 2, 3]); i++) await Task.Delay(100);
+            Assert.True(Stored().IsSupersetOf([1, 2, 3]), "the first rows were not published");
+            await lab.KillAsync();
+            await lab.StartAsync();
+            await LabContainer.UntilUpAsync([db], TimeSpan.FromMinutes(3));
+            await TestServer.ExecAsync("INSERT dbo.t (id, v) VALUES (4, 4);", db);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (!engine.Failure.IsFaulted && !Stored().Contains(4) && sw.Elapsed < TimeSpan.FromSeconds(120)) await Task.Delay(100);
+            var why = engine.Failure.IsFaulted ? engine.Failure.Exception!.InnerException!.Message : "the run goes on";
+            output.WriteLine($"after {sw.Elapsed.TotalSeconds:0.0} s: {why}; row 4 published by the run that outlived it: {Stored().Contains(4)}");
+            Assert.False(Stored().Contains(4), $"the run that outlived SQL Server starting again read on and published what was written after it ({why})");
+            Assert.True(engine.Failure.IsFaulted && why.Contains("SQL Server started again", StringComparison.Ordinal), $"the run did not end: {why}");
+        }
+        finally
+        {
+            if (engine is not null) await engine.DisposeAsync();
+            await lab.EnsureRunningAsync($"{lab.Name}-snapshot:none", host);
+            await LabContainer.UntilUpAsync(["master"], TimeSpan.FromMinutes(3));
+            await TestServer.DropDatabaseAsync(db);
+        }
+    }
+
     private static VerificationReport Verify(IReadOnlyList<StreamMessage> messages)
     {
         var v = new StreamVerifier();

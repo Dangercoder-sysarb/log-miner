@@ -238,7 +238,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
                         if (!await SameServerAsync(conn, ct)) continue; // the run ends: nothing more is read
                     }
                     var loadsBefore = c.SchemaLoads;
-                    more = await c.PumpAsync(new EngineLogSource(conn, options.ConnectionString, options.Scope), encoder, sink, options.Settings, ct, _snapshotSource, options.Gaps);
+                    more = await c.PumpAsync(new EngineLogSource(conn, options.ConnectionString, options.Scope, Interlocked.Read(ref _serverStarted)), encoder, sink, options.Settings, ct, _snapshotSource, options.Gaps);
                     ReportGap(c);
                     if (c.SchemaLoads != loadsBefore && c.UntrackedTables.Count > 0)
                         _log.LogWarning("{Database}: {Count} user table(s) are NOT CDC-enabled and their changes are NOT captured: {Tables}. Enable CDC on them (or exclude the database).",
@@ -297,9 +297,9 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
     /// <summary>
     /// False when SQL Server started again since the run began (tempdb is created at every start, and any login may read when): it may have come back from
     /// older disks (a whole-server restore, a snapshot put back), and nothing may be read or released before every database was compared with the destination
-    /// again. The run ends, and the next one compares (<see cref="TakeOverAsync"/>). Asked on every connection a worker opens (whatever went before broke
-    /// when it stopped), before a release, and at every refresh. Otherwise a capture that outlives the restore reads on from its position as soon as the log
-    /// has grown past it.
+    /// again. The run ends, and the next one compares (<see cref="TakeOverAsync"/>). Asked on every connection a worker opens, before a release, and at every
+    /// refresh; every read says it, too (<see cref="EngineLogReader"/>: a connection the client opened again by itself is no new connection). Otherwise a
+    /// capture that outlives the restore reads on from its position as soon as the log has grown past it.
     /// </summary>
     private async Task<bool> SameServerAsync(SqlConnection conn, CancellationToken ct)
     {

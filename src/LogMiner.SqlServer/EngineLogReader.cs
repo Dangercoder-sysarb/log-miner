@@ -24,7 +24,12 @@ namespace LogMiner.SqlServer;
 /// <see cref="LogOperation.Other"/> with no flags or images and are ignored by the assembler.</item>
 /// </list>
 /// </summary>
-public sealed class EngineLogReader(SqlConnection connection)
+/// <param name="connection">Its connection.</param>
+/// <param name="serverStarted">When SQL Server started (ticks of tempdb's creation) as the caller knows it (0: not checked). Every read says when it started
+/// now: a server that started again since may have come back from older disks, and nothing of it is read before every database was compared with the
+/// destination again (<see cref="LogWentBackException"/>). A connection that SQL Server dropped while it was idle may be opened again by the client without a
+/// word (idle connection resiliency), so a new connection is not what says it.</param>
+public sealed class EngineLogReader(SqlConnection connection, long serverStarted = 0)
 {
     // The minimum is exact to the slot, a caught-up reader's position is the last record it was given of its block: what else is in that block is not
     // captured (@settled), so reading goes on at the minimum. Any other position is not behind everything in its block, and is refused there, too.
@@ -35,7 +40,7 @@ public sealed class EngineLogReader(SqlConnection connection)
         IF (@settled = 1 AND LEFT(@start, 17) COLLATE Latin1_General_BIN2 < LEFT(@min, 17) COLLATE Latin1_General_BIN2) OR (@settled = 0 AND @start COLLATE Latin1_General_BIN2 < @min COLLATE Latin1_General_BIN2) BEGIN SET @why = N'log starts at ' + @min; THROW 50002, @why, 1; END
         IF @start COLLATE Latin1_General_BIN2 >= @end COLLATE Latin1_General_BIN2 BEGIN SET @why = N'the log ends at ' + @end + N', before ' + @start + N' which was read earlier: the database was put back to an earlier state'; THROW 50004, @why, 1; END
         IF @start IS NULL OR @start COLLATE Latin1_General_BIN2 < @min COLLATE Latin1_General_BIN2 SET @start = @min;
-        SELECT @start, CURRENT_TIMEZONE_ID();
+        SELECT @start, CURRENT_TIMEZONE_ID(), (SELECT create_date FROM sys.databases WHERE database_id = 2);
         """;
 
     public const string ReplicatedQuery = Prologue + """
@@ -101,6 +106,9 @@ public sealed class EngineLogReader(SqlConnection connection)
         if (!await r.ReadAsync(ct)) throw new InvalidOperationException($"{database}: the log read returned nothing");
         var first = Lsn.Parse(r.GetString(0));
         var zone = TimeZoneInfo.FindSystemTimeZoneById(r.GetString(1));
+        if (r.GetDateTime(2).Ticks is var started && serverStarted != 0 && started != serverStarted)
+            throw new LogWentBackException($"{database}: SQL Server started again since this run began (tempdb was created at {new DateTime(started):O}, at {new DateTime(serverStarted):O} " +
+                                           "when the run began): it may have come back from older disks");
         await r.NextResultAsync(ct);
         var exact = false;
         Unhardened = false;

@@ -92,7 +92,7 @@ public interface ILogHistory
 
 /// <summary>What the log has in a range (<see cref="ILogHistory.RangeAsync"/>).</summary>
 /// <param name="CapturedCommit">The first commit of a captured transaction in it (null: none).</param>
-/// <param name="RecordAtEnd">A record is at exactly the end of the range.</param>
+/// <param name="RecordAtEnd">A record is at exactly the end of the range (not looked for when a captured commit came first).</param>
 public sealed record LogRange(Lsn? CapturedCommit, bool RecordAtEnd);
 
 /// <summary>A commit as the log has it: its transaction, where that began, and when it committed (converted as the decoder converts it).</summary>
