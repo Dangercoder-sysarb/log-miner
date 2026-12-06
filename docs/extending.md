@@ -72,7 +72,9 @@ Implement `ISink` (in `LogMiner.Core/Sinks`) and an `ISinkProvider`. What the pi
   `MaxPayloadBytes` makes larger events come with their largest values marked as unavailable.
 
 Examples: `FileSink` and `FileSinkProvider` (append, fsync, acknowledge), `JetStreamSink` and `NatsJetStreamSinkProvider` (a lane per key, nothing
-sent late, receipts and audit), `NullSinkProvider`, and `CollectingSink` in the test plug-ins.
+sent late, receipts and audit), `PostgresSink` and `PostgresSinkProvider` in [`src/LogMiner.Postgres`](../src/LogMiner.Postgres) (a sink of its own
+project: a transaction per call, receipts in a table of the destination; [postgres.md](postgres.md)), `NullSinkProvider`, and `CollectingSink` in the
+test plug-ins.
 
 ## A source
 
@@ -128,5 +130,8 @@ and in `src/LogMiner.Service/LogMiner.Service.csproj` a `<ProjectReference>` to 
   `/metrics` and the health line show it (`PluginTests`). The SQL Server source through the same seam passes the service's tests (`ServiceTests`,
   `ContainerSettingsTests`), and its `/metrics` and log lines were compared with those of the version before the seam: the same apart from the
   times and counts that move.
+- *Tested*: a real sink of its own project, the Postgres sink, plugged in by one line in `Program.cs` and a project reference, nothing else in the
+  service, `LogMiner.Core` or `LogMiner.SqlServer` changed: the real service delivers to it (`PostgresServiceTests`) and the engine's receipts and audit
+  work through it ([postgres.md](postgres.md)).
 - *Not done*: there is no second real source. The seam is exercised by a synthetic one, so what a real one needs beyond it (its own envelope, its
   own checkpoint and release) is not proven here.

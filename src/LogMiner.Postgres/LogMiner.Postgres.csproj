@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- A sink of its own project (docs/extending.md): built against LogMiner.Abstractions alone, as a sink of somebody else's would be -->
+  <PropertyGroup>
+    <RootNamespace>LogMiner.Postgres</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Npgsql" />
+    <ProjectReference Include="..\LogMiner.Abstractions\LogMiner.Abstractions.csproj" />
+  </ItemGroup>
+</Project>

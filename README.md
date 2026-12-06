@@ -2,9 +2,9 @@
 
 Low-footprint, low-latency change data capture for SQL Server (TDE supported) that mines the **transaction log** through the
 engine instead of running CDC capture jobs, built for instances with ~1,000+ databases, publishing to pluggable sinks
-(NATS JetStream included). Design, measurements and guarantees: [docs/design.md](docs/design.md). What a consumer gets (subjects, message
-format, ordering, delivery guarantees, how to apply the changes): [docs/nats.md](docs/nats.md). How to add a sink or a source:
-[docs/extending.md](docs/extending.md).
+(NATS JetStream and Postgres included). Design, measurements and guarantees: [docs/design.md](docs/design.md). What a consumer gets (subjects, message
+format, ordering, delivery guarantees, how to apply the changes): [docs/nats.md](docs/nats.md); from the Postgres sink: [docs/postgres.md](docs/postgres.md).
+How to add a sink or a source: [docs/extending.md](docs/extending.md).
 
 ## Layout
 
@@ -15,6 +15,7 @@ format, ordering, delivery guarantees, how to apply the changes): [docs/nats.md]
 | `src/LogMiner.SqlServer.Hosting` | the SQL Server source as the service runs it (`SqlServerSource`): its settings, state store and lease, self-test, doorbell and capture engine of a run |
 | `src/LogMiner.Abstractions` | what a source or a sink of its own project needs (`ISourceProvider`, `ISource`, `ISinkProvider`; [docs/extending.md](docs/extending.md)) |
 | `src/LogMiner.Nats` | NATS JetStream sink |
+| `src/LogMiner.Postgres` | Postgres sink: every message a row of a table ([docs/postgres.md](docs/postgres.md)); a sink of its own project |
 | `src/LogMiner.Service` | Windows service / console host (`logminer.exe`): runs the configured source into the configured sink, probes and metrics |
 | `src/LogMiner.Verify` | compares the stream with the tables (`logminer-verify`) |
 | `tests/` | Hegel property tests (unit, stateful models, real-engine integration); `tests/LogMiner.TestPlugins`: a source and a sink of their own project |
@@ -60,6 +61,9 @@ On the database host it connects through shared memory with its Windows account.
 (`LogMiner:Sql`: `Host`, `Port`, `User`, `Password`, `Encrypt`, ...) or one whole `LogMiner:ConnectionString`, and for NATS `LogMiner:Sink:NatsJetStream`
 (`Url`, `User`/`Password`, `Token`, `NKeySeedFile`, `CredentialsFile`, `TlsMode`, `TlsCaFile`, ...). Every setting can also be given as an environment
 variable (`LogMiner__Sql__Host`). All of them: [docs/kubernetes.md](docs/kubernetes.md#settings).
+
+To store the events in Postgres instead of NATS: `LogMiner:Sink:Type` `postgres`, and `LogMiner:Sink:Postgres` (`Host`, `Database`, `User`, `Password`,
+`SslMode`, ... or one `ConnectionString`; the tables are created in the schema `logminer`). How to read them: [docs/postgres.md](docs/postgres.md).
 
 Exit codes: 2 configuration (the log names the setting), 4 the self-test failed, 5 a previous run did not come to an end.
 
@@ -157,6 +161,7 @@ Tables need a primary key or a unique clustered index. From code: `CaptureEngine
 dotnet test tests/LogMiner.Core.Tests            # properties + stateful models (no server needed)
 $env:LOGMINER_SOAK = 10                          # ten times as many random histories against the real engine
 dotnet test tests/LogMiner.IntegrationTests      # needs the local SQL Server with the LogMinerTdeCert certificate, and nats-server (LOGMINER_NATS_SERVER)
+                                                 # and for the Postgres sink LOGMINER_PG_CS (and LOGMINER_PG_RESTART, a command that restarts it)
 dotnet run --project tools/LogMiner.Lab -c Release -- e2e --dbs 1200 --tps 200 --seconds 40   # latency benchmark (NATS on :4222)
 ```
 

@@ -36,5 +36,6 @@ builder.Services.AddSingleton<ISourceProvider, SqlServerSourceProvider>();
 builder.Services.AddSingleton<ISinkProvider, NatsJetStreamSinkProvider>();
 builder.Services.AddSingleton<ISinkProvider, FileSinkProvider>();
 builder.Services.AddSingleton<ISinkProvider, NullSinkProvider>();
+builder.Services.AddSingleton<ISinkProvider, LogMiner.Postgres.PostgresSinkProvider>();
 await builder.Build().RunAsync();
 return Environment.ExitCode;
