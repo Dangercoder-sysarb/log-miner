@@ -16,6 +16,7 @@
     <ProjectReference Include="..\..\src\LogMiner.Core\LogMiner.Core.csproj" />
     <ProjectReference Include="..\..\src\LogMiner.SqlServer\LogMiner.SqlServer.csproj" />
     <ProjectReference Include="..\..\src\LogMiner.Nats\LogMiner.Nats.csproj" />
+    <ProjectReference Include="..\..\src\LogMiner.Postgres\LogMiner.Postgres.csproj" />
     <ProjectReference Include="..\..\src\LogMiner.Service\LogMiner.Service.csproj" />
     <ProjectReference Include="..\..\src\LogMiner.Verify\LogMiner.Verify.csproj" />
     <ProjectReference Include="..\LogMiner.TestPlugins\LogMiner.TestPlugins.csproj" />

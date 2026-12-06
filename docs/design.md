@@ -270,7 +270,7 @@ both. No checkpoint is written during the catch-up. Holding for the first checkp
 harmless — `experiments/08`.)
 
 ### Sinks
-`ISink` is the extension point (NATS JetStream, file, null; Kafka/Event Hubs/HTTP plug in the same way, as does a source other than SQL Server:
+`ISink` is the extension point (NATS JetStream, Postgres, file, null; Kafka/Event Hubs/HTTP plug in the same way, as does a source other than SQL Server:
 [extending.md](extending.md)):
 * **Ack** = durably accepted by the destination. **Duplicates**: at-least-once with a deterministic message id
   (`server:db:incarnation:commitLsn:seq`, names escaped, ASCII) for destination de-duplication. **Consumers should keep a high-water mark per
@@ -300,6 +300,22 @@ harmless — `experiments/08`.)
   Server; what an earlier run left in the spool is dropped, the source sends it again) or `Spooled` (only with `State: File`, on the same
   durable volume; disabling a spool that holds undelivered records is refused). Its records keep positions of SQL Server's form (commit LSN and
   sequence, 14 bytes) in the layout they always had; a message of another source whose position has another length is refused, and says so.
+* **The Postgres sink** ([postgres.md](postgres.md)), a sink of its own project: one transaction per call, rows inserted in its order (every call
+  checks that the identity it got ascends in that order), `ON CONFLICT (message_id) DO NOTHING` (exact while the row is there), acknowledged when
+  `COMMIT` has returned; `synchronous_commit` or `fsync` off is refused, in every transaction. A consumer's retention deletes rows, so the rows cannot
+  say whether Postgres went back: the newest acknowledged message of each stream is kept in `receipts`, committed with the rows, so a restore or a
+  promoted standby takes them back together. Every call checks its streams' receipts before it commits, the audit checks them before log is released,
+  and a destination that went back fails the sink and stores nothing more. `COMMIT` has no timeout and is never cancelled (Postgres ends a cancelled
+  wait for a synchronous standby by committing without it), and one that comes back with a warning faults the call; every transaction writes its
+  streams' receipts, also a call of messages stored before, because Postgres waits for a standby only at the commit of a transaction that wrote
+  (*measured*): so with a synchronous standby nothing is acknowledged that it has not confirmed (*tested* with a real streaming standby). The receipt
+  acknowledged is read after the call's inserts (a call sent again behind a COMMIT that still runs gets the newest), the calls of one stream run one
+  at a time (its rows commit in `seq` order, which the receipt relies on), and a schema belongs to one miner (`ServerName`), because receipts go by
+  the stream's name. The identity is no witness: after a crash it comes back ahead of the last
+  committed value (*measured*: the next was 39 with 8 committed, Postgres 17.12). `seq` is call order per key, not across keys: a reader with one cursor
+  over all keys can pass over a row that commits after a higher one (*measured*); read per key, or delete what was processed. Only what is within
+  `ReleaseIntervalMs` is published again: what a backup older than the safe position lost is noticed, but neither published again nor recorded as a
+  gap (*measured*; a receipt says *lost*, not how far back, for every sink); those databases need a historical load.
 
 ### Backups and restores (Veeam and others)
 
@@ -527,6 +543,9 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
 | `DatabaseIdentityTests` (integration) | names swapped, ids reused, restored over itself, not openable; **stateful: random renames, restores, drops, detach/attach, offline while rows are written → a row is only published under a name its database had, and none is missing** |
 | `HistoricalLoadKeyTests` (integration) | 16 kinds of key (fractions of a second, NULLs, Cyrillic, UTF-8, Japanese, Turkish, half surrogate pairs, 38 digits, CLR …): every row once for every chunk size, the stream's JSON, no row dropped because of another |
 | `UnloggedChangeTests` (integration) | SWITCH in and out, live and while down, is a gap once; rebuild, split, merge are not; converting DDL is reported; large rebuilds and drops; a DDL transaction whose beginning is truncated |
+| `PostgresSinkTests` (integration) | a real Postgres: order per key with 16 keys in parallel; sessions killed at random moments (a property) and a call killed in the middle of its insert and at its `COMMIT`: nothing partial, each message once, acknowledged only after the commit; a call of more than one statement; a `COMMIT` whose outcome is unknown; restarted; undurable commits refused, also a role's default; consumers' deletes and `TRUNCATE` are not losses, a schema created again is another destination, an older backup put back is lost (the identity as it was, and ahead as after a crash), an identity reset by hand is refused; heartbeats; a lone surrogate byte for byte; **with the real engine, an older backup put back while it runs: nothing released, published again by the next run**; one older than the safe position: noticed, not published again, no gap (the limit, measured) |
+| `PostgresSinkCustodyTests` (integration) | a synchronous standby that never answers: a COMMIT is not acknowledged by the command timeout, a disposal or a cancelled wait, and messages sent again wait for it; **a real streaming standby: what was acknowledged is on it**, and with both hosts named the sink uses the primary; a call sent again behind a COMMIT still running gets the newest receipt; the audit beside calls (26,928 and 25,110 audits in two runs, no false alarm) and on connections closed while idle; two keys of one stream commit in `seq` order; two miners refused in one schema; another sink's receipt is another destination; a message a trigger kept out faults; UNLOGGED tables refused; an identity moved forward accepted; a start beside a consumer's open transaction; roles with exactly the documented rights; a row key of 5,121 bytes |
+| `PostgresServiceTests` (integration) | the real `logminer.exe` into Postgres: every change of three databases, in commit order per database; Postgres restarted and restored from an older backup under it: it comes back and publishes what was lost by itself; settings that cannot work: exit code 2 |
 | `JetStreamSinkTests` (integration) | a real server stopped, restarted, purged, put back, its stream deleted, others answering: stored in order, nothing late, only its acknowledgement counts, the audit notices; **a power failure that takes acknowledged messages: published again by itself** |
 | `ServiceTests` (integration) | the real `logminer.exe`: no NATS at boot, lease killed, NATS stopped, state database offline, a captured database offline, every session killed → the same process delivers everything; killed and started again; a standby takes over |
 | `SelfTestTests` (integration) | passes here, leaves nothing behind, never drops a database it did not create |
@@ -574,6 +593,16 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
   a fault that waits an hour. Not caught, because none of these scenarios goes that way: a failed release that is never tried again (nothing becomes
   durable while a database is frozen, and a restored database gets a new capture), a database that went away and is not captured again (a RESTORING
   database does not go away: it faults and is tried again).
+* **Postgres sink (10 of 12 caught, again after the review's fixes rewrote the call):** acknowledging before the commit, acknowledging a failed `COMMIT`, an audit, a call or a verification that
+  ignores the receipts, durability checked at the start only, no de-duplication, no identity floor, heartbeats stored as data, the destination's row
+  not checked. Survivors: the check that the identity follows the call's order (Postgres never numbered out of order: the check guards that) and the
+  pool not cleared after a broken connection (Npgsql drops the broken connections of a restarted server itself). **The fixes of a review (21 of 21
+  caught)**, each old behaviour put back on its own: a `COMMIT` cancelled by the command timeout or a disposal, a warning at `COMMIT` ignored, a call
+  of messages stored before that writes nothing (no wait for a synchronous standby), the receipt read before the inserts, the owner of the schema not
+  checked, the audit's expectation read after the receipts, no second try of the audit, no turns per stream, another sink's receipt taken as
+  `Unknown`, `UNLOGGED` tables, Npgsql's `SslMode` for a whole connection string, DDL at every start, `RESTART WITH` refused, the index on the key
+  itself, no `Target Session Attributes`, `Command Timeout=0`, no TCP keepalive, a message the insert did not store taken for a duplicate, a message
+  without a stream, the owner not taken from the service's `ServerName` ([postgres.md](postgres.md#what-was-tested-and-what-was-not)).
 * Five of these survived the first run and were only caught after the tests were strengthened (a model that tolerated self-healing faults, no
   `DROP COLUMN` inside a transaction, no real mid-page split, no second capture instance created while down).
 

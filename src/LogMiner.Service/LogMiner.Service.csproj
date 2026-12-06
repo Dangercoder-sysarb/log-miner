@@ -15,5 +15,6 @@
     <ProjectReference Include="..\LogMiner.SqlServer\LogMiner.SqlServer.csproj" />
     <ProjectReference Include="..\LogMiner.SqlServer.Hosting\LogMiner.SqlServer.Hosting.csproj" />
     <ProjectReference Include="..\LogMiner.Nats\LogMiner.Nats.csproj" />
+    <ProjectReference Include="..\LogMiner.Postgres\LogMiner.Postgres.csproj" />
   </ItemGroup>
 </Project>
