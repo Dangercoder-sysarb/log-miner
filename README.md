@@ -148,3 +148,7 @@ $env:LOGMINER_SOAK = 10                          # ten times as many random hist
 dotnet test tests/LogMiner.IntegrationTests      # needs the local SQL Server with the LogMinerTdeCert certificate, and nats-server (LOGMINER_NATS_SERVER)
 dotnet run --project tools/LogMiner.Lab -c Release -- e2e --dbs 1200 --tps 200 --seconds 40   # latency benchmark (NATS on :4222)
 ```
+
+The backup and restore scenarios restore, freeze and fill databases: they refuse to run unless `LOGMINER_IT_CS` points to a throwaway lab instance.
+The whole-server restores also roll that instance's docker container back (`LOGMINER_IT_CONTAINER`, and `LOGMINER_IT_DOCKER` when docker is not
+on the path); leave them out with `--filter "Category!=Docker"`.
