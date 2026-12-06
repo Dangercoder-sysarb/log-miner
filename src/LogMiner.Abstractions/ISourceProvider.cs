@@ -22,6 +22,13 @@ public interface ISourceProvider
 
     /// <summary>A new source for one run (the settings were checked by <see cref="Problem"/>).</summary>
     ISource Create(SourceContext context);
+
+    /// <summary>
+    /// The source's numbers that belong to no run (the SQL Server source: the log of the databases, sampled at the start of every run, while it waits for
+    /// the lease and while it captures), served in every phase: also while a run starts, starts over, and between two runs, when there is no source to ask.
+    /// As they are: a counter here counts for the process. Read once per collection, from any thread, so quick. None by default.
+    /// </summary>
+    IReadOnlyList<SourceMetric> Metrics(SourceContext context) => [];
 }
 
 /// <summary>What a source is given: its settings, what the sink chain's acknowledgements mean, and the host's log.</summary>

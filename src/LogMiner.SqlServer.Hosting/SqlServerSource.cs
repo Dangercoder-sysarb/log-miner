@@ -12,6 +12,9 @@ namespace LogMiner.SqlServer;
 /// <summary>The SQL Server source ("sqlserver", the default): every included database of one instance, read from its transaction log.</summary>
 public sealed class SqlServerSourceProvider : ISourceProvider
 {
+    private LogHolds? _holds;
+    private TimeSpan _holdCheck;
+
     public string Type => "sqlserver";
 
     /// <summary>What would lose events or never work, whatever the state of the world.</summary>
@@ -23,6 +26,7 @@ public sealed class SqlServerSourceProvider : ISourceProvider
         if (s.Scope != CaptureScope.CdcTrackedTables) return $"Scope {s.Scope} is not supported: only tables with CDC enabled can be captured";
         if (s.Workers < 1 || s.MaxRowsPerRead < 2) return "Workers must be at least 1 and MaxRowsPerRead at least 2";
         if (s.CheckpointIntervalMs < 1 || s.SweepIntervalSeconds < 1 || s.ReleaseIntervalMs < 0) return "CheckpointIntervalMs and SweepIntervalSeconds must be positive, ReleaseIntervalMs not negative";
+        if (s.HoldCheckIntervalSeconds < 1) return "HoldCheckIntervalSeconds must be at least 1";
         if (s.Signal.FullPollIntervalMs < 1 || s.Signal.HotPollIntervalMs < 1) return "the doorbell's poll intervals must be positive";
         if (string.IsNullOrWhiteSpace(s.ServerName)) return "ServerName is not set: set LogMiner__ServerName, the same in every instance (pod) that captures this SQL Server (it names the lease, the positions and the subjects)";
         if (EventEncoder.TemplateProblem(s.Routing.DestinationTemplate) is { } template) return template;
@@ -51,8 +55,19 @@ public sealed class SqlServerSourceProvider : ISourceProvider
     public ISource Create(SourceContext context)
     {
         var s = Settings(context);
-        return new SqlServerSource(s, SqlTarget.Resolve(s, OperatingSystem.IsWindows()), context);
+        // one for the process: how long a database has been held does not start over with a run (settings are read once)
+        var holds = LazyInitializer.EnsureInitialized(ref _holds, () =>
+        {
+            _holdCheck = TimeSpan.FromSeconds(Math.Max(1, s.HoldCheckIntervalSeconds));
+            return new LogHolds(s.MaxHeldLogMb, SqlServerSource.BuildFilter(s.Databases, s.ExcludeDatabases));
+        });
+        return new SqlServerSource(s, SqlTarget.Resolve(s, OperatingSystem.IsWindows()), context, holds);
     }
+
+    /// <summary>The log of the databases, from the newest sample of the process (every run samples it as it starts, the standby while it waits, the engine while
+    /// it captures): in every phase, also while a run starts over with nothing captured, when the log may grow most.</summary>
+    public IReadOnlyList<SourceMetric> Metrics(SourceContext context) =>
+        SqlServerSource.Fresh(Volatile.Read(ref _holds), _holdCheck) is { } log ? SqlServerSource.LogMetrics(log) : [];
 
     /// <summary>The settings, from the top of the section "LogMiner". A value that cannot be converted raises the binder's InvalidOperationException,
     /// which names the setting.</summary>
@@ -65,21 +80,81 @@ public sealed class SqlServerSourceProvider : ISourceProvider
 
 /// <summary>
 /// One run of the SQL Server source: the state store and its lease (or a file), the self-test, the doorbell and the capture engine over every
-/// included database of the instance. The engine starts the sink once the lease is held.
+/// included database of the instance. The engine starts the sink once the lease is held. The log of the included databases is sampled from the start of
+/// the run, also while it waits for the lease: the standby says who holds the log while the active instance is gone or stuck.
 /// </summary>
-public sealed class SqlServerSource(SqlServerSourceSettings settings, string connectionString, SourceContext context) : ISource
+public sealed class SqlServerSource(SqlServerSourceSettings settings, string connectionString, SourceContext context, LogHolds? holds = null) : ISource
 {
     private readonly ILogger _log = context.Log;
+    private readonly LogHolds _holds = holds ?? new LogHolds(settings.MaxHeldLogMb, BuildFilter(settings.Databases, settings.ExcludeDatabases));
+    private readonly TimeSpan _holdCheck = TimeSpan.FromSeconds(Math.Max(1, settings.HoldCheckIntervalSeconds));
     private CaptureEngine? _engine;
     private DoorbellSignal? _signal;
     private ICheckpointStore? _checkpoints;
     private SqlStateStore? _sqlState;
     private TimeSpan _heartbeats;
+    private DateTimeOffset? _leaseAcquired;
+    private CancellationTokenSource? _sampling;
 
     public async Task<int?> StartAsync(ISink sink, ISourceHost host, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(sink);
         ArgumentNullException.ThrowIfNull(host);
+        // for the whole run: while this waits for the lease and while it starts it is what says how the log is; while the engine captures it fills in for the
+        // engine's hold check. Not linked to ct, so it holds no registration and has nothing to dispose; a start that does not capture ends it at once
+        var sampling = _sampling = new CancellationTokenSource();
+        _ = SampleLogAsync(sampling.Token, ct);
+        var capturing = false;
+        try
+        {
+            var exit = await StartCoreAsync(sink, host, ct);
+            capturing = exit is null;
+            return exit;
+        }
+        finally
+        {
+            // ends the waiting between samples, not a sample under way: that one finishes by itself (it writes only the process's LogHolds), so neither does
+            // a run that fails at once lose it nor does a start (a takeover) wait for it
+            if (!capturing) sampling.Cancel();
+        }
+    }
+
+    /// <summary>
+    /// One statement of master per hold check interval (what the hold check asks): never fails the run. While this run does not capture (it waits for the
+    /// lease, it starts) nobody else names the worst databases in the log, so this writes the log's part of the health line. While the engine captures, its
+    /// hold check samples, and this only fills in when that has not happened for an interval (a round of bookmark checks that takes long, with many
+    /// databases), so that the sample does not go stale and the log's series do not go away. <paramref name="stop"/> ends the waiting, not a sample under way:
+    /// a run that fails at once (NATS gone) must not cancel the only sample it took. <paramref name="ct"/>: the process stops.
+    /// </summary>
+    private async Task SampleLogAsync(CancellationToken stop, CancellationToken ct)
+    {
+        var failing = false;
+        var health = TimeSpan.FromSeconds(Math.Max(1, settings.HealthLogIntervalSeconds));
+        try
+        {
+            using var timer = new PeriodicTimer(_holdCheck);
+            do
+            {
+                var capturing = _engine is not null;
+                if (capturing && _holds.Latest is { } latest && DateTimeOffset.UtcNow - latest.At < _holdCheck) continue; // the hold check sampled
+                try
+                {
+                    var log = await _holds.SampleAsync(connectionString, ct);
+                    failing = false;
+                    if (!capturing && _holds.HealthDue(log.At, health)) LogTheLog(log, release: null);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    if (!failing) _log.LogWarning("the log of the databases cannot be sampled (who holds it, how much): {Error}; trying again every {Seconds} s", ex.Message, _holdCheck.TotalSeconds);
+                    failing = true;
+                }
+            } while (await timer.WaitForNextTickAsync(stop));
+        }
+        catch (Exception) when (stop.IsCancellationRequested || ct.IsCancellationRequested) { } // stopping: whatever a cancelled command throws
+    }
+
+    private async Task<int?> StartCoreAsync(ISink sink, ISourceHost host, CancellationToken ct)
+    {
         var s = settings;
         IGapLog gaps = new FileGapLog(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(s.State.File))!, "gaps.jsonl"));
         if (s.State.Type == StateStoreType.SqlServer)
@@ -99,6 +174,7 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
                 host.Standby();
                 _log.LogDebug("standby: lease held by another instance");
             }, ct);
+            _leaseAcquired = DateTimeOffset.UtcNow;
             host.Starting("lease acquired, starting");
             _log.LogInformation("lease acquired: this instance is active");
             if (await VerifyServerAsync(selfTests, ct) is { } exit) return exit; // under the lease: only one instance uses the scratch database
@@ -148,12 +224,15 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
             Settings = new CaptureSettings
             {
                 StartPosition = s.StartPosition, MaxRowsPerRead = s.MaxRowsPerRead, MaxBufferedBytes = Math.Max(1, s.MaxBufferedMb) * 1024L * 1024, OnGap = onGap, HeartbeatInterval = _heartbeats,
+                OnPublished = host.Published,
             },
             HeartbeatActionQuery = actionQuery,
             HeartbeatActionInterval = interval,
             HeartbeatActionTimeout = TimeSpan.FromSeconds(Math.Max(1, s.Heartbeat.ActionQueryTimeoutSeconds)),
             Gaps = gaps,
             MaxHeldLogMb = s.MaxHeldLogMb,
+            HoldCheckInterval = _holdCheck,
+            LogHolds = _holds,
             Workers = s.Workers,
             CheckpointInterval = TimeSpan.FromMilliseconds(s.CheckpointIntervalMs),
             ReleaseInterval = TimeSpan.FromMilliseconds(s.ReleaseIntervalMs),
@@ -193,12 +272,14 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
     /// <summary>The engine saves what was acknowledged; if it waits for the destination, the host's disposing the sink releases it.</summary>
     public async Task StopAsync()
     {
+        _sampling?.Cancel();
         if (_engine is { } engine) await engine.DisposeAsync();
     }
 
     /// <summary>The state store last: the lease ends with it.</summary>
     public async ValueTask DisposeAsync()
     {
+        _sampling?.Cancel();
         switch (_checkpoints)
         {
             case IAsyncDisposable a: await a.DisposeAsync(); break;
@@ -233,44 +314,126 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
         get
         {
             var (engine, signal) = (_engine, _signal);
-            if (engine is null) return SourceStatus.None;
+            if (engine is null) return SourceStatus.None; // (what the log looks like meanwhile, the provider says: SqlServerSourceProvider.Metrics)
             var captures = engine.Captures;
             var (beats, now) = (_heartbeats, DateTimeOffset.UtcNow);
             var streams = captures.Select(c => new StreamStatus(c.Name, c.State switch { CaptureState.Running => StreamState.Running, CaptureState.Faulted => StreamState.Faulted, _ => StreamState.Idle },
                 c.Fault, c.State == CaptureState.Faulted ? c.RetryAt : null, c.EventsPublished, c.LastPublishedAt == default ? null : c.LastPublishedAt, c.Gaps, c.OpenTransactions,
                 c.HeartbeatsSent, c.HeartbeatFailures, c.LastHeartbeatAt, c.HeartbeatError, c.HeartbeatErrorAt,
-                HeartbeatStale: beats > TimeSpan.Zero && now - (c.LastHeartbeatAt ?? c.Started) > 3 * beats)).ToArray();
-            var metrics = new List<SourceMetric>
-            {
-                new("databases_not_opened", MetricType.Gauge, "included databases that cannot be opened and are not captured", engine.NotOpened.Count, MetricPlace.Streams),
-                new("databases_with_untracked_tables", MetricType.Gauge, "captured databases with tables that are not CDC-enabled", captures.Count(c => c.UntrackedTables.Count > 0), MetricPlace.Streams),
-                new("foreign_releases", MetricType.Gauge, "databases whose log somebody else releases", engine.ForeignReleases.Count, MetricPlace.Publishing),
-                new("release_blocked", MetricType.Gauge, "1 while no log is released because the destination does not have what it acknowledged", engine.AuditProblem is null ? 0 : 1, MetricPlace.Publishing),
-                new("doorbell_pushing", MetricType.Gauge, "1 while SQL Server pushes log flushes (0: polling, higher latency)", signal is { Pushing: true } ? 1 : 0),
-            };
-            if (signal is not null)
-            {
-                metrics.Add(new("doorbell_flushes_total", MetricType.Counter, "pushed log flushes", signal.Pushed));
-                metrics.Add(new("doorbell_found_by_audit_total", MetricType.Counter, "log writes the audit found before the push", signal.FoundByAudit));
-            }
-            metrics.Add(new("early_reads_total", MetricType.Counter, "reads repeated because a pushed block was not on disk yet", engine.BellRetries));
+                HeartbeatStale: beats > TimeSpan.Zero && now - (c.LastHeartbeatAt ?? c.Started) > 3 * beats, PublishLag: c.PublishLag, PublishLagAt: c.PublishLagAt)).ToArray();
+            var numbers = new EngineNumbers(engine.NotOpened.Count, captures.Count(c => c.UntrackedTables.Count > 0), engine.ForeignReleases.Count, engine.AuditProblem is not null,
+                settings.Signal.Push ? signal is { Pushing: true } : null, signal?.Pushed, signal?.FoundByAudit, engine.BellRetries, settings.ReleaseLog ? LongestReleaseWait(captures)?.Lag ?? TimeSpan.Zero : null,
+                _leaseAcquired, engine.LongestPump?.Since ?? TimeSpan.Zero);
+            var metrics = EngineMetrics(numbers);
             // with spooled acknowledgements there are no heartbeat messages, but the action query runs all the same
             var actions = settings.Heartbeat.IntervalSeconds > 0 && !string.IsNullOrWhiteSpace(settings.Heartbeat.ActionQuery);
             var heartbeats = beats <= TimeSpan.Zero && !actions ? null
                 : new HeartbeatStatus(beats, engine.HeartbeatActionRuns, engine.HeartbeatActionFailures, engine.HeartbeatActionError, engine.HeartbeatActionErrorAt);
-            return new SourceStatus(streams, metrics, heartbeats);
+            var totals = engine.Totals;
+            return new SourceStatus(streams, metrics, heartbeats, new StreamTotals(totals.EventsPublished, totals.Gaps, totals.HeartbeatsSent, totals.HeartbeatFailures));
         }
+    }
+
+    /// <summary>
+    /// The newest sample of the log, unless it is older than three hold checks, and two minutes (the checks failed meanwhile: better nothing than an old number).
+    /// A run that starts over samples at every attempt, which come at most 30 s apart.
+    /// </summary>
+    internal static LogHoldSample? Fresh(LogHolds? holds, TimeSpan holdCheck) =>
+        holds?.Latest is { } log && DateTimeOffset.UtcNow - log.At <= (3 * holdCheck > TimeSpan.FromMinutes(2) ? 3 * holdCheck : TimeSpan.FromMinutes(2)) ? log : null;
+
+    /// <summary>Of the databases whose log the miner releases, the one whose releasable log has waited longest.</summary>
+    private static (string Database, TimeSpan Lag)? LongestReleaseWait(IEnumerable<DatabaseCapture> captures)
+    {
+        var now = CheckpointCoordinator.Now;
+        (string Database, TimeSpan Lag)? longest = null;
+        foreach (var c in captures)
+            if (!c.ReleasedByOthers && c.ReleaseLag(now) is { } lag && (longest is null || lag > longest.Value.Lag)) longest = (c.Name, lag);
+        return longest;
+    }
+
+    /// <summary>The engine's numbers /metrics shows, at one reading.</summary>
+    /// <param name="Pushing">SQL Server pushes log flushes; null: push is off by setting (Signal:Push=false), so it never will.</param>
+    /// <param name="StreamWait">The longest a database's read and publish has been under way (null: not known).</param>
+    internal sealed record EngineNumbers(int NotOpened, int Untracked, int ForeignReleases, bool ReleaseBlocked, bool? Pushing, long? Pushed, long? FoundByAudit, long EarlyReads,
+                                         TimeSpan? ReleaseLag, DateTimeOffset? LeaseAcquired, TimeSpan? StreamWait = null);
+
+    /// <summary>The engine's metrics, as /metrics names them, while it captures.</summary>
+    internal static List<SourceMetric> EngineMetrics(EngineNumbers e)
+    {
+        var metrics = new List<SourceMetric>();
+        metrics.Add(new("databases_not_opened", MetricType.Gauge, "included databases that cannot be opened and are not captured", e.NotOpened, MetricPlace.Streams, "{database}"));
+        metrics.Add(new("databases_with_untracked_tables", MetricType.Gauge, "captured databases with tables that are not CDC-enabled", e.Untracked, MetricPlace.Streams, "{database}"));
+        metrics.Add(new("foreign_releases", MetricType.Gauge, "databases whose log somebody else releases", e.ForeignReleases, MetricPlace.Publishing, "{database}"));
+        metrics.Add(new("release_blocked", MetricType.Gauge, "1 while no log is released because the destination does not have what it acknowledged", e.ReleaseBlocked ? 1 : 0, MetricPlace.Publishing));
+        // not with push off by setting: polling is what was asked for there, and a standing 0 would only keep the polling alert firing
+        if (e.Pushing is { } pushing) metrics.Add(new("doorbell_pushing", MetricType.Gauge, "1 while SQL Server pushes log flushes (0: polling, higher latency)", pushing ? 1 : 0));
+        if (e.Pushed is { } pushed) metrics.Add(new("doorbell_flushes_total", MetricType.Counter, "pushed log flushes", pushed, Unit: "{flush}"));
+        if (e.FoundByAudit is { } found) metrics.Add(new("doorbell_found_by_audit_total", MetricType.Counter, "log writes the audit found before the push", found, Unit: "{write}"));
+        metrics.Add(new("early_reads_total", MetricType.Counter, "reads repeated because a pushed block was not on disk yet", e.EarlyReads, Unit: "{read}"));
+        if (e.ReleaseLag is { } lag)
+            metrics.Add(new("release_lag_max_seconds", MetricType.Gauge, "the longest a saved position the miner made releasable has waited to be released (normally up to two release intervals)",
+                lag.TotalSeconds, Unit: "s"));
+        if (e.LeaseAcquired is { } acquired)
+            metrics.Add(new("lease_acquired_timestamp_seconds", MetricType.Gauge, "when this instance acquired the lease", acquired.ToUnixTimeMilliseconds() / 1000.0, Unit: "s"));
+        // what the publish lag cannot show, being of acknowledged batches: a destination that never acknowledges, a read that does not come back
+        if (e.StreamWait is { } wait)
+            metrics.Add(new("stream_wait_max_seconds", MetricType.Gauge, "the longest a database's read and publish has not come back: a destination or a server that does not answer (0: none under way)",
+                wait.TotalSeconds, Unit: "s"));
+        return metrics;
+    }
+
+    /// <summary>The log's metrics from a sample, as /metrics names them. Aggregates only: with 1,200 databases there is no label per database (the health line
+    /// names the worst).</summary>
+    internal static List<SourceMetric> LogMetrics(LogHoldSample log)
+    {
+        const double Megabyte = 1024 * 1024;
+        var metrics = new List<SourceMetric>();
+        metrics.Add(new("log_replication_held_bytes", MetricType.Gauge, "active log of the included databases whose log waits on REPLICATION, together (the bookmark makes that the usual reason; the size tells)",
+            log.ReplicationMb * Megabyte, Unit: "By"));
+        metrics.Add(new("log_replication_held_max_bytes", MetricType.Gauge, "the most active log one included database has while its log waits on REPLICATION",
+            log.MostReplicationMb * Megabyte, Unit: "By"));
+        foreach (var reason in LogHolds.Reasons)
+            metrics.Add(new("log_wait_databases", MetricType.Gauge, "included databases by what their log waits on to be truncated (sys.databases.log_reuse_wait)", log.ByWait[reason],
+                Unit: "{database}", Labels: [new("reason", reason)]));
+        metrics.Add(new("log_used_max_ratio", MetricType.Gauge, "the largest part of its log files an included database's active log fills (of their size now, not of what they may grow to)",
+            log.FullestRatio, Unit: "1"));
+        if (log.OldestBackupDb is not null)
+            metrics.Add(new("log_backup_age_max_seconds", MetricType.Gauge, "since the oldest last log backup of an included database in FULL or BULK_LOGGED recovery (a full backup counts; one that never had a backup needs none)",
+                log.OldestBackupSeconds, Unit: "s"));
+        metrics.Add(new("log_held_over_limit_max_seconds", MetricType.Gauge, "the longest an included database has held more than MaxHeldLogMb of active log waiting on REPLICATION, sampled without a break",
+            log.HeldLongest.TotalSeconds, Unit: "s"));
+        // the age starts over with the process; this says it from a new process's first sample, so a rule can take the hour from Prometheus' history
+        metrics.Add(new("log_held_over_limit_databases", MetricType.Gauge, "included databases that hold more than MaxHeldLogMb of active log waiting on REPLICATION, as the age counts them",
+            log.HeldOverLimit, Unit: "{database}"));
+        return metrics;
+    }
+
+    /// <summary>The log's part of the health line: the worst database of each number (/metrics has no label per database). <paramref name="release"/>: the
+    /// longest wait for a release, which only a capturing engine knows (null: this instance does not capture).</summary>
+    private void LogTheLog(LogHoldSample log, (string Database, TimeSpan Lag)? release)
+    {
+        if (release is { } wait)
+            _log.LogInformation("health: log of {Databases} database(s): REPLICATION holds {ReplicationMb:F0} MB, the most {MostMb:F0} MB in {MostDb}; over {Limit} MB for the longest: {HeldDb} ({HeldMinutes:F0} min); "
+                + "the fullest: {FullDb} ({FullPercent:F0} % of its files); the oldest log backup: {BackupDb} ({BackupHours:F1} h ago); the longest wait for a release: {ReleaseDb} ({ReleaseSeconds:F0} s)",
+                log.Databases, log.ReplicationMb, log.MostReplicationMb, log.MostReplicationDb ?? "-", settings.MaxHeldLogMb, log.HeldLongestDb ?? "-", log.HeldLongest.TotalMinutes,
+                log.FullestDb ?? "-", log.FullestRatio * 100, log.OldestBackupDb ?? "-", log.OldestBackupSeconds / 3600.0, wait.Database, wait.Lag.TotalSeconds);
+        else
+            _log.LogInformation("health: log of {Databases} database(s), sampled while this instance does not capture: REPLICATION holds {ReplicationMb:F0} MB, the most {MostMb:F0} MB in {MostDb}; "
+                + "over {Limit} MB for the longest: {HeldDb} ({HeldMinutes:F0} min); the fullest: {FullDb} ({FullPercent:F0} % of its files); the oldest log backup: {BackupDb} ({BackupHours:F1} h ago)",
+                log.Databases, log.ReplicationMb, log.MostReplicationMb, log.MostReplicationDb ?? "-", settings.MaxHeldLogMb, log.HeldLongestDb ?? "-", log.HeldLongest.TotalMinutes,
+                log.FullestDb ?? "-", log.FullestRatio * 100, log.OldestBackupDb ?? "-", log.OldestBackupSeconds / 3600.0);
     }
 
     public void LogHealth()
     {
         if (_engine is not { } engine) return;
         var captures = engine.Captures;
+        if (Fresh(_holds, _holdCheck) is { } log) LogTheLog(log, LongestReleaseWait(captures) ?? ("-", TimeSpan.Zero));
         if (engine.AuditProblem is { } audit) _log.LogCritical("health: no log is released: {Problem}", audit);
         if (engine.LongestPump is { } pump && pump.Since > TimeSpan.FromSeconds(60)) _log.LogError("health: {Database} has been waiting for the destination or the server for {Seconds:F0} s", pump.Database, pump.Since.TotalSeconds);
         if (_signal is { Pushing: true } d) _log.LogInformation("health: doorbell pushing, {Pushed} log flushes, {Audit} found by the audit, {Retries} early reads repeated, {GivenUp} given up", d.Pushed, d.FoundByAudit, engine.BellRetries, captures.Sum(c => c.BellsGivenUp));
         else if (_signal is { PushProblem: { } why }) _log.LogWarning("health: doorbell POLLING (higher latency and CPU): {Problem}", why);
-        if (captures.Sum(c => c.Gaps) is > 0 and var gapCount) _log.LogCritical("health: {Gaps} gap(s) detected since start, see logminer.dbo.gaps", gapCount);
+        if (engine.Totals.Gaps is > 0 and var gapCount) _log.LogCritical("health: {Gaps} gap(s) detected since start, see logminer.dbo.gaps", gapCount);
         if (engine.ForeignReleases is { Count: > 0 } foreign) _log.LogError("health: someone else releases the log of {Count} database(s), e.g. {Db}", foreign.Count, foreign.First());
         if (engine.NotCapturable is { Count: > 0 } no) _log.LogWarning("health: {Count} database(s) are included but cannot be captured as they are, e.g. {Db}: {Reason}", no.Count, no.First().Database, no.First().Reason);
         if (engine.NotOpened is { Count: > 0 } closed) _log.LogError("health: {Count} database(s) cannot be opened and are NOT captured, e.g. {Db}: {Reason}", closed.Count, closed.First().Database, closed.First().Reason);
@@ -280,7 +443,7 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
                 untracked.Count, untracked[0].Name, string.Join(", ", untracked[0].UntrackedTables.Take(5)));
     }
 
-    private static Func<string, bool>? BuildFilter(string[] include, string[] exclude)
+    internal static Func<string, bool>? BuildFilter(string[] include, string[] exclude)
     {
         if (include.Length == 0 && exclude.Length == 0) return null;
         static Regex Glob(string p) => new("^" + Regex.Escape(p).Replace("\\*", ".*", StringComparison.Ordinal).Replace("\\?", ".", StringComparison.Ordinal) + "$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);

@@ -341,11 +341,12 @@ internal sealed class ServiceRig(string natsServer, string prefix = "bk") : IAsy
         Service = p;
     }
 
-    /// <summary>A second instance with the same settings: it waits for the lease and takes over (its log is kept apart).</summary>
-    public Process StartStandby()
+    /// <summary>A second instance with the same settings (and <paramref name="more"/>, e.g. a probe port of its own): it waits for the lease and takes over
+    /// (its log is kept apart).</summary>
+    public Process StartStandby(params (string Key, string Value)[] more)
     {
         var info = new ProcessStartInfo(Executables.Service) { UseShellExecute = false, RedirectStandardError = true, RedirectStandardOutput = true, CreateNoWindow = true, WorkingDirectory = Dir };
-        foreach (var (k, v) in Settings(_more)) info.Environment["LogMiner__" + k] = v;
+        foreach (var (k, v) in Settings([.. _more, .. more])) info.Environment["LogMiner__" + k] = v;
         var p = Process.Start(info)!;
         p.OutputDataReceived += (_, e) => { lock (StandbyOutput) StandbyOutput.AppendLine(e.Data); };
         p.ErrorDataReceived += (_, e) => { lock (StandbyOutput) StandbyOutput.AppendLine(e.Data); };

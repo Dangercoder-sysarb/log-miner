@@ -499,7 +499,7 @@ That is progress, not completeness: what is inside a recorded gap is not publish
   connection stays: a heartbeat's lane is never a change's, and one sent late still says nothing untrue (*tested*). What a stream that allows roll-ups
   allows everybody who may publish to it (*measured*, nats-server 2.15.3): one message with `Nats-Rollup: sub` purges its subject, a table's too, and
   one with `Nats-Rollup: all` the whole stream. The audit looks at the newest acknowledged message of each database only, so it notices such a loss only
-  when one of those is among it (`NO LOG IS RELEASED`). So a stream logminer creates allows roll-ups only when asked (`AllowRollup`, off by default;
+  when one of those is among it (`THE LOG OF <n> DATABASE(S) IS NOT RELEASED`). So a stream logminer creates allows roll-ups only when asked (`AllowRollup`, off by default;
   found by a review: every stream it created allowed them, heartbeats on or off), and then nobody but logminer may publish there. Without roll-ups the
   stream keeps every heartbeat: about 520 bytes each (*measured*, nats-server 2.15.3, file storage), 0.9 GB a day for 1,200 databases at 60 s.
 * **The action query** (`Heartbeat:ActionQuery`, Debezium's `heartbeat.action.query`) runs a statement in every captured database once per interval, on
@@ -613,6 +613,12 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
 | `SqlStateStoreTests` (integration) | checkpoints round trip; standby takes over when the active instance dies; a fenced instance cannot overwrite |
 | `FormatGoldenTests` | message ids, headers, the JSON envelope, spool records (of both layouts) and checkpoints as literal bytes and strings: taken before the sink and source seams were cut, unchanged since |
 | `StreamPositionProperties` | positions are bytes: SQL Server's order as (commit LSN, sequence), read back exactly, compared as unsigned bytes |
+| `MetricsTests` (no server) | `/metrics` as literal text for fixed states (taken from the version before the meter, then kept: the help texts of five counters changed with their meaning), every instrument through a `MeterListener` (kind, unit, description, labels), counters that count across runs and streams that end, the histogram only while collected |
+| `OtlpTests` (no server) | the service's host sends the meter's and the runtime's metrics to an OTLP/HTTP receiver with its resource (`logminer.server`, the instance), honours the standard variables (`OTEL_RESOURCE_ATTRIBUTES` wins for `logminer.server` too), sends nothing and listens to nothing without an endpoint; wrong settings of the variables the metrics use are exit code 2, generic ones they do not use are not checked; where the metrics go and a failing export are in the log |
+| `MonitoringTests` (integration) | the real service: log held by REPLICATION shows in size and age on the active instance and on a standby whose active instance is stuck (the lease held), and goes once the standby takes over and releases; a log backup resets the backup age; a gap the engine records itself (a database reverted to a snapshot) is counted in `/metrics` and the health line (it was not: failing test, then the fix); the standby names the held database in its own log; with push off by setting there is no doorbell gauge |
+| `LogHoldsTests` (integration) | the log's one statement with a database snapshot present (it threw for every database before), no backup age for a database that never had a backup, kept through a rename; one or two samples that miss are no break; a new process counts what is held from its first sample |
+| `MonitoringRulesTests` (no server) | the alert rules: the `PrometheusRule` has the rules file's groups word for word, every metric a rule names is reported, and with `LOGMINER_PROMTOOL` promtool checks the rules, runs their unit tests (`prometheus-rules.test.yaml`: among them a crash loop, one instance gone among several, the log held across a rollout, the log not sampled, a stalled stream, an old gap after a hole in the samples) and lints `/metrics` |
+| `ReleaseLagTests` | the release lag: from when the oldest releasable position became so until it is released, never shorter, also when more waits than is remembered; what waits for the next captured change after a catch-up is not counted |
 | `PluginTests` (integration, no server) | a source and a sink of their own project, built against `LogMiner.Abstractions` alone, in the service's host: the standby does not touch the destination, order per stream, heartbeats not counted, a failed run started again, a source's exit code ending the process, probes, `/metrics` and the health line |
 | `WholeServerRestoreTests` (integration, docker) | **a whole-server restore** (the lab container committed and run again from that image, the real service, NATS, a docs/nats.md consumer, `logminer-verify`): what is written afterwards is published under ids and positions published before, inside and outside JetStream's duplicate window - **fails: changes are lost without a gap (open)**; a position that did not go back with the server (a capture driven across the restore) - **fails the same way**; the same server restarted as it was loses nothing |
 | `LogTruncationTests` (integration) | log backups to NUL and to a file, full backups copy-only or not, SIMPLE / CHECKPOINT / FULL, BULK_LOGGED (a bulk insert into a captured table, too), while the miner runs, lags and is down: the log never begins beyond SQL Server's oldest unreleased transaction; every change once, no gap |
@@ -694,10 +700,11 @@ the log was re-read after a restart, or a sink failure during a checkpoint save,
 truncation a gap that was none); a restart right after a truncated position forgot that transactions were cut and published the rest of one; when
 the destination lost what it had acknowledged before there was a safe position, the gap that was recorded reached up to the lost position only, and
 changes behind it that somebody else had released meanwhile were missing outside any recorded gap (the branch is hard to reach: a read of the engine
-always returns the record it starts at, so a stream has a safe position from its first read on);
-while log backups failed, SQL Server still said REPLICATION and the hold check released the bookmark (nothing lost; a later truncation could not be
-verified). **Open:** after a whole-server restore what is written is published under ids and positions that were used before, and lost without a gap
-(section 3, *Backups and restores*).
+always returns the record it starts at, so a stream has a safe position from its first read on); while log backups failed, SQL Server still said
+REPLICATION and the hold check released the bookmark (nothing lost; a later truncation could not be verified); a gap the engine records itself (a
+database found restored, a destination that lost what it acknowledged) was counted neither in `logminer_gaps_total` nor in the health line (recorded
+and logged as critical all the same; an alert on the counter would not have fired). **Open:** after a whole-server restore what is written is
+published under ids and positions that were used before, and lost without a gap (section 3, *Backups and restores*).
 
 ## 7. Measured end-to-end (lab host, 1,200 databases, 200 transactions/s spread over all of them)
 
@@ -819,7 +826,13 @@ pod can read (not measured yet), or when the ~20 s catch-up after a takeover mat
 * Instance sizing at 1,200 databases (*measured*: 8 GB ran out at ~1,030 databases with Query Store on; not the miner).
 * Monitor: faulted streams, untracked tables, sink health, rows in `logminer.dbo.gaps`, foreign releases, and the *size* of log held
   (`sys.dm_db_log_stats.active_log_size_mb` where `log_reuse_wait_desc = REPLICATION`). The wait reason alone is normal: the bookmark holds
-  the newest captured transaction. The miner being down retains log by design: alert on it, and do **not** run `sp_repldone` to free it.
+  the newest captured transaction. The miner being down retains log by design: alert on it, and do **not** run `sp_repldone` to free it. All of it is in
+  `/metrics` and over OTLP (one meter, the same names on both ways; the standby reports the log too, by the same statement as the hold check), with
+  example alert rules and a runbook per alert: [monitoring.md](monitoring.md). Besides the size, how long a database has held more than `MaxHeldLogMb`
+  (sampled; the alert takes the hour from Prometheus' history, which a restart of both pods does not start over) and how long a position the miner
+  made releasable has waited for `sp_repldone` (normally up to two release intervals) tell a log held *too long*. Two states keep log until a
+  database's next captured change, by the bookmark's design: no captured change yet, and quiet after a catch-up saved in one checkpoint
+  (`Heartbeat:ActionQuery` makes the change; [monitoring.md](monitoring.md#the-log-of-the-sql-server-instance-every-phase)).
 * A stream that stops with `UndecodableChangeException` (a layout that cannot be derived) keeps its log. To give up the undecodable part:
   stop the service, `EXEC sp_repldone NULL, NULL, 0, 0, 1; EXEC sp_replflush` in that database, delete its row in `logminer.dbo.checkpoints`,
   start the service, request a historical load.
