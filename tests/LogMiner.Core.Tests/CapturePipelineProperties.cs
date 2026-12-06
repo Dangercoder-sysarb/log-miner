@@ -171,6 +171,35 @@ public class CapturePipelineProperties
         Assert.Equal(0, m.Gaps);
     }
 
+    /// <summary>The control of the comparison with the destination's newest change after a lost receipt: an ordinary power failure of the destination,
+    /// which takes only what it had not synced (all of it after the safe position), with a log backup meanwhile. Its newest change is then after the safe
+    /// position (back to the safe position, as before), or in the safe position's own transaction (back to that transaction's beginning, whose log SQL
+    /// Server keeps): everything is published again, and no gap is recorded.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_power_failure_of_the_destination_after_the_safe_position_is_no_gap(bool safeAtTheNewestChange)
+    {
+        using var m = new PipelineMachine(useSpool: false, preexistingRows: 0, maxRows: 40, delayed: true);
+        m.PowerFailureAfterTheSafePosition(nothingLast: false, safeAtTheNewestChange);
+        m.Settle();
+        Assert.True(m.Gaps == 0, m.DescribeGaps());
+    }
+
+    /// <summary>The same, but the safe position is a transaction that published nothing (it changed the captured table and undid it before it
+    /// committed), after the newest change that was published: the destination's newest change is older than the safe position although it lost nothing
+    /// before it, which nothing tells from a destination restored from an older backup. The stream goes back to that change, and since the log behind the
+    /// safe position was released and backed up, what it no longer has is a gap (Unknown, with a load): nothing is lost, and nothing was missing either.
+    /// A false alarm, the price of noticing what an older backup took (design.md, section 3).</summary>
+    [Fact]
+    public void A_power_failure_of_the_destination_after_a_safe_position_that_published_nothing_is_a_gap_that_was_none()
+    {
+        using var m = new PipelineMachine(useSpool: false, preexistingRows: 0, maxRows: 40, delayed: true);
+        m.PowerFailureAfterTheSafePosition(nothingLast: true);
+        m.Settle();
+        Assert.True(m.Gaps == 1 && m.DescribeGaps().Contains("Continuity = Unknown", StringComparison.Ordinal), m.DescribeGaps());
+    }
+
     [Fact]
     public void What_is_gone_from_the_block_of_the_position_is_reported()
     {
@@ -740,6 +769,16 @@ public class CapturePipelineProperties
         {
             var t = BeginTxn();
             Insert(t, untracked: false);
+            Commit(t);
+        }
+
+        /// <summary>A transaction that changes the captured table and undoes it before it commits (a rollback to a savepoint): replicated, and it
+        /// publishes nothing.</summary>
+        public void CommitWithoutAChange()
+        {
+            var t = BeginTxn();
+            Insert(t, untracked: false);
+            Undo(t, 0);
             Commit(t);
         }
 
@@ -1603,6 +1642,39 @@ public class CapturePipelineProperties
             _powerFailures++;
             _capture = NewCapture();
         }
+
+        /// <summary>Four changes, each synced and looked at twice (the safe position is at or right behind the newest of them), optionally a transaction that
+        /// publishes nothing, looked at until it is the safe position; two more changes acknowledged and saved, not synced; the destination loses them
+        /// (power), the log is backed up, and the miner starts again.</summary>
+        public void PowerFailureAfterTheSafePosition(bool nothingLast, bool safeAtTheNewestChange = false)
+        {
+            for (var i = 0; i < 4; i++)
+            {
+                _db.CommitNewInsert();
+                PumpOnce();
+                for (var look = 0; look < 2; look++) { _remote.Sync(); _now += Interval; Flush(); }
+            }
+            for (var look = 0; safeAtTheNewestChange && look < 6 && _store.Last!.Safe?.CommitLsn != _store.Last.LastCommitLsn; look++) { _remote.Sync(); _now += Interval; Flush(); }
+            if (nothingLast)
+            {
+                _db.CommitWithoutAChange();
+                PumpOnce();
+                // looked at until the safe position is that transaction
+                for (var look = 0; look < 6 && _store.Last!.Safe?.CommitLsn != _store.Last.LastCommitLsn; look++) { _remote.Sync(); _now += Interval; Flush(); }
+            }
+            Safe = _store.Last!.Safe!.CommitLsn;
+            // the premise: the safe position is behind the newest change, the newest change's own transaction, or after it
+            Assert.True(nothingLast ? Safe > _db.Expected[3].CommitLsn : safeAtTheNewestChange ? Safe == _db.Expected[3].CommitLsn : Safe < _db.Expected[3].CommitLsn, DescribeGaps());
+            for (var i = 0; i < 2; i++) { _db.CommitNewInsert(); PumpOnce(); Flush(); }
+            Assert.Equal(2, _remote.LoseTail(2));
+            _powerFailures++;
+            _db.UntrackedTransaction();
+            _db.Truncate();
+            _capture = NewCapture();
+        }
+
+        public Lsn Safe { get; private set; }
+        public string DescribeGaps() => $"safe {Safe}, newest change {_db.Expected[3].CommitLsn}, newest replicated commit {_db.LastReplicatedCommit}, durable {_store.Last?.LastCommitLsn} (restart {_store.Last?.RestartLsn}); {_gaps.Count} gap(s): {string.Join(" | ", _gaps)}";
 
         /// <summary>The stored position is one of the version before receipts; then the destination loses what it got after the upgrade.</summary>
         public void LostAfterAnUpgrade()

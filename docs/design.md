@@ -207,8 +207,13 @@ SQL Server log ──read──> DatabaseCapture ──SendAsync──> [SpoolSi
    older backup still, before anything new was acknowledged, is noticed as well (found with the model: without it the second went unnoticed, and what
    it lost was not published again). Another stream than the one the receipt is of is a recorded gap and goes back, too. A stream that has no safe
    position yet stays where it is when the destination's newest change is newer than its position (what a destination holds is a prefix of what it
-   was sent, so it holds all of that), and otherwise goes back to that change, or to where it began. The same newest change tells whether the
-   *source* went back (a whole-server restore, *Backups and restores* below).
+   was sent, so it holds all of that), and otherwise goes back to that change, or to where it began. An ordinary power failure of the destination
+   still goes back to the safe position, or to the beginning of its transaction when the destination's newest change is in it (SQL Server keeps that
+   log), and records no gap (*tested*: the model's fixed cases, with a log backup meanwhile). The price: when the safe position is a transaction that
+   published nothing (it changed a captured table and undid that before it committed), a power failure leaves the destination's newest change older
+   than the safe position, which nothing tells from an older backup put back; the stream goes back to that change, and when the log behind the safe
+   position has been backed up since, that is an `Unknown` gap with a load although nothing was missing (*tested*). The same newest change tells
+   whether the *source* went back (a whole-server restore, *Backups and restores* below).
 5. Any failure rewinds that database to its durable checkpoint (never forward); the log is retained meanwhile. What committed before a
    transaction that cannot be decoded goes out first; it and everything behind it waits, however often it is tried.
 6. **The durable position never moves back** (a model invariant): not while the log is re-read after a restart, and not when the sink fails
