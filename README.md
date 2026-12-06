@@ -118,6 +118,14 @@ dotnet run --project src/LogMiner.Verify -c Release -- --stream LOGMINER --url n
 It reads the stream only (no SQL Server, no acknowledgements) and checks every change against the row before it, and every load against what the
 stream has built. `--follow` keeps watching, `--strict` also fails for tables that no load was compared with yet.
 
+## Heartbeats
+
+Off by default. `LogMiner__Heartbeat__IntervalSeconds=60` makes every captured database publish a heartbeat at most every 60 s on
+`cdc.<server>.<db>._heartbeat`, also when nothing of it changes: its log was read through an LSN, and every change up to there that is published at all is
+in the stream before it. A database whose stream is stuck or faulted sends none, so their absence is the alarm (per database, or per server with
+`cdc.<server>.*._heartbeat`). The stream keeps the newest of each database. `LogMiner__Heartbeat__ActionQuery` runs a statement in every captured
+database once per interval, so that quiet databases have changes too. Details: [docs/nats.md](docs/nats.md#heartbeats).
+
 ## Historical loads
 
 Request one with a row in the state database. It runs inside the database's live stream: no table lock, no long

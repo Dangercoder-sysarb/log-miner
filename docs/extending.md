@@ -59,8 +59,11 @@ Implement `ISink` (in `LogMiner.Core/Sinks`) and an `ISinkProvider`. What the pi
   the destination still holds what it acknowledged; while it does not, nothing is released (`NO LOG IS RELEASED`). A sink without them is
   trusted. `JetStreamSink` has all three (stream, its creation time, sequence and message id).
 - **Heartbeats.** A message of kind `Heartbeat` says a stream is alive and carries no data. Order and acknowledge it like any other message of its
-  key, but never count it as a message of its stream: not as the newest acknowledged one (receipt, audit), not as an event. It may be stored
-  apart from the data (another subject or table, only the newest per stream).
+  key, but never count it as a message of its stream: not as the newest acknowledged one (receipt, audit, the check of a new connection), not as an
+  event. It may be stored apart from the data (another subject or table) and only the newest of a destination kept (`JetStreamSink` sends a
+  roll-up), so its `Destination` is never one that data goes to. It comes alone in its call. After `StartAsync`, `HeartbeatRetention` says, for the
+  log, when the destination keeps every one instead (null: it keeps the newest, or cannot tell). `SpoolSink` passes heartbeats to its sink directly
+  with `AckOn=Delivered` and refuses them with `AckOn=Spooled`.
 - **One sink per run.** The provider creates a new one for every run. The source calls `StartAsync` once it may publish (a standby never does); the
   host disposes it when the run ends. `Health.Failed` (it will not recover by itself) ends the run.
 - **The spool** stores messages as records whose position is SQL Server's (14 bytes): a message with a position of another length is refused with
@@ -88,8 +91,11 @@ Implement `ISource` and an `ISourceProvider` (both in `LogMiner.Abstractions`). 
 - **Gaps.** When the log no longer has what follows a position (somebody else released it, the database was restored), it records the gap
   durably, where operators look, before the stream moves on, and reports it loudly. Never skip silently.
 - **A lease** when two instances may run: only the holder saves positions and publishes, and every save checks that it still holds it.
-- **What the host shows.** `Status` lists the streams (name, state, fault, events published, last published time, gaps, open transactions) and the
-  source's own numbers (`SourceMetric`, each printed in a place of `/metrics` it chooses). `LogHealth` logs what operators should know at every
+- **What the host shows.** `Status` lists the streams (name, state, fault, events published, last published time, gaps, open transactions, and its
+  heartbeats: sent, failed, the last one, the last error, stale) and the source's own numbers (`SourceMetric`, each printed in a place of `/metrics`
+  it chooses). A source that sends heartbeats says so with `SourceStatus.Heartbeats` (their interval, and runs and failures of an action that makes
+  every stream change); the host then prints the `logminer_heartbeat*` metrics and logs what is wrong with them. Only then: without heartbeats,
+  `/metrics` is what it was. `LogHealth` logs what operators should know at every
   health interval. Lines operators know from the service (where it reads from, the lease, the self-test) go to `SourceContext.Log`, the host's log.
   `/metrics` and the health line call streams databases, for every source.
 

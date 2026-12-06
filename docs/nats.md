@@ -18,6 +18,7 @@ shortened.
 | **Transactions** | The events of a transaction are consecutive in their database's order and share `commit_lsn`; `txn_size` says how many there are. NATS does not deliver them atomically: a reader can see the first before the last has arrived. |
 | **Durability** | SQL Server is allowed to truncate log only behind events that JetStream acknowledged, whose position is durable, and that the stream was checked to still hold. Until then, everything can be published again from the log. |
 | **Retention** | The stream logminer creates keeps messages for 7 days (`MaxAgeDays`). A consumer that is further behind has lost messages. It must catch up from a [historical load](#historical-loads-in-the-stream). |
+| **Heartbeats** | Off by default. When on, every database says how far its log was read, also when nothing of it changes, and goes silent when its stream is stuck ([heartbeats](#heartbeats)). |
 
 ## Stream and subjects
 
@@ -60,8 +61,8 @@ lm-commit-lsn: 0000003D:00000558:0046
 |---|---|
 | `Nats-Msg-Id` | Deterministic id: identical when the same change is published again, and never that of another change of another server, database or incarnation. JetStream uses it to drop duplicates in its window. A change: `server:db:incarnation:commit_lsn:seq`. A row of a load: `server:db:incarnation:snap:<reading>:<n>`, plus `:begin` and `:end` for its markers. Names are percent-escaped, ASCII. |
 | `Nats-Expected-Stream` | The stream the message was published for. A server that would store it in another stream refuses it instead. |
-| `lm-db`, `lm-table`, `lm-op` | Database, `schema.table` and operation, so a consumer can route or filter without parsing the payload. Control characters, `%`, and spaces at the ends are percent-encoded. |
-| `lm-commit-lsn` | The transaction's commit position (changes only, not rows of a load). |
+| `lm-db`, `lm-table`, `lm-op` | Database, `schema.table` and operation, so a consumer can route or filter without parsing the payload. Control characters, `%`, and spaces at the ends are percent-encoded. A heartbeat has no `lm-table`. |
+| `lm-commit-lsn` | The transaction's commit position (changes only, not rows of a load, not heartbeats). |
 
 ### Payload
 
@@ -84,7 +85,7 @@ An insert, the first of two in one transaction:
 
 | Field | |
 |---|---|
-| `op` | `c` insert, `u` update, `d` delete, `r` a row of a historical load, `l` a load's marker. Consumers ignore operations they do not know. |
+| `op` | `c` insert, `u` update, `d` delete, `r` a row of a historical load, `l` a load's marker, `h` a [heartbeat](#heartbeats). Consumers ignore operations they do not know. |
 | `key` | The primary key (or unique clustered index) columns of the row, from `after` (from `before` for a delete). `null` for a table without one, and for load markers. |
 | `before` | The whole row before the change: `u` and `d`. Otherwise `null`. |
 | `after` | The whole row after the change: `c`, `u` and `r`. Otherwise `null`. |
@@ -245,6 +246,56 @@ stream, without locking the table, and publishes on the table's subject:
   compared with it. A consumer that did so dropped a change that came right behind a load.
 - A table needs a primary key or a unique clustered index to be loaded.
 
+## Heartbeats
+
+Off by default. With `LogMiner:Heartbeat:IntervalSeconds` (Debezium's `heartbeat.interval.ms`) every captured database publishes a heartbeat at most
+that often, also when none of its tables changes. Its format, as `HeartbeatTests` pins it (this example is that test's, not a captured message):
+
+```
+Nats-Msg-Id: sql01:tenant_0042:942A93C48466:hb:1796551200250
+lm-db: tenant_0042
+lm-op: h
+Nats-Rollup: sub
+```
+
+```json
+{ "op": "h", "key": null, "before": null, "after": null,
+  "source": { "server": "sql01", "db": "tenant_0042", "incarnation": "942A93C48466", "lsn": "0000003D:000005A0:0003" },
+  "heartbeat": { "read_at": "2026-12-06T10:15:00.125Z", "last_commit_lsn": "0000003D:00000558:0046", "interval_ms": 60000 },
+  "ts_ms": 1796551200250 }
+```
+
+- **What it says:** the database's log was read through `source.lsn` by a read that began at `heartbeat.read_at`, and every change committed at or before
+  `source.lsn` that is published at all was acknowledged by JetStream before this message, so it is in the stream ahead of it. That is a statement of
+  progress, not of completeness: what is inside a recorded gap (`logminer.dbo.gaps`) is not published at all. A transaction whose commit had completed
+  before `read_at` (logminer's clock) is at or before `source.lsn`.
+- `heartbeat.last_commit_lsn` is the `commit_lsn` of the newest change of the database that was acknowledged before it, as far as this run of logminer
+  knows (`null` after a start until a change is published). `interval_ms` is the setting, `ts_ms` when it was sent; `Nats-Msg-Id` is different for every
+  heartbeat, so de-duplication never drops one.
+- **Subject:** `LogMiner:Heartbeat:DestinationTemplate`, by default `cdc.{server}.{db}._heartbeat` (only `{server}` and `{db}`, and `{db}` must be in it).
+  It has another number of parts than `Routing:DestinationTemplate` (the service does not start otherwise), so it is never a table's subject.
+  `cdc.sql01.*._heartbeat` gets the heartbeats of a server, `cdc.sql01.tenant_0042._heartbeat` those of one database.
+- **Order:** on the database's own ordering, sent only after everything before it was acknowledged. A consumer that applies a database's messages in
+  stream order has seen every change up to `source.lsn` when it sees the heartbeat. A change behind it has a later commit, unless it is a repetition
+  (a fault or a restart publishes again from the last saved position, as for any message).
+- **When:** only at the end of a read that reached the end of the database's log, with nothing published and not acknowledged, and once per interval at
+  most. A database whose stream is stuck, faulted, behind (a long catch-up) or not captured any more sends none: **their absence is the alarm**. A
+  `Latest` start sends none before its start point is saved. A heartbeat that fails is not repeated before the next interval, and changes nothing else.
+- **Kept:** the stream logminer creates allows roll-ups, and heartbeats then carry `Nats-Rollup: sub`: the stream keeps the newest of each subject.
+  A stream that does not allow them keeps every heartbeat until its limits. logminer then says so at start, with an estimate (databases x heartbeats a day
+  x ~400 bytes) and the fix: `nats stream edit LOGMINER --allow-rollup`. A stream with `deny_purge` cannot allow roll-ups (nats-server 2.15 refuses the
+  two together, and an edit cannot cancel `deny_purge`).
+- **Not a change:** no `commit_lsn`, no `seq`, no `lm-commit-lsn`, no row. It neither moves a consumer's position nor is compared with it. Consumers ignore
+  operations they do not know; `logminer-verify` passes over heartbeats.
+- **As a dead man's switch:** per database, alert when its subject has had no message for a few intervals (by the message's time or `read_at`); per
+  server, when `cdc.sql01.*._heartbeat` has had none. logminer's `/metrics` count the databases without a heartbeat for three intervals
+  (`logminer_heartbeat_stale_databases`).
+- **Quiet databases** publish heartbeats, but their position in SQL Server only moves with captured changes. `LogMiner:Heartbeat:ActionQuery` (Debezium's
+  `heartbeat.action.query`) runs a statement in every captured database once per interval: an update of a CDC-enabled table then publishes a change, on
+  that table's subject.
+- With a spool that acknowledges what is on its own disk (`Sink:Spool:AckOn=Spooled`) there are no heartbeats: their claim would not be true at the
+  destination.
+
 ## Writing a consumer
 
 Per database incarnation `(source.server, source.db, source.incarnation)`, keep a **position**: the last `(commit_lsn, seq)` applied. Store it
@@ -271,6 +322,7 @@ for each message, in stream order (one database's messages in order):
                      delete every key of the table that is in neither set
                  # else: rows of the load are missing; delete nothing
                  close the load
+      h:  ignore, or note that everything of the database up to source.lsn has arrived   # position untouched
       other: ignore
     acknowledge
 ```
