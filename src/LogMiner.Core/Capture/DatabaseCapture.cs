@@ -139,19 +139,20 @@ public sealed class DatabaseCapture
     /// <param name="databaseId">Database id.</param>
     /// <param name="name">Database name.</param>
     /// <param name="incarnation">Identity of the database's history.</param>
-    /// <param name="checkpoint">Durable position, if any.</param>
+    /// <param name="checkpoint">Durable position, if any. Of the same incarnation, it brings the stream's generation (<see cref="Incarnations"/>).</param>
     /// <param name="start">Where to start without a position.</param>
     /// <param name="holdFrom">Without a position: transactions that began before this may have been released by someone else earlier.</param>
     public DatabaseCapture(int databaseId, string name, string incarnation, Checkpoint? checkpoint, StartPosition start, Lsn holdFrom = default)
     {
-        Database = new DatabaseRef(databaseId, name, incarnation);
         _start = start;
         _holdFrom = holdFrom;
-        if (checkpoint is not null && !string.Equals(checkpoint.Incarnation, incarnation, StringComparison.Ordinal))
+        if (checkpoint is not null && !Incarnations.SameDatabase(checkpoint.Incarnation, incarnation))
         {
             DiscardedCheckpoint = checkpoint; // restored / re-created database: its LSNs belong to another history
             checkpoint = null;
         }
+        // the durable position says under which generation the stream is published: never under one that is not durable
+        Database = new DatabaseRef(databaseId, name, checkpoint?.Incarnation ?? incarnation);
         _durable = checkpoint;
         // a position from before there were receipts: what is published from here on can be published again from here
         _safe = checkpoint?.Safe ?? (checkpoint is { Receipt: null } c ? new SafePosition(c.RestartLsn, c.LastCommitLsn, c.LastBeginLsn, c.Held) : null);
@@ -575,9 +576,10 @@ public sealed class DatabaseCapture
                 // the stream reached the chunk's high watermark: the surviving chunk rows go out before this transaction
                 if (_snapshot?.Pending is { } chunk && txn.CommitLsn >= chunk.High) readyEvents += CompleteChunk();
                 try { readyEvents += await PrepareAsync(source, txn, ct); }
-                catch (Exception ex) when (ex is not DatabaseChangedException && !ct.IsCancellationRequested)
+                catch (Exception ex) when (ex is not (DatabaseChangedException or LogWentBackException) && !ct.IsCancellationRequested)
                 {
-                    // what committed before it does not wait for it (for ever, if it stays like that), nor is it lost if it is given up
+                    // what committed before it does not wait for it (for ever, if it stays like that), nor is it lost if it is given up (not when the log went
+                    // back: then nothing more is published before the destination was asked what it holds)
                     if (_ready.Count > 0)
                     {
                         await source.VerifyAsync(Database, ct);

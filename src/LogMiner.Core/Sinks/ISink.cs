@@ -103,10 +103,30 @@ public interface ISink : IAsyncDisposable
     /// <summary>Asked before anything is sent: does the destination still have these messages? (Streams that are not in the answer: it cannot tell.)</summary>
     ValueTask<IReadOnlyDictionary<string, ReceiptState>> VerifyAsync(IReadOnlyDictionary<string, string> receipts, CancellationToken ct) => ValueTask.FromResult<IReadOnlyDictionary<string, ReceiptState>>(new Dictionary<string, ReceiptState>());
 
+    /// <summary>
+    /// The newest change the destination holds of each of these streams, as it holds it: never a heartbeat, never a row or marker of a historical load.
+    /// Asked before anything is sent, for the positions an earlier run saved, and when a receipt is lost. The source compares it with its own history: a
+    /// source that went back without anything in it saying so (a whole-server restore gives the same positions and ids to other changes) is told apart
+    /// that way, and so is a destination that went back further than the safe position. A stream mapped to null: the destination holds no change of it.
+    /// A stream that is not in the answer: it cannot tell (the default, so that a sink without it keeps working; also when the answer would be ambiguous,
+    /// e.g. two streams whose changes go to the same place).
+    /// </summary>
+    /// <param name="streams">The streams (<see cref="SinkMessage.Database"/>), each with where its changes go: <see cref="SinkMessage.Destination"/> with the
+    /// parts that differ between its messages as <c>*</c> (for JetStream a subject filter).</param>
+    /// <param name="ct">Cancels.</param>
+    ValueTask<IReadOnlyDictionary<string, HeldChange?>> NewestChangesAsync(IReadOnlyDictionary<string, string> streams, CancellationToken ct) => ValueTask.FromResult<IReadOnlyDictionary<string, HeldChange?>>(new Dictionary<string, HeldChange?>());
+
     /// <summary>After <see cref="StartAsync"/>, for the log: null when the destination keeps only the newest heartbeat of a stream (or cannot tell);
     /// otherwise that it keeps every one, and how to change that, in a sentence.</summary>
     string? HeartbeatRetention => null;
 }
+
+/// <summary>A change as a destination holds it (<see cref="ISink.NewestChangesAsync"/>): what it was sent, as far as it keeps it.</summary>
+/// <param name="MessageId">Its <see cref="SinkMessage.MessageId"/>.</param>
+/// <param name="Headers">Its <see cref="SinkMessage.Headers"/>.</param>
+/// <param name="Payload">Its <see cref="SinkMessage.Payload"/>.</param>
+/// <param name="Position">Its <see cref="SinkMessage.Position"/>, when the destination keeps it.</param>
+public sealed record HeldChange(string MessageId, IReadOnlyList<KeyValuePair<string, string>> Headers, ReadOnlyMemory<byte> Payload, StreamPosition? Position = null);
 
 public enum ReceiptState
 {

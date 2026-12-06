@@ -71,6 +71,9 @@ public sealed class EngineLogReader(SqlConnection connection)
 
     private static readonly string Batch = DatabaseIdentity.HeldText(", @start nvarchar(46), @max int, @settled bit", ", @start, @max, @settled");
 
+    /// <summary>The log ends before a position that was read in it: the database went back without a new incarnation (<see cref="LogWentBackException"/>).</summary>
+    public const int WentBackError = 50004;
+
     public SqlConnection Connection { get; } = connection;
 
     /// <summary>The read that has ended ended before log that is not on disk yet and has captured changes in it.</summary>
@@ -93,6 +96,7 @@ public sealed class EngineLogReader(SqlConnection connection)
         try { reader = await cmd.ExecuteReaderAsync(System.Data.CommandBehavior.SequentialAccess, ct); }
         catch (SqlException ex) when (DatabaseIdentity.IsChanged(ex)) { throw new DatabaseChangedException(database, ex); }
         catch (SqlException ex) when (ex.Number == 50002) { throw new LogTruncatedException(start ?? default, Lsn.Parse(ex.Message["log starts at ".Length..].Trim())); }
+        catch (SqlException ex) when (ex.Number == WentBackError) { throw new LogWentBackException($"{database}: {ex.Message}", ex); }
         await using var r = reader;
         if (!await r.ReadAsync(ct)) throw new InvalidOperationException($"{database}: the log read returned nothing");
         var first = Lsn.Parse(r.GetString(0));

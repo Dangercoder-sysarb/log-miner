@@ -113,6 +113,8 @@ public sealed class SpoolSink : ISink
     // what was only spooled has no receipt of the destination's yet
     public string? ReceiptOf(string database) => _o.AckOn == SpoolAck.Delivered ? _inner.ReceiptOf(database) : null;
     public ValueTask<IReadOnlyDictionary<string, ReceiptState>> VerifyAsync(IReadOnlyDictionary<string, string> receipts, CancellationToken ct) => _inner.VerifyAsync(receipts, ct);
+    // what the destination holds, not what is spooled (with AckOn=Spooled the position may be ahead of it: then nothing newer is there to compare)
+    public ValueTask<IReadOnlyDictionary<string, HeldChange?>> NewestChangesAsync(IReadOnlyDictionary<string, string> streams, CancellationToken ct) => _inner.NewestChangesAsync(streams, ct);
     public long DurableSeq => Interlocked.Read(ref _durableSeq);
     public long DeliveredSeq => Interlocked.Read(ref _deliveredSeq);
     public long LastSeq { get { lock (_appendLock) return _nextSeq - 1; } }

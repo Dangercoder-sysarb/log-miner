@@ -562,6 +562,57 @@ public sealed class PostgresSink : ISink
         return states;
     }
 
+    /// <summary>
+    /// The newest change of each stream the destination holds (<see cref="ISink.NewestChangesAsync"/>): the newest row of its database that has a position
+    /// (rows of loads have none, heartbeats are in a table of their own), at or before its receipt, which is the newest row of the database that was ever
+    /// committed (so usually the receipt's row itself). No receipt: it holds nothing of the stream. A receipt without such a row: a consumer's retention
+    /// deleted it, which says nothing about what was acknowledged, so it cannot tell. The destinations are not needed: rows say which database they are of.
+    /// </summary>
+    public async ValueTask<IReadOnlyDictionary<string, HeldChange?>> NewestChangesAsync(IReadOnlyDictionary<string, string> streams, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(streams);
+        if (_id is not { } current) throw new InvalidOperationException("sink not started");
+        var byText = streams.Keys.GroupBy(d => Text(d)!, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
+        var answers = new Dictionary<string, HeldChange?>(StringComparer.Ordinal);
+        if (byText.Count == 0) return answers;
+        await using var conn = await _source.OpenConnectionAsync(ct);
+        await using var batch = new NpgsqlBatch(conn)
+        {
+            BatchCommands =
+            {
+                new NpgsqlBatchCommand($"SELECT (SELECT id FROM {_destination})"),
+                new NpgsqlBatchCommand($"""
+                    SELECT a.database, r.seq IS NOT NULL, e.message_id, e.position, e.headers::text, e.payload
+                    FROM unnest($1::text[]) AS a(database)
+                    LEFT JOIN {_receipts} r ON r.database = a.database
+                    LEFT JOIN LATERAL (SELECT message_id, position, headers, payload FROM {_events} x
+                                       WHERE x.seq <= r.seq AND x.database = a.database AND x.position IS NOT NULL ORDER BY x.seq DESC LIMIT 1) e ON true
+                    """) { Parameters = { Array(byText.Keys.ToArray(), NpgsqlDbType.Text) } },
+            },
+        };
+        await using var r = await batch.ExecuteReaderAsync(ct);
+        await r.ReadAsync(ct);
+        Guid? id = r.IsDBNull(0) ? null : r.GetGuid(0);
+        if (id != current) throw Fail($"{_destination} is not the destination the sink started with ({id?.ToString() ?? "no row"}, not {current})");
+        await r.NextResultAsync(ct);
+        while (await r.ReadAsync(ct))
+        {
+            HeldChange? held;
+            if (!r.GetBoolean(1)) held = null;
+            else if (r.IsDBNull(2)) continue; // deleted by a consumer: it cannot tell
+            else
+            {
+                var headers = new List<KeyValuePair<string, string>>();
+                if (!r.IsDBNull(4))
+                    using (var doc = JsonDocument.Parse(r.GetString(4)))
+                        foreach (var p in doc.RootElement.EnumerateObject()) headers.Add(new(p.Name, p.Value.ValueKind == JsonValueKind.String ? p.Value.GetString()! : p.Value.GetRawText()));
+                held = new HeldChange(r.GetString(2), headers, r.GetFieldValue<byte[]>(5), StreamPosition.FromBytes(r.GetFieldValue<byte[]>(3)));
+            }
+            foreach (var asked in byText[r.GetString(0)]) answers[asked] = held;
+        }
+        return answers;
+    }
+
     private void RaiseFloor(long seq)
     {
         for (var now = Interlocked.Read(ref _floor); seq > now; now = Interlocked.Read(ref _floor))

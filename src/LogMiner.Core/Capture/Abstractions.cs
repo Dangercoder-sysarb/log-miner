@@ -61,6 +61,18 @@ public sealed class LogTruncatedException : Exception
     public Lsn Oldest { get; }
 }
 
+/// <summary>
+/// The log ends before a position that was read in it earlier: the database went back without a new incarnation (a whole-server restore; SQL Server's
+/// own refusal is error 50004 of the reader). Reading cannot go on, and nothing may be published before the destination was asked what it holds: the run
+/// ends, and the next one compares (<see cref="Reconciliation"/>).
+/// </summary>
+public sealed class LogWentBackException : Exception
+{
+    public LogWentBackException() { }
+    public LogWentBackException(string message) : base(message) { }
+    public LogWentBackException(string message, Exception inner) : base(message, inner) { }
+}
+
 public enum LogContinuity
 {
     /// <summary>The held-back transaction is still unreleased: whatever was truncated held no captured change after the position.</summary>

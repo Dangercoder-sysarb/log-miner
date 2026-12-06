@@ -203,6 +203,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
         {
             await foreach (var c in _queue.Reader.ReadAllAsync(ct))
             {
+                if (_failure.Task.IsCompleted) { c.ClearQueued(); continue; } // the run is ending: nothing more is read (a log that went back may not be the only one)
                 var more = false;
                 // one stream, one pump: a capture that was replaced may still be finishing its last one
                 if (!_pumping.TryAdd(c.Name, c))
@@ -243,6 +244,16 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
                 {
                     ReportGap(c);
                     Superseded(c, ex);
+                }
+                catch (LogWentBackException ex)
+                {
+                    // Its log ends before what it read: the database went back without a new incarnation (a whole-server restore), and the others may have gone
+                    // back with it. Nothing more is published before the destination was asked what it holds: the run ends, and the next one compares every
+                    // database before anything is sent (TakeOverAsync)
+                    ReportGap(c);
+                    c.SetFault(ex);
+                    _log.LogCritical("{Database}: {Why}. The run ends; the next one compares every database with the destination before anything is sent", c.Name, ex.Message);
+                    _failure.TrySetException(ex);
                 }
                 catch (Exception ex)
                 {
@@ -434,7 +445,8 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
         {
             while (await timer.WaitForNextTickAsync(ct))
             {
-                if (!options.ReleaseLog) continue;
+                // the run is ending: a position of a database that went back would release what the log holds of another history
+                if (!options.ReleaseLog || _failure.Task.IsCompleted) continue;
                 try
                 {
                     // the point of no return: not on the strength of the acknowledgements alone
@@ -671,13 +683,18 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
     /// <param name="incarnations">Their incarnations now.</param>
     /// <param name="oldestOf">The record a database's log begins with now (log_min_lsn).</param>
     /// <param name="ct">Cancels.</param>
-    private async Task CheckReceiptsAsync(Dictionary<string, Checkpoint> positions, IReadOnlyDictionary<string, string> incarnations, Func<string, Task<Lsn>> oldestOf, CancellationToken ct)
+    private async Task CheckReceiptsAsync(Dictionary<string, Checkpoint> positions, Dictionary<string, string> incarnations, Func<string, Task<Lsn>> oldestOf, CancellationToken ct)
     {
-        var receipts = positions.Where(p => p.Value.Receipt is not null && incarnations.GetValueOrDefault(p.Key) == p.Value.Incarnation).ToDictionary(p => p.Key, p => p.Value.Receipt!, StringComparer.Ordinal);
+        var receipts = positions.Where(p => p.Value.Receipt is not null && incarnations.TryGetValue(p.Key, out var now) && Incarnations.SameDatabase(now, p.Value.Incarnation))
+            .ToDictionary(p => p.Key, p => p.Value.Receipt!, StringComparer.Ordinal);
         if (receipts.Count == 0) return;
         var states = await sink.VerifyAsync(receipts, ct);
         var back = new List<Checkpoint>();
         var lastSaved = receipts.Keys.ToDictionary(name => name, name => positions[name].UpdatedAt, StringComparer.Ordinal);
+        // how far back a destination went that lost what it acknowledged: its receipt says that it did, its newest change of the stream how far
+        var lostReceipts = states.Where(s => s.Value == ReceiptState.Lost).Select(s => s.Key).ToList();
+        var held = lostReceipts.Count == 0 ? new Dictionary<string, HeldChange?>()
+            : await sink.NewestChangesAsync(lostReceipts.ToDictionary(name => name, encoder.DestinationsOf, StringComparer.Ordinal), ct);
         foreach (var (name, state) in states.Where(s => s.Value is ReceiptState.Lost or ReceiptState.OtherDestination))
         {
             var cp = positions[name];
@@ -688,9 +705,12 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
                 if (options.Gaps is not null)
                     await options.Gaps.RecordAsync(new CaptureGap(name, cp.Incarnation, cp.LastCommitLsn, cp.Safe?.CommitLsn ?? cp.LastCommitLsn, LogContinuity.Broken, why, DateTimeOffset.UtcNow), options.Settings.OnGap == GapPolicy.Resync, ct);
             }
-            if (cp.Rewound() is { } earlier)
+            var earlier = state == ReceiptState.Lost ? Reconciliation.AfterLoss(cp, held.TryGetValue(name, out var newest), newest) : cp.Rewound();
+            if (earlier is not null)
             {
-                _log.LogCritical("{Database}: {Sink} does not have what it acknowledged; publishing again from {Safe} (the position was {Position})", name, sink.Name, earlier.LastCommitLsn, cp.LastCommitLsn);
+                var safe = cp.Safe is { } s && earlier.LastCommitLsn == s.CommitLsn && earlier.RestartLsn == (s.Held ? s.CommitLsn : s.RestartLsn);
+                _log.LogCritical("{Database}: {Sink} does not have what it acknowledged; publishing again from {Back}{How} (the position was {Position})", name, sink.Name, earlier.LastCommitLsn,
+                    safe ? ", the safe position" : $", the transaction of the newest change it still has (it lost more than what was published since the safe position {cp.Safe?.CommitLsn.ToString() ?? "(none)"}), read again from {earlier.RestartLsn}", cp.LastCommitLsn);
                 positions[name] = earlier;
                 back.Add(earlier);
             }
@@ -699,9 +719,12 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
                 // what began before the record the log begins with now may be gone (released by somebody else, also behind the position): the gap reaches
                 // up to it, and reading starts there, so that a truncation before the first read is noticed, too
                 var oldest = await oldestOf(name);
-                _log.LogCritical("{Database}: {Sink} does not have what it acknowledged, and there is no safe position yet; publishing everything again that SQL Server still holds, from {Oldest}", name, sink.Name, oldest);
+                var none = cp.Safe is not null || held.ContainsKey(name); // it told: it holds no change of the stream any more
+                var why = none ? "it holds no change of the stream any more" : "there is no safe position yet";
+                _log.LogCritical("{Database}: {Sink} does not have what it acknowledged, and {Why}; publishing everything again that SQL Server still holds, from {Oldest}", name, sink.Name, why, oldest);
                 if (options.Gaps is not null)
-                    await options.Gaps.RecordAsync(new CaptureGap(name, cp.Incarnation, default, oldest, LogContinuity.Unknown, $"the destination ({sink.Name}) lost what it had acknowledged before there was a position to go back to", DateTimeOffset.UtcNow),
+                    await options.Gaps.RecordAsync(new CaptureGap(name, cp.Incarnation, default, oldest, LogContinuity.Unknown,
+                        none ? $"the destination ({sink.Name}) lost every change of the stream that it had acknowledged" : $"the destination ({sink.Name}) lost what it had acknowledged before there was a position to go back to", DateTimeOffset.UtcNow),
                         options.Settings.OnGap == GapPolicy.Resync, ct);
                 positions[name] = cp.StartingOver(oldest);
                 back.Add(positions[name]);
@@ -761,8 +784,8 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
         {
             foreach (var (id, name, created, published) in listed)
             {
-                // a capture that is running proves its recovery fork with every read (a restore in place shows there, not here)
-                if (_captures.TryGetValue(id, out var c) && c.Name == name && c.Incarnation.EndsWith(created, StringComparison.Ordinal)) { found[id] = (name, c.Incarnation, published); continue; }
+                // a capture that is running proves its recovery fork with every read (a restore in place shows there, not here); its generation is the stream's
+                if (_captures.TryGetValue(id, out var c) && c.Name == name && Incarnations.Base(c.Incarnation).EndsWith(created, StringComparison.Ordinal)) { found[id] = (name, Incarnations.Base(c.Incarnation), published); continue; }
                 var conn = await OpenAsync();
                 try
                 {
@@ -782,7 +805,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
         // first whatever is over: a stale capture must not save a position under a name that belongs to another database now
         foreach (var (id, c) in _captures.ToArray())
         {
-            if (found.TryGetValue(id, out var now) && now.Name == c.Name && now.Incarnation == c.Incarnation) continue;
+            if (found.TryGetValue(id, out var now) && now.Name == c.Name && Incarnations.SameDatabase(now.Incarnation, c.Incarnation)) continue;
             c.Supersede();
             if (!_captures.TryRemove(KeyValuePair.Create(id, c))) continue;
             _missing[c.Name] = DateTimeOffset.UtcNow;
@@ -799,15 +822,41 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
         foreach (var (id, (name, incarnation, _)) in found)
             if (!_captures.ContainsKey(id) && await checkpoints.LoadAsync(name, ct) is { } position) positions[name] = position;
         var refs = found.ToDictionary(f => f.Value.Name, f => new DatabaseRef(f.Key, f.Value.Name, f.Value.Incarnation), StringComparer.Ordinal);
+        // before anything is sent: did a database go back without a new incarnation (a whole-server restore)? Then it goes on as a new generation of its
+        // stream, saved before anything is published under it. One whose log cannot be asked is not started now: it may have gone back
+        var (went, notChecked) = await Reconciliation.ReconcileAsync(positions, refs.Where(r => positions.ContainsKey(r.Key)).ToDictionary(r => r.Key, r => r.Value, StringComparer.Ordinal),
+            sink, encoder.DestinationsOf, new EngineLogHistory(options.ConnectionString), checkpoints, options.Gaps, options.Settings.OnGap, ct, options.Workers);
+        var wentBack = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (name, why) in went)
+        {
+            _log.LogCritical("{Database}: IT WENT BACK TO AN EARLIER STATE, recorded as a gap: {Why}. Policy: {Policy}.", name, why, options.Settings.OnGap);
+            wentBack.Add(name);
+        }
+        foreach (var (name, error) in notChecked)
+        {
+            positions.Remove(name);
+            if (_notOpened.TryAdd(name, error.Message)) _log.LogError(error, "{Database}: it cannot be told whether it went back to an earlier state, so it is NOT captured yet; trying again (SQL Server keeps its log meanwhile)", name);
+            _notOpened[name] = error.Message;
+        }
         await CheckReceiptsAsync(positions, found.Values.ToDictionary(f => f.Name, f => f.Incarnation, StringComparer.Ordinal), async name => await OldestAsync(await openAsync(), refs[name], ct), ct);
         foreach (var (id, (name, incarnation, published)) in found)
         {
-            if (_captures.ContainsKey(id)) continue;
+            if (_captures.ContainsKey(id) || notChecked.Any(n => n.Database == name)) continue;
             var database = new DatabaseRef(id, name, incarnation);
             var cp = positions.GetValueOrDefault(name);
             StartPosition start;
             Lsn holdFrom;
-            if (cp is not null && cp.Incarnation == incarnation) (start, holdFrom) = (options.Settings.StartPosition, default);
+            if (cp is not null && Incarnations.SameDatabase(cp.Incarnation, incarnation))
+            {
+                (start, holdFrom) = (options.Settings.StartPosition, default);
+                // it went back: it reads what its log still has, and what began before SQL Server's oldest unreleased transaction may have been released
+                // (by the miner, before the restore): not held, as without a position
+                if (wentBack.Contains(name))
+                {
+                    try { holdFrom = await ReplDoneClient.OldestUnreleasedAsync(await openAsync(), database, ct) ?? default; }
+                    catch (Exception ex) when (ex is DatabaseChangedException or SqlException && !ct.IsCancellationRequested) { _log.LogWarning(ex, "{Database}: SQL Server's oldest unreleased transaction cannot be read", name); }
+                }
+            }
             else
             {
                 var open = await openAsync();

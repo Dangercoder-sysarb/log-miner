@@ -175,6 +175,15 @@ public sealed class EventEncoder(EncoderOptions options)
         .Replace("{table}", Token(table), StringComparison.Ordinal)
         .Replace("{op}", OpCode(op), StringComparison.Ordinal);
 
+    /// <summary>
+    /// Where a database's changes go, as a pattern (<see cref="ISink.NewestChangesAsync"/>): the destination template with <c>{server}</c> and <c>{db}</c>
+    /// rendered, and every part that holds another token as <c>*</c> (a NATS wildcard stands for a whole part). Its heartbeats never match it (they have
+    /// another number of parts: <see cref="HeartbeatTemplateProblem"/>); rows of loads do, and the sink passes over them.
+    /// </summary>
+    public string DestinationsOf(string database) => string.Join('.', Options.DestinationTemplate.Split('.').Select(part =>
+        part.Contains("{schema}", StringComparison.Ordinal) || part.Contains("{table}", StringComparison.Ordinal) || part.Contains("{op}", StringComparison.Ordinal) ? "*"
+        : part.Replace("{server}", Token(Options.ServerName), StringComparison.Ordinal).Replace("{db}", Token(database), StringComparison.Ordinal)));
+
     /// <summary>Why a destination template cannot work, or null.</summary>
     public static string? TemplateProblem(string template)
     {

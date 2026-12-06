@@ -171,6 +171,86 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
         return states;
     }
 
+    /// <summary>Messages looked at before it cannot tell: a load of more rows than that behind the newest change of a database.</summary>
+    internal const int LookBackLimit = 10_000;
+
+    /// <summary>
+    /// The newest change of each database the stream holds (<see cref="ISink.NewestChangesAsync"/>): the newest message on the database's subjects, in one
+    /// request ($JS.API.STREAM.MSG.GET with <c>last_by_subj</c> and the wildcard filter; measured on nats-server 2.15.3: the highest sequence of all subjects
+    /// that match, a heartbeat's subject does not). While that is a row or a marker of a load (<c>lm-op</c> other than c, u, d), the newest before it, read
+    /// with <c>next_by_subj</c> from further back, in windows that grow, up to <see cref="LookBackLimit"/> messages. A subject is not an identity: two
+    /// databases can share a sanitised one, so a message of another database (<c>lm-db</c>) makes the answer ambiguous (left out: cannot tell).
+    /// </summary>
+    public async ValueTask<IReadOnlyDictionary<string, HeldChange?>> NewestChangesAsync(IReadOnlyDictionary<string, string> streams, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(streams);
+        var c = _current ?? throw new InvalidOperationException("sink not started");
+        var stream = await new NatsJSContext(c.Nats).GetStreamAsync(options.StreamName, cancellationToken: ct);
+        var answers = new ConcurrentDictionary<string, HeldChange?>(StringComparer.Ordinal);
+        await Parallel.ForEachAsync(streams, new ParallelOptions { MaxDegreeOfParallelism = 16, CancellationToken = ct }, async (s, token) =>
+        {
+            var (told, change) = await NewestChangeAsync(stream, s.Key, s.Value, token);
+            if (told) answers[s.Key] = change;
+        });
+        return answers;
+    }
+
+    private static async Task<(bool Told, HeldChange? Change)> NewestChangeAsync(INatsJSStream stream, string database, string filter, CancellationToken ct)
+    {
+        var db = EventEncoder.HeaderValue(database);
+        if (await MessageAsync(stream, new StreamMsgGetRequest { LastBySubj = filter }, ct) is not { } newest) return (true, null);
+        var (headers, kind) = Read(newest, db);
+        if (kind == Kind.Other) return (false, null);
+        if (kind == Kind.Change) return (true, Held(newest, headers));
+        // the newest message of the database is a load's: the newest change is before it
+        var end = newest.Seq;
+        var first = Math.Max(1, stream.Info.State.FirstSeq);
+        var looked = 0;
+        for (ulong span = 64; end > first; span = Math.Min(span * 8, ulong.MaxValue / 16))
+        {
+            var from = end - first > span ? end - span : first;
+            (StoredMessage Message, List<KeyValuePair<string, string>> Headers)? last = null;
+            for (var at = from; ;)
+            {
+                if (await MessageAsync(stream, new StreamMsgGetRequest { Seq = at, NextBySubj = filter }, ct) is not { } m || m.Seq >= end) break;
+                if (++looked > LookBackLimit) return (false, null);
+                var (h, k) = Read(m, db);
+                if (k == Kind.Other) return (false, null);
+                if (k == Kind.Change) last = (m, h);
+                at = m.Seq + 1;
+            }
+            if (last is { } found) return (true, Held(found.Message, found.Headers));
+            end = from;
+        }
+        return (true, null); // of the database there are rows and markers of loads only
+    }
+
+    private enum Kind { Change, Load, Other }
+
+    /// <summary>The headers of a stored message, and whether it is a change of the database (lm-op c, u or d), a row or marker of a load (or a heartbeat), or
+    /// another database's.</summary>
+    private static (List<KeyValuePair<string, string>> Headers, Kind Kind) Read(StoredMessage m, string db)
+    {
+        var headers = new List<KeyValuePair<string, string>>();
+        if (m.Hdrs is { Length: > 0 } encoded)
+            foreach (var line in Encoding.UTF8.GetString(Convert.FromBase64String(encoded)).Split("\r\n").Skip(1)) // NATS/1.0 first
+            {
+                var colon = line.IndexOf(':', StringComparison.Ordinal);
+                if (colon > 0) headers.Add(new(line[..colon], line[(colon + 1)..].TrimStart(' ')));
+            }
+        string? Get(string name) => headers.FirstOrDefault(h => h.Key == name).Value;
+        return (headers, Get("lm-db") != db ? Kind.Other : Get("lm-op") is "c" or "u" or "d" ? Kind.Change : Kind.Load);
+    }
+
+    private static HeldChange Held(StoredMessage m, List<KeyValuePair<string, string>> headers) =>
+        new(headers.FirstOrDefault(h => h.Key == "Nats-Msg-Id").Value ?? "", headers, m.Data.ToArray());
+
+    private static async Task<StoredMessage?> MessageAsync(INatsJSStream stream, StreamMsgGetRequest request, CancellationToken ct)
+    {
+        try { return (await stream.GetAsync(request, ct)).Message; }
+        catch (NatsJSApiException ex) when (ex.Error.Code == 404) { return null; }
+    }
+
     private void Note(Exception ex)
     {
         _lastError = $"{ex.GetType().Name}: {ex.Message}";

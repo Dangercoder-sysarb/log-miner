@@ -49,9 +49,12 @@ public static class ReplDoneClient
 
     /// <summary>Why the held-back transaction of <paramref name="position"/> is no longer unreleased, or null when it still is.</summary>
     public static string? Explain(Lsn? oldestUnreleased, Checkpoint position) =>
-        oldestUnreleased is null ? $"SQL Server has no unreleased transaction although {position.LastCommitLsn} was held back: someone else released the log (sp_repldone, a CDC capture job, a Log Reader Agent) or CDC was disabled"
-        : oldestUnreleased.Value > position.LastBeginLsn ? $"SQL Server's oldest unreleased transaction began at {oldestUnreleased} although the one at {position.LastBeginLsn} was held back: someone else released the log (sp_repldone, a CDC capture job, a Log Reader Agent) or CDC was disabled and enabled again"
+        oldestUnreleased is null ? $"SQL Server has no unreleased transaction although {position.LastCommitLsn} was held back: someone else released the log (sp_repldone, a CDC capture job, a Log Reader Agent) or CDC was disabled{RestoredState}"
+        : oldestUnreleased.Value > position.LastBeginLsn ? $"SQL Server's oldest unreleased transaction began at {oldestUnreleased} although the one at {position.LastBeginLsn} was held back: someone else released the log (sp_repldone, a CDC capture job, a Log Reader Agent) or CDC was disabled and enabled again{RestoredState}"
         : null;
+
+    // the position came back older than what the miner itself had released since
+    private const string RestoredState = "; a state database restored from an older backup looks the same (then the miner released it itself, before the restore)";
 
     public static async Task MarkDistributedAsync(SqlConnection conn, DatabaseRef database, Lsn beginLsn, Lsn commitLsn, CancellationToken ct)
     {

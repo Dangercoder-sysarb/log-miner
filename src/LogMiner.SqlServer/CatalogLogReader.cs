@@ -18,9 +18,13 @@ public sealed record SystemTable(CatalogTable Table, int ObjectId, long RowsetId
 /// </summary>
 public static class CatalogLogReader
 {
+    // A position beyond the end is refused as the reader refuses it: the function would say 9005 ("Invalid parameter passed to OpenRowset(DBLog, ...)"),
+    // which says nothing (measured after a whole-server restore: a capture that outlived it reloads its layouts from where it had read).
     private const string Clamp = """
-        DECLARE @min nvarchar(46) = (SELECT log_min_lsn FROM sys.dm_db_log_stats(@dbid));
-        IF @min IS NULL THROW 50001, 'database is not readable (offline or no log stats)', 1;
+        DECLARE @min nvarchar(46), @end nvarchar(46), @why nvarchar(200);
+        SELECT @min = log_min_lsn, @end = log_end_lsn FROM sys.dm_db_log_stats(@dbid);
+        IF @min IS NULL OR @end IS NULL THROW 50001, 'database is not readable (offline or no log stats)', 1;
+        IF @start COLLATE Latin1_General_BIN2 >= @end COLLATE Latin1_General_BIN2 BEGIN SET @why = N'the log ends at ' + @end + N', before ' + @start + N' which was read earlier: the database was put back to an earlier state'; THROW 50004, @why, 1; END
         IF @start IS NULL OR @start < @min SET @start = @min;
 
         """;

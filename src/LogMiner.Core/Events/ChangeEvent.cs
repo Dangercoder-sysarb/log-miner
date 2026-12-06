@@ -110,7 +110,7 @@ public static class ChangeEventJson
         if (e.TransactionId != 0) w.WriteString("xid"u8, Log.LogRecord.FormatTransactionId(e.TransactionId));
         if (e.SnapshotId is null) w.WriteNumber("seq"u8, e.Sequence);
         if (e.TransactionSize > 0) w.WriteNumber("txn_size"u8, e.TransactionSize);
-        if (e.CommitTime is { } ct) w.WriteString("commit_time"u8, ct.ToString(ct.Kind == DateTimeKind.Utc ? "yyyy-MM-ddTHH:mm:ss.fffZ" : "yyyy-MM-ddTHH:mm:ss.fff", CultureInfo.InvariantCulture));
+        if (e.CommitTime is { } ct) w.WriteString("commit_time"u8, CommitTimeText(ct));
         if (e.SnapshotId is not null) w.WriteString("snapshot"u8, e.SnapshotId);
         if (e.LookedUp is { Count: > 0 })
         {
@@ -122,6 +122,10 @@ public static class ChangeEventJson
         w.WriteNumber("ts_ms"u8, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         w.WriteEndObject();
     }
+
+    /// <summary><c>source.commit_time</c> as it is written, to the millisecond (a commit time is compared with it as text, so it is made in one place).</summary>
+    public static string CommitTimeText(DateTime commitTime) =>
+        commitTime.ToString(commitTime.Kind == DateTimeKind.Utc ? "yyyy-MM-ddTHH:mm:ss.fffZ" : "yyyy-MM-ddTHH:mm:ss.fff", CultureInfo.InvariantCulture);
 
     public static byte[] ToUtf8(ChangeEvent e, string server)
     {

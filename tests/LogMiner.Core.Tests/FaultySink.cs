@@ -85,6 +85,32 @@ public sealed class FaultySink : ISink
             }));
     }
 
+    /// <summary>The newest change it holds of each database: never a heartbeat, never a row or marker of a load (they have no position).</summary>
+    public ValueTask<IReadOnlyDictionary<string, HeldChange?>> NewestChangesAsync(IReadOnlyDictionary<string, string> streams, CancellationToken ct)
+    {
+        lock (_gate)
+            return ValueTask.FromResult<IReadOnlyDictionary<string, HeldChange?>>(streams.Keys.ToDictionary(db => db, db =>
+                _stored.LastOrDefault(m => m.Kind == SinkMessageKind.Change && m.Position is not null && m.Database == db) is { } newest
+                    ? new HeldChange(newest.MessageId, newest.Headers, newest.Payload, newest.Position) : null));
+    }
+
+    /// <summary>Called with every change that is handed over (not heartbeats), on the sender's thread, before anything happens to it.</summary>
+    public Action<SinkMessage>? OnChange { get; set; }
+
+    /// <summary>Restored from an older backup: the newest <paramref name="most"/> messages are gone, also those that were on disk. Returns how many.</summary>
+    public int LoseBeyondSync(int most)
+    {
+        lock (_gate)
+        {
+            foreach (var p in _pending) p.Batch.Tcs.TrySetException(new IOException("the destination was restored"));
+            _pending.Clear();
+            var n = Math.Min(most, _stored.Count);
+            _stored.RemoveRange(_stored.Count - n, n);
+            _synced = Math.Min(_synced, _stored.Count);
+            return n;
+        }
+    }
+
     /// <summary>What is stored now is on disk.</summary>
     public void Sync() { lock (_gate) _synced = _stored.Count; }
     /// <summary>The producer is another process: it has had no acknowledgement yet.</summary>
@@ -113,6 +139,7 @@ public sealed class FaultySink : ISink
     {
         var heartbeat = messages.Any(m => m.Kind == SinkMessageKind.Heartbeat);
         if (heartbeat) foreach (var m in messages) OnHeartbeat?.Invoke(m);
+        else foreach (var m in messages) OnChange?.Invoke(m);
         lock (_gate)
         {
             Sends++;
