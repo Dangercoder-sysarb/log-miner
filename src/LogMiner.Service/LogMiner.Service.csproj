@@ -13,6 +13,7 @@
     <ProjectReference Include="..\LogMiner.Abstractions\LogMiner.Abstractions.csproj" />
     <ProjectReference Include="..\LogMiner.Core\LogMiner.Core.csproj" />
     <ProjectReference Include="..\LogMiner.SqlServer\LogMiner.SqlServer.csproj" />
+    <ProjectReference Include="..\LogMiner.SqlServer.Hosting\LogMiner.SqlServer.Hosting.csproj" />
     <ProjectReference Include="..\LogMiner.Nats\LogMiner.Nats.csproj" />
   </ItemGroup>
 </Project>

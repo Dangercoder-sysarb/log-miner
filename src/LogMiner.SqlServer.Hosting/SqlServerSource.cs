@@ -1,0 +1,236 @@
+using System.Text.RegularExpressions;
+using LogMiner.Capture;
+using LogMiner.Hosting;
+using LogMiner.Pipeline;
+using LogMiner.Sinks;
+using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
+
+namespace LogMiner.SqlServer;
+
+/// <summary>The SQL Server source ("sqlserver", the default): every included database of one instance, read from its transaction log.</summary>
+public sealed class SqlServerSourceProvider : ISourceProvider
+{
+    public string Type => "sqlserver";
+
+    /// <summary>What would lose events or never work, whatever the state of the world.</summary>
+    public string? Problem(SourceContext context)
+    {
+        var s = Settings(context);
+        if (s.State.Type == StateStoreType.SqlServer && context.AcknowledgedLocally)
+            return "State=SqlServer with Spool.AckOn=Spooled would release SQL Server's log behind a local-only copy: losing this host's disk could lose events. Use Spool.AckOn=Delivered, or State=File for host-local mode.";
+        if (s.Scope != CaptureScope.CdcTrackedTables) return $"Scope {s.Scope} is not supported: only tables with CDC enabled can be captured";
+        if (s.Workers < 1 || s.MaxRowsPerRead < 2) return "Workers must be at least 1 and MaxRowsPerRead at least 2";
+        if (s.CheckpointIntervalMs < 1 || s.SweepIntervalSeconds < 1 || s.ReleaseIntervalMs < 0) return "CheckpointIntervalMs and SweepIntervalSeconds must be positive, ReleaseIntervalMs not negative";
+        if (s.Signal.FullPollIntervalMs < 1 || s.Signal.HotPollIntervalMs < 1) return "the doorbell's poll intervals must be positive";
+        if (string.IsNullOrWhiteSpace(s.ServerName)) return "ServerName is not set: set LogMiner__ServerName, the same in every instance (pod) that captures this SQL Server (it names the lease, the positions and the subjects)";
+        if (EventEncoder.TemplateProblem(s.Routing.DestinationTemplate) is { } template) return template;
+        _ = SqlTarget.Resolve(s, OperatingSystem.IsWindows()); // an ArgumentException names the setting that is wrong
+        return null;
+    }
+
+    public string? Describe(SourceContext context) => $"SQL Server: {SqlTarget.Describe(SqlTarget.Resolve(Settings(context), OperatingSystem.IsWindows()))}";
+
+    public ISource Create(SourceContext context)
+    {
+        var s = Settings(context);
+        return new SqlServerSource(s, SqlTarget.Resolve(s, OperatingSystem.IsWindows()), context);
+    }
+
+    /// <summary>The settings, from the top of the section "LogMiner". A value that cannot be converted raises the binder's InvalidOperationException,
+    /// which names the setting.</summary>
+    public static SqlServerSourceSettings Settings(SourceContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        return context.Settings.Get<SqlServerSourceSettings>() ?? new();
+    }
+}
+
+/// <summary>
+/// One run of the SQL Server source: the state store and its lease (or a file), the self-test, the doorbell and the capture engine over every
+/// included database of the instance. The engine starts the sink once the lease is held.
+/// </summary>
+public sealed class SqlServerSource(SqlServerSourceSettings settings, string connectionString, SourceContext context) : ISource
+{
+    private readonly ILogger _log = context.Log;
+    private CaptureEngine? _engine;
+    private DoorbellSignal? _signal;
+    private ICheckpointStore? _checkpoints;
+    private SqlStateStore? _sqlState;
+
+    public async Task<int?> StartAsync(ISink sink, ISourceHost host, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(sink);
+        ArgumentNullException.ThrowIfNull(host);
+        var s = settings;
+        IGapLog gaps = new FileGapLog(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(s.State.File))!, "gaps.jsonl"));
+        if (s.State.Type == StateStoreType.SqlServer)
+        {
+            var stateCs = new SqlConnectionStringBuilder(connectionString) { InitialCatalog = s.State.Database, ApplicationName = "logminer-state" }.ConnectionString;
+            _checkpoints = _sqlState = new SqlStateStore(stateCs, s.ServerName);
+            await _sqlState.EnsureSchemaAsync(ct);
+            var gapLog = new SqlGapLog(stateCs, s.ServerName);
+            await gapLog.EnsureSchemaAsync(ct);
+            await new SnapshotRequests(stateCs, s.ServerName).EnsureTableAsync(ct); // a gap's resync is requested there
+            gaps = gapLog;
+            var selfTests = new SelfTestLog(stateCs, s.ServerName);
+            await selfTests.EnsureSchemaAsync(ct);
+            _log.LogInformation("waiting for the lease {Resource} (another instance may be active)", _sqlState.Resource);
+            await _sqlState.AcquireLeaseAsync(() =>
+            {
+                host.Standby();
+                _log.LogDebug("standby: lease held by another instance");
+            }, ct);
+            host.Starting("lease acquired, starting");
+            _log.LogInformation("lease acquired: this instance is active");
+            if (await VerifyServerAsync(selfTests, ct) is { } exit) return exit; // under the lease: only one instance uses the scratch database
+        }
+        else
+        {
+            if (await VerifyServerAsync(null, ct) is { } exit) return exit;
+            _checkpoints = new FileCheckpointStore(s.State.File);
+        }
+        var onGap = s.OnGap;
+        if (_sqlState is null && onGap == GapPolicy.Resync)
+        {
+            onGap = GapPolicy.Continue; // there is nowhere to request it
+            _log.LogWarning("positions are kept in a file, so a gap cannot request a historical load by itself (OnGap: Resync): load the tables again when one is reported");
+        }
+        if (s.Routing.PartitionKey != PartitionKeyMode.Database)
+            _log.LogWarning("messages are in order per {Key} only: consumers cannot compare positions (commit_lsn, seq) of a whole database, and historical loads cannot be verified", s.Routing.PartitionKey);
+        var encoder = new EventEncoder(new EncoderOptions { ServerName = s.ServerName, DestinationTemplate = s.Routing.DestinationTemplate, PartitionKey = s.Routing.PartitionKey });
+        _signal = new DoorbellSignal(new DoorbellOptions
+        {
+            ConnectionString = connectionString,
+            Push = s.Signal.Push,
+            DispatchInterval = TimeSpan.FromMilliseconds(Math.Max(1, s.Signal.DispatchIntervalMs)),
+            SessionName = s.Signal.EventSession is { Length: > 0 } name ? name : DoorbellOptions.DefaultSessionName(s.ServerName),
+            AuditInterval = TimeSpan.FromMilliseconds(Math.Max(100, s.Signal.AuditIntervalMs)),
+            FullPollInterval = TimeSpan.FromMilliseconds(s.Signal.FullPollIntervalMs),
+            HotPollInterval = TimeSpan.FromMilliseconds(s.Signal.HotPollIntervalMs),
+            HotWindow = TimeSpan.FromSeconds(s.Signal.HotWindowSeconds),
+        }, context.Loggers.CreateLogger<DoorbellSignal>());
+        _engine = new CaptureEngine(new CaptureOptions
+        {
+            ConnectionString = connectionString,
+            Scope = s.Scope,
+            Settings = new CaptureSettings { StartPosition = s.StartPosition, MaxRowsPerRead = s.MaxRowsPerRead, MaxBufferedBytes = Math.Max(1, s.MaxBufferedMb) * 1024L * 1024, OnGap = onGap },
+            Gaps = gaps,
+            MaxHeldLogMb = s.MaxHeldLogMb,
+            Workers = s.Workers,
+            CheckpointInterval = TimeSpan.FromMilliseconds(s.CheckpointIntervalMs),
+            ReleaseInterval = TimeSpan.FromMilliseconds(s.ReleaseIntervalMs),
+            ReleaseLog = s.ReleaseLog,
+            SweepInterval = TimeSpan.FromSeconds(s.SweepIntervalSeconds),
+            DatabaseFilter = BuildFilter(s.Databases, s.ExcludeDatabases),
+            SnapshotRequests = s.State.Type == StateStoreType.SqlServer
+                ? new SnapshotRequests(new SqlConnectionStringBuilder(connectionString) { InitialCatalog = s.State.Database }.ConnectionString, s.ServerName)
+                : null,
+        }, _signal, encoder, sink, _checkpoints!, context.Loggers.CreateLogger<CaptureEngine>());
+
+        _log.LogInformation("logminer starting: server {Server}, sink {Sink}, scope {Scope}, start {Start}", s.ServerName, sink.Name, s.Scope, s.StartPosition);
+        await _engine.StartAsync(ct);
+        _log.LogInformation("capturing {Count} databases", _engine.Captures.Count);
+        return null;
+    }
+
+    public async Task CheckAsync(CancellationToken ct)
+    {
+        if (_engine is { Failure.IsFaulted: true } engine) await engine.Failure; // half an engine must not go on looking healthy
+        // fencing: another instance may take over now; checkpoint writes are refused anyway
+        if (_sqlState is not null && !await _sqlState.CheckLeaseAsync(ct)) throw new InvalidOperationException("the lease is lost: another instance may be active");
+    }
+
+    /// <summary>The engine saves what was acknowledged; if it waits for the destination, the host's disposing the sink releases it.</summary>
+    public async Task StopAsync()
+    {
+        if (_engine is { } engine) await engine.DisposeAsync();
+    }
+
+    /// <summary>The state store last: the lease ends with it.</summary>
+    public async ValueTask DisposeAsync()
+    {
+        switch (_checkpoints)
+        {
+            case IAsyncDisposable a: await a.DisposeAsync(); break;
+            case IDisposable d: d.Dispose(); break;
+        }
+    }
+
+    /// <summary>The log's format is not a documented interface: prove once per server version and miner build that it is understood. An exit code
+    /// when it is not.</summary>
+    private async Task<int?> VerifyServerAsync(SelfTestLog? remembered, CancellationToken ct)
+    {
+        if (settings.SelfTest == SelfTestMode.Off) return null;
+        var version = await SelfTest.VersionAsync(connectionString, ct);
+        if (remembered is not null && await remembered.IsVerifiedAsync(version, ct)) return null;
+        _log.LogInformation("self-test: verifying SQL Server {Version} with this build in a scratch database", version);
+        var result = await SelfTest.RunAsync(connectionString, ct);
+        if (remembered is not null) await remembered.SaveAsync(result, ct);
+        if (result.DoorbellProblem is { } bell) _log.LogWarning("self-test: log flushes are not pushed on SQL Server {Version} ({Problem}); the doorbell will poll", result.ProductVersion, bell);
+        if (result.Passed)
+        {
+            _log.LogInformation("self-test: SQL Server {Version} verified in {Seconds:F1} s", result.ProductVersion, result.Elapsed.TotalSeconds);
+            return null;
+        }
+        foreach (var p in result.Problems) _log.LogCritical("self-test: {Problem}", p);
+        if (settings.SelfTest == SelfTestMode.Warn) return null;
+        _log.LogCritical("self-test FAILED on SQL Server {Version}: not capturing (the log is retained; set LogMiner:SelfTest to Warn to override)", result.ProductVersion);
+        return 4;
+    }
+
+    public SourceStatus Status
+    {
+        get
+        {
+            var (engine, signal) = (_engine, _signal);
+            if (engine is null) return SourceStatus.None;
+            var captures = engine.Captures;
+            var streams = captures.Select(c => new StreamStatus(c.Name, c.State switch { CaptureState.Running => StreamState.Running, CaptureState.Faulted => StreamState.Faulted, _ => StreamState.Idle },
+                c.Fault, c.State == CaptureState.Faulted ? c.RetryAt : null, c.EventsPublished, c.LastPublishedAt == default ? null : c.LastPublishedAt, c.Gaps, c.OpenTransactions)).ToArray();
+            var metrics = new List<SourceMetric>
+            {
+                new("databases_not_opened", MetricType.Gauge, "included databases that cannot be opened and are not captured", engine.NotOpened.Count, MetricPlace.Streams),
+                new("databases_with_untracked_tables", MetricType.Gauge, "captured databases with tables that are not CDC-enabled", captures.Count(c => c.UntrackedTables.Count > 0), MetricPlace.Streams),
+                new("foreign_releases", MetricType.Gauge, "databases whose log somebody else releases", engine.ForeignReleases.Count, MetricPlace.Publishing),
+                new("release_blocked", MetricType.Gauge, "1 while no log is released because the destination does not have what it acknowledged", engine.AuditProblem is null ? 0 : 1, MetricPlace.Publishing),
+                new("doorbell_pushing", MetricType.Gauge, "1 while SQL Server pushes log flushes (0: polling, higher latency)", signal is { Pushing: true } ? 1 : 0),
+            };
+            if (signal is not null)
+            {
+                metrics.Add(new("doorbell_flushes_total", MetricType.Counter, "pushed log flushes", signal.Pushed));
+                metrics.Add(new("doorbell_found_by_audit_total", MetricType.Counter, "log writes the audit found before the push", signal.FoundByAudit));
+            }
+            metrics.Add(new("early_reads_total", MetricType.Counter, "reads repeated because a pushed block was not on disk yet", engine.BellRetries));
+            return new SourceStatus(streams, metrics);
+        }
+    }
+
+    public void LogHealth()
+    {
+        if (_engine is not { } engine) return;
+        var captures = engine.Captures;
+        if (engine.AuditProblem is { } audit) _log.LogCritical("health: no log is released: {Problem}", audit);
+        if (engine.LongestPump is { } pump && pump.Since > TimeSpan.FromSeconds(60)) _log.LogError("health: {Database} has been waiting for the destination or the server for {Seconds:F0} s", pump.Database, pump.Since.TotalSeconds);
+        if (_signal is { Pushing: true } d) _log.LogInformation("health: doorbell pushing, {Pushed} log flushes, {Audit} found by the audit, {Retries} early reads repeated, {GivenUp} given up", d.Pushed, d.FoundByAudit, engine.BellRetries, captures.Sum(c => c.BellsGivenUp));
+        else if (_signal is { PushProblem: { } why }) _log.LogWarning("health: doorbell POLLING (higher latency and CPU): {Problem}", why);
+        if (captures.Sum(c => c.Gaps) is > 0 and var gapCount) _log.LogCritical("health: {Gaps} gap(s) detected since start, see logminer.dbo.gaps", gapCount);
+        if (engine.ForeignReleases is { Count: > 0 } foreign) _log.LogError("health: someone else releases the log of {Count} database(s), e.g. {Db}", foreign.Count, foreign.First());
+        if (engine.NotCapturable is { Count: > 0 } no) _log.LogWarning("health: {Count} database(s) are included but cannot be captured as they are, e.g. {Db}: {Reason}", no.Count, no.First().Database, no.First().Reason);
+        if (engine.NotOpened is { Count: > 0 } closed) _log.LogError("health: {Count} database(s) cannot be opened and are NOT captured, e.g. {Db}: {Reason}", closed.Count, closed.First().Database, closed.First().Reason);
+        var untracked = captures.Where(c => c.UntrackedTables.Count > 0).ToList();
+        if (untracked.Count > 0)
+            _log.LogWarning("{Count} captured database(s) have tables that are not CDC-enabled (not captured), e.g. {Db}: {Tables}",
+                untracked.Count, untracked[0].Name, string.Join(", ", untracked[0].UntrackedTables.Take(5)));
+    }
+
+    private static Func<string, bool>? BuildFilter(string[] include, string[] exclude)
+    {
+        if (include.Length == 0 && exclude.Length == 0) return null;
+        static Regex Glob(string p) => new("^" + Regex.Escape(p).Replace("\\*", ".*", StringComparison.Ordinal).Replace("\\?", ".", StringComparison.Ordinal) + "$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        var inc = include.Select(Glob).ToArray();
+        var exc = exclude.Select(Glob).ToArray();
+        return name => (inc.Length == 0 || inc.Any(r => r.IsMatch(name))) && !exc.Any(r => r.IsMatch(name));
+    }
+}

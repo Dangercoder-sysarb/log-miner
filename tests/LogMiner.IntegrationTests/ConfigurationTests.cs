@@ -2,7 +2,7 @@ using System.Diagnostics;
 using Hegel;
 using Hegel.Xunit;
 using LogMiner.Nats;
-using LogMiner.Service;
+using LogMiner.SqlServer;
 using Microsoft.Data.SqlClient;
 using NATS.Client.Core;
 using Xunit;
@@ -14,9 +14,9 @@ public sealed class ConfigurationTests : IDisposable
 {
     private readonly string _dir = Directory.CreateTempSubdirectory("lm-cfg-").FullName;
 
-    private static LogMinerSettings Settings(Action<SqlSettings> sql, string? connectionString = null)
+    private static SqlServerSourceSettings Settings(Action<SqlSettings> sql, string? connectionString = null)
     {
-        var s = new LogMinerSettings { ConnectionString = connectionString };
+        var s = new SqlServerSourceSettings { ConnectionString = connectionString };
         sql(s.Sql);
         return s;
     }
@@ -55,11 +55,11 @@ public sealed class ConfigurationTests : IDisposable
     [Fact]
     public void Nothing_set_is_shared_memory_on_Windows_and_an_error_elsewhere()
     {
-        Assert.Equal(SqlTarget.LocalDefault, SqlTarget.Resolve(new LogMinerSettings(), onWindows: true));
-        var e = Assert.Throws<ArgumentException>(() => SqlTarget.Resolve(new LogMinerSettings(), onWindows: false));
+        Assert.Equal(SqlTarget.LocalDefault, SqlTarget.Resolve(new SqlServerSourceSettings(), onWindows: true));
+        var e = Assert.Throws<ArgumentException>(() => SqlTarget.Resolve(new SqlServerSourceSettings(), onWindows: false));
         Assert.Contains("LogMiner__Sql__Host", e.Message, StringComparison.Ordinal);
         // a whole connection string is used as it is, anywhere
-        Assert.Equal("Data Source=x;Initial Catalog=master", SqlTarget.Resolve(new LogMinerSettings { ConnectionString = "Data Source=x;Initial Catalog=master" }, onWindows: false));
+        Assert.Equal("Data Source=x;Initial Catalog=master", SqlTarget.Resolve(new SqlServerSourceSettings { ConnectionString = "Data Source=x;Initial Catalog=master" }, onWindows: false));
     }
 
     [Theory]
@@ -162,6 +162,8 @@ public sealed class ConfigurationTests : IDisposable
     [InlineData("LogMiner__Sql__Host=h|LogMiner__Sink__NatsJetStream__Password=S3cret-Value", "go together")]
     [InlineData("LogMiner__Sql__Host=h|LogMiner__Sink__NatsJetStream__TlsCaFile=/no/such/ca.pem", "TlsCaFile: the file /no/such/ca.pem is not there")]
     [InlineData("LogMiner__ServerName= |LogMiner__Sql__Host=h", "ServerName is not set: set LogMiner__ServerName")]
+    [InlineData("LogMiner__Sql__Host=h|LogMiner__Source__Type=oracle", "unknown source type 'oracle'")]
+    [InlineData("LogMiner__Sql__Host=h|LogMiner__Sink__Type=kafka", "unknown sink type 'kafka'")]
     public async Task The_service_exits_with_2_and_names_the_setting(string environment, string expected)
     {
         var info = new ProcessStartInfo(Executables.Service) { UseShellExecute = false, RedirectStandardError = true, RedirectStandardOutput = true, CreateNoWindow = true, WorkingDirectory = _dir };

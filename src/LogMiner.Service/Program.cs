@@ -13,7 +13,7 @@ if (args.Length > 0 && args[0] == "--self-test")
     if (args.Length > 1) connectionString = args[1];
     else
     {
-        try { connectionString = SqlTarget.Resolve(Host.CreateApplicationBuilder([]).Configuration.GetSection("LogMiner").Get<LogMinerSettings>() ?? new(), OperatingSystem.IsWindows()); }
+        try { connectionString = SqlTarget.Resolve(Host.CreateApplicationBuilder([]).Configuration.GetSection("LogMiner").Get<SqlServerSourceSettings>() ?? new(), OperatingSystem.IsWindows()); }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
         {
             Console.Error.WriteLine($"configuration: {ex.Message}");
@@ -30,13 +30,11 @@ if (args.Length > 0 && args[0] == "--self-test")
 
 var builder = Host.CreateApplicationBuilder(args);
 builder.Services.AddWindowsService(o => o.ServiceName = "logminer");
-builder.Services.Configure<LogMinerSettings>(builder.Configuration.GetSection("LogMiner"));
+builder.Services.AddLogMiner(builder.Configuration);
+// the built-in source and sinks; one of another project is one more line like these (docs/extending.md)
+builder.Services.AddSingleton<ISourceProvider, SqlServerSourceProvider>();
 builder.Services.AddSingleton<ISinkProvider, NatsJetStreamSinkProvider>();
 builder.Services.AddSingleton<ISinkProvider, FileSinkProvider>();
 builder.Services.AddSingleton<ISinkProvider, NullSinkProvider>();
-builder.Services.AddSingleton<CaptureWorker>();
-builder.Services.AddHostedService(s => s.GetRequiredService<CaptureWorker>());
-builder.Services.AddHostedService<HealthServer>();
-builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(30));
 await builder.Build().RunAsync();
 return Environment.ExitCode;

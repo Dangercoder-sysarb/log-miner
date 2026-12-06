@@ -1,6 +1,6 @@
 using Microsoft.Data.SqlClient;
 
-namespace LogMiner.Service;
+namespace LogMiner.SqlServer;
 
 /// <summary>
 /// The connection to the SQL Server instance in parts (LogMiner:Sql, or the environment variables LogMiner__Sql__*): what a container is given,
@@ -46,7 +46,7 @@ public sealed class SqlSettings
     internal static bool Blank(string? value) => string.IsNullOrWhiteSpace(value);
 }
 
-/// <summary>The one connection string the service uses, from <see cref="LogMinerSettings.ConnectionString"/> or <see cref="LogMinerSettings.Sql"/>.</summary>
+/// <summary>The one connection string the SQL Server source uses, from <see cref="SqlServerSourceSettings.ConnectionString"/> or <see cref="SqlServerSourceSettings.Sql"/>.</summary>
 public static class SqlTarget
 {
     /// <summary>On the database host (Windows): shared memory, the process's Windows account.</summary>
@@ -59,7 +59,7 @@ public static class SqlTarget
         ["Data Source", "Initial Catalog", "User ID", "Password", "Integrated Security", "Encrypt", "Trust Server Certificate", "Host Name In Certificate", "Server Certificate", "Connect Timeout"];
 
     /// <summary>The connection string, or an <see cref="ArgumentException"/> that says which setting is wrong (never with the password).</summary>
-    public static string Resolve(LogMinerSettings settings, bool onWindows)
+    public static string Resolve(SqlServerSourceSettings settings, bool onWindows)
     {
         ArgumentNullException.ThrowIfNull(settings);
         var sql = settings.Sql ?? new SqlSettings();
