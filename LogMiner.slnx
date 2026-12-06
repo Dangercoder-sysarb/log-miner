@@ -3,6 +3,7 @@
     <Project Path="src/LogMiner.Abstractions/LogMiner.Abstractions.csproj" />
     <Project Path="src/LogMiner.Core/LogMiner.Core.csproj" />
     <Project Path="src/LogMiner.Nats/LogMiner.Nats.csproj" />
+    <Project Path="src/LogMiner.Postgres/LogMiner.Postgres.csproj" />
     <Project Path="src/LogMiner.Service/LogMiner.Service.csproj" />
     <Project Path="src/LogMiner.SqlServer/LogMiner.SqlServer.csproj" />
     <Project Path="src/LogMiner.SqlServer.Hosting/LogMiner.SqlServer.Hosting.csproj" />

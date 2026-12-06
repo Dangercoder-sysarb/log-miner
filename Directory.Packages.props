@@ -5,6 +5,7 @@
   <ItemGroup>
     <PackageVersion Include="Microsoft.Data.SqlClient" Version="7.1.2" />
     <PackageVersion Include="NATS.Net" Version="3.4.1" />
+    <PackageVersion Include="Npgsql" Version="11.0.0" />
     <PackageVersion Include="System.IO.Hashing" Version="10.0.10" />
     <PackageVersion Include="System.Diagnostics.PerformanceCounter" Version="10.0.15" />
     <PackageVersion Include="Microsoft.Extensions.Hosting" Version="11.0.0" />
