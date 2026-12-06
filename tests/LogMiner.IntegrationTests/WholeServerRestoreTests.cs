@@ -574,8 +574,15 @@ public sealed class WholeServerRestoreTests(ITestOutputHelper output)
             for (var i = 1; i <= 3; i++) await TestServer.ExecAsync($"INSERT dbo.t (id, v) VALUES ({i}, {i});", db);
             for (var i = 0; i < 600 && !Stored().IsSupersetOf([1, 2, 3]); i++) await Task.Delay(100);
             Assert.True(Stored().IsSupersetOf([1, 2, 3]), "the first rows were not published");
+            var before = Marks((string)(await ThrowawayLab.ScalarAsync(StartMarksSql))!);
             await lab.KillAsync();
             await lab.StartAsync();
+            // the first login SQL Server lets in says already that it started again; tempdb's creation time does not yet (logins and user databases come
+            // before tempdb is created anew, and until then it says what master says: the time of the start before)
+            var first = await FirstLoginAsync(lab);
+            output.WriteLine($"at the first login: SQL Server started at {first.Started} (before: {before.Started}); tempdb created at {first.Tempdb} (before: {before.Tempdb})" +
+                             (first.Tempdb == before.Tempdb ? ": still the old one" : ""));
+            Assert.True(first.Started != before.Started, "at the first login after SQL Server started again its start time is the one from before: a run that outlived it would read on");
             await LabContainer.UntilUpAsync([db], TimeSpan.FromMinutes(3));
             await TestServer.ExecAsync("INSERT dbo.t (id, v) VALUES (4, 4);", db);
             var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -592,6 +599,26 @@ public sealed class WholeServerRestoreTests(ITestOutputHelper output)
             await LabContainer.UntilUpAsync(["master"], TimeSpan.FromMinutes(3));
             await TestServer.DropDatabaseAsync(db);
         }
+    }
+
+    private readonly record struct StartMarks(string Started, string Tempdb);
+
+    /// <summary>When SQL Server started, as the engine asks it (<see cref="LogMiner.SqlServer.EngineLogReader.ServerStartedSql"/>), and tempdb's creation time.</summary>
+    private static readonly string StartMarksSql = $"SET NOCOUNT ON; SELECT CONVERT(varchar(23), {LogMiner.SqlServer.EngineLogReader.ServerStartedSql}, 121) + CHAR(124) + " +
+                                                   "CONVERT(varchar(23), (SELECT create_date FROM sys.databases WHERE database_id = 2), 121);";
+
+    private static StartMarks Marks(string line) => line.Trim().Split('|') is [var started, var tempdb] ? new(started, tempdb) : throw new InvalidOperationException($"not start marks: {line}");
+
+    /// <summary>
+    /// The start marks at the first login SQL Server lets in, asked inside the container as the sa of its MSSQL_SA_PASSWORD (the port forward to this host
+    /// comes up later, after tempdb was created anew).
+    /// </summary>
+    private static async Task<StartMarks> FirstLoginAsync(LabContainer lab)
+    {
+        var script = "for i in $(seq 1 1500); do out=$(/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$MSSQL_SA_PASSWORD\" -C -l 1 -b -h -1 -W -Q \"" + StartMarksSql +
+                     "\" 2>/dev/null) && [ -n \"$out\" ] && { echo \"$out\"; exit 0; }; sleep 0.02; done; exit 1";
+        var printed = await lab.DockerAsync("exec", lab.Name, "bash", "-c", $"echo {Convert.ToBase64String(Encoding.UTF8.GetBytes(script))} | base64 -d | bash");
+        return Marks(printed.Split('\n')[^1]);
     }
 
     private static VerificationReport Verify(IReadOnlyList<StreamMessage> messages)

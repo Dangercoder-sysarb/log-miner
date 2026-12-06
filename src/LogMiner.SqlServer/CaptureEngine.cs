@@ -56,7 +56,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
     private readonly ConcurrentDictionary<string, string> _notOpened = new();
     private readonly ConcurrentDictionary<string, byte> _notCompared = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _notComparedWhy = new(StringComparer.Ordinal); // logged once per run and database
-    private long _serverStarted; // ticks of tempdb's creation when the run began (0: not known yet): a server that started again may have come back from older disks
+    private long _serverStarted; // ticks of SQL Server's start when the run began (0: not known yet): a server that started again may have come back from older disks
     private readonly ConcurrentDictionary<string, DateTimeOffset> _missing = new(); // captured before, gone or closed now: looked for more often for a while
     private readonly ConcurrentDictionary<string, DatabaseCapture> _pumping = new(); // by name: what identifies a stream at the destination
     private CancellationTokenSource? _cts;
@@ -295,7 +295,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
     }
 
     /// <summary>
-    /// False when SQL Server started again since the run began (tempdb is created at every start, and any login may read when): it may have come back from
+    /// False when SQL Server started again since the run began (<see cref="EngineLogReader.ServerStartedSql"/>): it may have come back from
     /// older disks (a whole-server restore, a snapshot put back), and nothing may be read or released before every database was compared with the destination
     /// again. The run ends, and the next one compares (<see cref="TakeOverAsync"/>). Asked on every connection a worker opens, before a release, and at every
     /// refresh; every read says it, too (<see cref="EngineLogReader"/>: a connection the client opened again by itself is no new connection). Otherwise a
@@ -303,11 +303,11 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
     /// </summary>
     private async Task<bool> SameServerAsync(SqlConnection conn, CancellationToken ct)
     {
-        await using var cmd = new SqlCommand("SELECT create_date FROM sys.databases WHERE database_id = 2;", conn);
+        await using var cmd = new SqlCommand($"SELECT {EngineLogReader.ServerStartedSql};", conn);
         var started = ((DateTime)(await cmd.ExecuteScalarAsync(ct))!).Ticks;
         var before = Interlocked.CompareExchange(ref _serverStarted, started, 0);
         if (before == 0 || before == started) return true;
-        var ex = new LogWentBackException($"SQL Server started again since this run began (tempdb was created at {new DateTime(started):O}, at {new DateTime(before):O} when the run began): " +
+        var ex = new LogWentBackException($"SQL Server started again since this run began (it started at {new DateTime(started):O}; when the run began, at {new DateTime(before):O}): " +
                                           "it may have come back from older disks");
         if (_failure.TrySetException(ex)) _log.LogCritical("{Why}. The run ends; the next one compares every database with the destination before anything is read or sent", ex.Message);
         return false;
