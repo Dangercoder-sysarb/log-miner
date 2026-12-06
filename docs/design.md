@@ -552,8 +552,10 @@ restore), which the load the gap requests deletes (the engine alone, without loa
   later: 10 minutes by default, 2 s in some of the tests): it is stored again, after newer ones, and until the source has sent those again the stream's
   newest change of the identity is the older one (*measured*, `JetStreamSinkTests`). A whole-server restore in that time is compared with the older
   change: what the destination holds beyond it is not looked at, and a change written after the restore at the position of one the restore took is
-  dropped as that one's duplicate, or stored under its id. Postgres answers from `streams`, which only a higher position replaces (a change sent
-  again after a consumer deleted its row is stored again, and leaves it: `PostgresSinkTests`). The model's destination answers with the newest change
+  dropped as that one's duplicate, or stored under its id. The spool (`AckOn=Spooled`) answers with the last change of a stream it spooled and did not
+  deliver yet: it drops one it already holds among its last 1,000,000 messages (`DedupeWindowMessages`), so the same holds for it with `Deduplicate`
+  off, or after that many. Postgres answers from `streams`, which only a higher position replaces (a change sent again after a consumer deleted its row
+  is stored again, and leaves it: `PostgresSinkTests`). The model's destination answers with the newest change
   it holds (found with the model, when it answered with the last one it stored: present before this work, too;
   `An_older_change_stored_last_does_not_hide_newer_ones_from_the_comparison`).
 * A snapshot put back with the memory of the machine (a VM snapshot with memory): SQL Server does not start again, so a run that outlives it is not

@@ -111,8 +111,8 @@ public interface ISink : IAsyncDisposable
     /// that way, and so is a destination that went back further than the safe position. A stream that is not in the answer: the destination cannot tell
     /// (the default, so that a sink without it keeps working; also when the answer would be ambiguous, e.g. two databases whose changes go to the same
     /// place). <b>Newest</b> is the newest change of the identity it holds (the highest position): a destination that stores messages in the order they
-    /// were sent and drops one it already holds has it last (Postgres; JetStream only while a change sent again is inside its duplicate window: after
-    /// that it is stored again, after newer ones, design.md "Not covered"). What a destination holds after it went back must be a prefix of what it had
+    /// were sent and drops one it already holds has it last (Postgres; the spool within its de-duplication window; JetStream only while a change sent
+    /// again is inside its duplicate window: after that it is stored again, after newer ones, design.md "Not covered"). What a destination holds after it went back must be a prefix of what it had
     /// stored (it loses a tail, never a message in the middle). A destination that gives receipts gives the change's
     /// (<see cref="HeldChange.Receipt"/>): the position written back after a loss keeps it, so a destination that goes back further before anything new was
     /// acknowledged is noticed, too.
