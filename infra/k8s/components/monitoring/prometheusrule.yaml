@@ -113,6 +113,16 @@ spec:
             summary: "logminer {{ $labels.namespace }}{{ $labels.logminer_server }}: changes reach the destination {{ $value | humanizeDuration }} after their commit"
             runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerpublishlag
 
+        - alert: LogMinerStreamStalled
+          # what the publish lag cannot show (it is of acknowledged batches): a read and publish that does not come back. NATS JetStream breaks a
+          # connection whose acknowledgements stop after AckTimeoutSeconds (the sink alert then fires); this is for the rest
+          expr: max by (namespace, logminer_server) (logminer_stream_wait_max_seconds and on (job, instance) logminer_active == 1) > 300
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "logminer {{ $labels.namespace }}{{ $labels.logminer_server }}: a database's read and publish has not come back for {{ $value | humanizeDuration }} (the destination or the server does not answer)"
+            runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerstreamstalled
+
         - alert: LogMinerDoorbellPolling
           expr: max by (namespace, logminer_server) (logminer_doorbell_pushing and on (job, instance) logminer_active == 1) == 0
           for: 15m

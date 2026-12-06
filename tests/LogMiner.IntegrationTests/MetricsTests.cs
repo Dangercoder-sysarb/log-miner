@@ -41,7 +41,7 @@ public sealed class MetricsTests
 
     /// <summary>The SQL Server source's metrics of a run, by its own code: the engine's numbers.</summary>
     private static List<SourceMetric> SqlServerMetrics() =>
-        SqlServerSource.EngineMetrics(new SqlServerSource.EngineNumbers(1, 1, 0, false, true, 42, 3, 9, TimeSpan.FromSeconds(12.5), T.AddHours(-1)));
+        SqlServerSource.EngineMetrics(new SqlServerSource.EngineNumbers(1, 1, 0, false, true, 42, 3, 9, TimeSpan.FromSeconds(12.5), T.AddHours(-1), TimeSpan.FromSeconds(4.5)));
 
     /// <summary>The SQL Server source's numbers of no run (its provider's): the log.</summary>
     private static List<SourceMetric> LogMetrics() => SqlServerSource.LogMetrics(Log());
@@ -135,6 +135,9 @@ public sealed class MetricsTests
         # HELP logminer_lease_acquired_timestamp_seconds when this instance acquired the lease
         # TYPE logminer_lease_acquired_timestamp_seconds gauge
         logminer_lease_acquired_timestamp_seconds 1796548500.25
+        # HELP logminer_stream_wait_max_seconds the longest a database's read and publish has not come back: a destination or a server that does not answer (0: none under way)
+        # TYPE logminer_stream_wait_max_seconds gauge
+        logminer_stream_wait_max_seconds 4.5
         # HELP logminer_log_replication_held_bytes active log of the included databases whose log waits on REPLICATION, together (the bookmark makes that the usual reason; the size tells)
         # TYPE logminer_log_replication_held_bytes gauge
         logminer_log_replication_held_bytes 101187584
@@ -345,7 +348,8 @@ public sealed class MetricsTests
             ("logminer_log_replication_held_max_bytes", "gauge", "By"), ("logminer_log_wait_databases", "gauge", "{database}"), ("logminer_log_used_max_ratio", "gauge", "1"),
             ("logminer_log_backup_age_max_seconds", "gauge", "s"), ("logminer_log_held_over_limit_max_seconds", "gauge", "s"), ("logminer_log_held_over_limit_databases", "gauge", "{database}"),
             ("logminer_release_lag_max_seconds", "gauge", "s"),
-            ("logminer_lease_acquired_timestamp_seconds", "gauge", "s"), ("logminer_runs_failed_total", "counter", "{run}"), ("logminer_publish_lag_max_seconds", "gauge", "s"),
+            ("logminer_lease_acquired_timestamp_seconds", "gauge", "s"), ("logminer_stream_wait_max_seconds", "gauge", "s"),
+            ("logminer_runs_failed_total", "counter", "{run}"), ("logminer_publish_lag_max_seconds", "gauge", "s"),
             ("logminer_publish_lag_seconds", "histogram", "s"),
         };
         static string Kind(Instrument i) => i switch { ObservableCounter<double> => "counter", ObservableGauge<double> => "gauge", Histogram<double> => "histogram", _ => i.GetType().Name };

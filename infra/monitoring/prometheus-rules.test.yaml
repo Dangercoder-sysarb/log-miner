@@ -256,6 +256,26 @@ tests:
               summary: "logminer logminer-sql01: at every sample of the last hour, 1 or more database(s) held more than MaxHeldLogMb of log by REPLICATION"
               runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerlogheldtoolong
 
+  # a database's read and publish has not come back for minutes (a destination that never acknowledges, which the publish lag cannot show: it is of
+  # acknowledged batches); the standby's leftover value does not count
+  - interval: 1m
+    input_series:
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="a"}', values: '1x30' }
+      - { series: 'logminer_stream_wait_max_seconds{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0x5 0+60x25' }
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="b"}', values: '0x30' }
+      - { series: 'logminer_stream_wait_max_seconds{namespace="logminer-sql01", job="logminer", instance="b"}', values: '5000x30' }
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogMinerStreamStalled
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: LogMinerStreamStalled
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "logminer logminer-sql01: a database's read and publish has not come back for 14m 0s (the destination or the server does not answer)"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerstreamstalled
+
   # the log is not sampled any more while an instance captures (the statement fails or does not come back): its series go, and with them every alert on
   # the log. That is an alert of its own
   - interval: 1m

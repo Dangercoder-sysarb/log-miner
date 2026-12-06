@@ -318,7 +318,7 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
                 HeartbeatStale: beats > TimeSpan.Zero && now - (c.LastHeartbeatAt ?? c.Started) > 3 * beats, PublishLag: c.PublishLag, PublishLagAt: c.PublishLagAt)).ToArray();
             var numbers = new EngineNumbers(engine.NotOpened.Count, captures.Count(c => c.UntrackedTables.Count > 0), engine.ForeignReleases.Count, engine.AuditProblem is not null,
                 s.Signal.Push ? signal is { Pushing: true } : null, signal?.Pushed, signal?.FoundByAudit, engine.BellRetries, settings.ReleaseLog ? LongestReleaseWait(captures)?.Lag ?? TimeSpan.Zero : null,
-                _leaseAcquired);
+                _leaseAcquired, engine.LongestPump?.Since ?? TimeSpan.Zero);
             var metrics = EngineMetrics(numbers);
             // with spooled acknowledgements there are no heartbeat messages, but the action query runs all the same
             var actions = settings.Heartbeat.IntervalSeconds > 0 && !string.IsNullOrWhiteSpace(settings.Heartbeat.ActionQuery);
@@ -348,8 +348,9 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
 
     /// <summary>The engine's numbers /metrics shows, at one reading.</summary>
     /// <param name="Pushing">SQL Server pushes log flushes; null: push is off by setting (Signal:Push=false), so it never will.</param>
+    /// <param name="StreamWait">The longest a database's read and publish has been under way (null: not known).</param>
     internal sealed record EngineNumbers(int NotOpened, int Untracked, int ForeignReleases, bool ReleaseBlocked, bool? Pushing, long? Pushed, long? FoundByAudit, long EarlyReads,
-                                         TimeSpan? ReleaseLag, DateTimeOffset? LeaseAcquired);
+                                         TimeSpan? ReleaseLag, DateTimeOffset? LeaseAcquired, TimeSpan? StreamWait = null);
 
     /// <summary>The engine's metrics, as /metrics names them, while it captures.</summary>
     internal static List<SourceMetric> EngineMetrics(EngineNumbers e)
@@ -369,6 +370,10 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
                 lag.TotalSeconds, Unit: "s"));
         if (e.LeaseAcquired is { } acquired)
             metrics.Add(new("lease_acquired_timestamp_seconds", MetricType.Gauge, "when this instance acquired the lease", acquired.ToUnixTimeMilliseconds() / 1000.0, Unit: "s"));
+        // what the publish lag cannot show, being of acknowledged batches: a destination that never acknowledges, a read that does not come back
+        if (e.StreamWait is { } wait)
+            metrics.Add(new("stream_wait_max_seconds", MetricType.Gauge, "the longest a database's read and publish has not come back: a destination or a server that does not answer (0: none under way)",
+                wait.TotalSeconds, Unit: "s"));
         return metrics;
     }
 
