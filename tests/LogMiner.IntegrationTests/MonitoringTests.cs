@@ -165,6 +165,26 @@ public sealed class MonitoringTests(ITestOutputHelper output)
         Assert.Equal(0, Metric(final, "logminer_active"));
     }
 
+    /// <summary>
+    /// Push switched off by setting (Signal:Push=false: no ALTER ANY EVENT SESSION granted, or polling on purpose): the instance never pushes, so a gauge of 0
+    /// would only keep LogMinerDoorbellPolling firing for as long as it runs. It is not reported then; with push on, 0 still says that push does not work.
+    /// </summary>
+    [Fact]
+    public async Task Without_push_by_setting_the_doorbell_gauge_is_not_reported()
+    {
+        await using var rig = new ServiceRig(ThrowawayLab.RequireNats(), "dp");
+        var port = ServiceRig.FreePort();
+        await rig.CreateStateAsync();
+        var db = await rig.CreateDatabaseAsync(Scenario.Ddl, "t", "tick");
+        rig.StartNats();
+        rig.StartService(("HealthPort", port.ToString(CultureInfo.InvariantCulture)), ("HealthAddress", "127.0.0.1"), ("Signal__Push", "false"));
+        await Scenario.InsertAsync(db, 1);
+        await rig.UntilStoredAsync(m => Scenario.Has(m, db, 1), "the first row");
+        var metrics = await UntilMetricsAsync(rig, port, m => Metric(m, "logminer_active") == 1 && Metric(m, "logminer_databases") == 1, "the active instance");
+        output.WriteLine($"doorbell lines: {string.Join(" | ", metrics.Split('\n').Where(l => l.StartsWith("logminer_doorbell", StringComparison.Ordinal)))}");
+        Assert.Null(Metric(metrics, "logminer_doorbell_pushing"));
+    }
+
     private static string Reasons(string metrics) => string.Join(", ", new[] { "replication", "log_backup", "active_transaction", "other", "nothing" }
         .Select(r => $"{r} {Metric(metrics, "logminer_log_wait_databases", $"{{reason=\"{r}\"}}")}"));
 

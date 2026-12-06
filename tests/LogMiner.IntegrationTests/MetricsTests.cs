@@ -400,6 +400,17 @@ public sealed class MetricsTests
             """), metrics.Prometheus(), StringComparison.Ordinal);
     }
 
+    /// <summary>Push off by setting (Signal:Push=false): no doorbell_pushing, which would stand at 0 and keep the polling alert firing. With push on, 0 says
+    /// that it does not work.</summary>
+    [Fact]
+    public void Without_push_by_setting_there_is_no_doorbell_gauge()
+    {
+        var off = SqlServerSource.EngineMetrics(new SqlServerSource.EngineNumbers(0, 0, 0, false, null, 0, 0, 0, null, null));
+        Assert.DoesNotContain(off, m => m.Name == "doorbell_pushing");
+        var failing = SqlServerSource.EngineMetrics(new SqlServerSource.EngineNumbers(0, 0, 0, false, false, 0, 0, 0, null, null));
+        Assert.Equal(0, Assert.Single(failing, m => m.Name == "doorbell_pushing").Value);
+    }
+
     /// <summary>A database that published nothing yet: the time of the newest event is 0, as for heartbeats (it used to be 0001-01-01, -62135596800).</summary>
     [Fact]
     public void Nothing_published_yet_is_time_zero()

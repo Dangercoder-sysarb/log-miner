@@ -293,13 +293,13 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
             var (engine, signal) = (_engine, _signal);
             if (engine is null) return SourceStatus.None; // (what the log looks like meanwhile, the provider says: SqlServerSourceProvider.Metrics)
             var captures = engine.Captures;
-            var (beats, now) = (_heartbeats, DateTimeOffset.UtcNow);
+            var (beats, now, s) = (_heartbeats, DateTimeOffset.UtcNow, settings);
             var streams = captures.Select(c => new StreamStatus(c.Name, c.State switch { CaptureState.Running => StreamState.Running, CaptureState.Faulted => StreamState.Faulted, _ => StreamState.Idle },
                 c.Fault, c.State == CaptureState.Faulted ? c.RetryAt : null, c.EventsPublished, c.LastPublishedAt == default ? null : c.LastPublishedAt, c.Gaps, c.OpenTransactions,
                 c.HeartbeatsSent, c.HeartbeatFailures, c.LastHeartbeatAt, c.HeartbeatError, c.HeartbeatErrorAt,
                 HeartbeatStale: beats > TimeSpan.Zero && now - (c.LastHeartbeatAt ?? c.Started) > 3 * beats, PublishLag: c.PublishLag, PublishLagAt: c.PublishLagAt)).ToArray();
             var numbers = new EngineNumbers(engine.NotOpened.Count, captures.Count(c => c.UntrackedTables.Count > 0), engine.ForeignReleases.Count, engine.AuditProblem is not null,
-                signal is { Pushing: true }, signal?.Pushed, signal?.FoundByAudit, engine.BellRetries, settings.ReleaseLog ? LongestReleaseWait(captures)?.Lag ?? TimeSpan.Zero : null,
+                s.Signal.Push ? signal is { Pushing: true } : null, signal?.Pushed, signal?.FoundByAudit, engine.BellRetries, settings.ReleaseLog ? LongestReleaseWait(captures)?.Lag ?? TimeSpan.Zero : null,
                 _leaseAcquired);
             var metrics = EngineMetrics(numbers);
             // with spooled acknowledgements there are no heartbeat messages, but the action query runs all the same
@@ -329,7 +329,8 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
     }
 
     /// <summary>The engine's numbers /metrics shows, at one reading.</summary>
-    internal sealed record EngineNumbers(int NotOpened, int Untracked, int ForeignReleases, bool ReleaseBlocked, bool Pushing, long? Pushed, long? FoundByAudit, long EarlyReads,
+    /// <param name="Pushing">SQL Server pushes log flushes; null: push is off by setting (Signal:Push=false), so it never will.</param>
+    internal sealed record EngineNumbers(int NotOpened, int Untracked, int ForeignReleases, bool ReleaseBlocked, bool? Pushing, long? Pushed, long? FoundByAudit, long EarlyReads,
                                          TimeSpan? ReleaseLag, DateTimeOffset? LeaseAcquired);
 
     /// <summary>The engine's metrics, as /metrics names them, while it captures.</summary>
@@ -340,7 +341,8 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
         metrics.Add(new("databases_with_untracked_tables", MetricType.Gauge, "captured databases with tables that are not CDC-enabled", e.Untracked, MetricPlace.Streams, "{database}"));
         metrics.Add(new("foreign_releases", MetricType.Gauge, "databases whose log somebody else releases", e.ForeignReleases, MetricPlace.Publishing, "{database}"));
         metrics.Add(new("release_blocked", MetricType.Gauge, "1 while no log is released because the destination does not have what it acknowledged", e.ReleaseBlocked ? 1 : 0, MetricPlace.Publishing));
-        metrics.Add(new("doorbell_pushing", MetricType.Gauge, "1 while SQL Server pushes log flushes (0: polling, higher latency)", e.Pushing ? 1 : 0));
+        // not with push off by setting: polling is what was asked for there, and a standing 0 would only keep the polling alert firing
+        if (e.Pushing is { } pushing) metrics.Add(new("doorbell_pushing", MetricType.Gauge, "1 while SQL Server pushes log flushes (0: polling, higher latency)", pushing ? 1 : 0));
         if (e.Pushed is { } pushed) metrics.Add(new("doorbell_flushes_total", MetricType.Counter, "pushed log flushes", pushed, Unit: "{flush}"));
         if (e.FoundByAudit is { } found) metrics.Add(new("doorbell_found_by_audit_total", MetricType.Counter, "log writes the audit found before the push", found, Unit: "{write}"));
         metrics.Add(new("early_reads_total", MetricType.Counter, "reads repeated because a pushed block was not on disk yet", e.EarlyReads, Unit: "{read}"));
