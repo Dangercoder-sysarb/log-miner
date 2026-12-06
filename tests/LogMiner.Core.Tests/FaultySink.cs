@@ -85,13 +85,16 @@ public sealed class FaultySink : ISink
             }));
     }
 
-    /// <summary>The newest change it holds of each database: never a heartbeat, never a row or marker of a load (they have no position).</summary>
+    /// <summary>The newest change it holds of each database, with its receipt: never a heartbeat, never a row or marker of a load (they have no
+    /// position).</summary>
     public ValueTask<IReadOnlyDictionary<string, HeldChange?>> NewestChangesAsync(IReadOnlyDictionary<string, string> streams, CancellationToken ct)
     {
         lock (_gate)
             return ValueTask.FromResult<IReadOnlyDictionary<string, HeldChange?>>(streams.Keys.ToDictionary(db => db, db =>
-                _stored.LastOrDefault(m => m.Kind == SinkMessageKind.Change && m.Position is not null && m.Database == db) is { } newest
-                    ? new HeldChange(newest.MessageId, newest.Headers, newest.Payload, newest.Position) : null));
+            {
+                var i = _stored.FindLastIndex(m => m.Kind == SinkMessageKind.Change && m.Position is not null && m.Database == db);
+                return i < 0 ? null : new HeldChange(_stored[i].MessageId, _stored[i].Headers, _stored[i].Payload, _stored[i].Position, $"{i + 1}|{_stored[i].MessageId}");
+            }));
     }
 
     /// <summary>Called with every change that is handed over (not heartbeats), on the sender's thread, before anything happens to it.</summary>

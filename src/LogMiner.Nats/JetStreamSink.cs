@@ -203,7 +203,7 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
         if (await MessageAsync(stream, new StreamMsgGetRequest { LastBySubj = filter }, ct) is not { } newest) return (true, null);
         var (headers, kind) = Read(newest, db);
         if (kind == Kind.Other) return (false, null);
-        if (kind == Kind.Change) return (true, Held(newest, headers));
+        if (kind == Kind.Change) return (true, Held(stream, newest, headers));
         // the newest message of the database is a load's: the newest change is before it
         var end = newest.Seq;
         var first = Math.Max(1, stream.Info.State.FirstSeq);
@@ -232,7 +232,7 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
                 if (got == 0) reached = true; // the window's end went away meanwhile
             }
             if (last is { } at)
-                return await MessageAsync(stream, new StreamMsgGetRequest { Seq = at }, ct) is { } change ? (true, Held(change, Read(change, db).Headers)) : (false, null);
+                return await MessageAsync(stream, new StreamMsgGetRequest { Seq = at }, ct) is { } change ? (true, Held(stream, change, Read(change, db).Headers)) : (false, null);
             end = from;
         }
         return (true, null); // of the database there are rows and markers of loads only
@@ -255,8 +255,13 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
         return (headers, Get("lm-db") != db ? Kind.Other : Get("lm-op") is "c" or "u" or "d" ? Kind.Change : Kind.Load);
     }
 
-    private static HeldChange Held(StoredMessage m, List<KeyValuePair<string, string>> headers) =>
-        new(headers.FirstOrDefault(h => h.Key == "Nats-Msg-Id").Value ?? "", headers, m.Data.ToArray());
+    /// <summary>With the receipt <see cref="ReceiptOf"/> would give for it.</summary>
+    private static HeldChange Held(INatsJSStream stream, StoredMessage m, List<KeyValuePair<string, string>> headers)
+    {
+        var id = headers.FirstOrDefault(h => h.Key == "Nats-Msg-Id").Value ?? "";
+        return new(id, headers, m.Data.ToArray(), Receipt: string.Join('|', "js", Uri.EscapeDataString(stream.Info.Config.Name!),
+            stream.Info.Created.UtcTicks.ToString(System.Globalization.CultureInfo.InvariantCulture), m.Seq.ToString(System.Globalization.CultureInfo.InvariantCulture), id));
+    }
 
     private static async Task<StoredMessage?> MessageAsync(INatsJSStream stream, StreamMsgGetRequest request, CancellationToken ct)
     {

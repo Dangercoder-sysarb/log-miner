@@ -109,7 +109,8 @@ public interface ISink : IAsyncDisposable
     /// source that went back without anything in it saying so (a whole-server restore gives the same positions and ids to other changes) is told apart
     /// that way, and so is a destination that went back further than the safe position. A stream mapped to null: the destination holds no change of it.
     /// A stream that is not in the answer: it cannot tell (the default, so that a sink without it keeps working; also when the answer would be ambiguous,
-    /// e.g. two streams whose changes go to the same place).
+    /// e.g. two streams whose changes go to the same place). A destination that gives receipts gives the change's (<see cref="HeldChange.Receipt"/>): the
+    /// position written back after a loss keeps it, so a destination that goes back further before anything new was acknowledged is noticed, too.
     /// </summary>
     /// <param name="streams">The streams (<see cref="SinkMessage.Database"/>), each with where its changes go: <see cref="SinkMessage.Destination"/> with the
     /// parts that differ between its messages as <c>*</c> (for JetStream a subject filter).</param>
@@ -126,7 +127,10 @@ public interface ISink : IAsyncDisposable
 /// <param name="Headers">Its <see cref="SinkMessage.Headers"/>.</param>
 /// <param name="Payload">Its <see cref="SinkMessage.Payload"/>.</param>
 /// <param name="Position">Its <see cref="SinkMessage.Position"/>, when the destination keeps it.</param>
-public sealed record HeldChange(string MessageId, IReadOnlyList<KeyValuePair<string, string>> Headers, ReadOnlyMemory<byte> Payload, StreamPosition? Position = null);
+/// <param name="Receipt">What <see cref="ISink.ReceiptOf"/> would give for it, had it been the newest message acknowledged of its stream, when the destination
+/// gives receipts: a position that goes back to it keeps it, so that the next start asks again whether the destination still has it.</param>
+public sealed record HeldChange(string MessageId, IReadOnlyList<KeyValuePair<string, string>> Headers, ReadOnlyMemory<byte> Payload, StreamPosition? Position = null,
+                                string? Receipt = null);
 
 public enum ReceiptState
 {

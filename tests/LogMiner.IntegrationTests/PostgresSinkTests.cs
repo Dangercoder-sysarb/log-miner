@@ -656,9 +656,17 @@ public sealed class PostgresSinkTests(ITestOutputHelper output) : IAsyncLifetime
         Assert.False(held.ContainsKey("quiet"), "of quiet it holds a row of a load only: whether a consumer deleted its changes cannot be told");
         Assert.True(held.ContainsKey("none") && held["none"] is null, "of none it holds nothing");
         Assert.False(held.ContainsKey("gone"), "the receipt of gone is there, its rows were deleted: it cannot tell");
+        // each with the receipt ReceiptOf would give for it (x1 is the newest message acknowledged of other), which the destination has
+        Assert.Equal(sink.ReceiptOf("other"), held["other"]!.Receipt);
+        var a3 = held["db"]!.Receipt!;
+        Assert.Equal(ReceiptState.Present, (await sink.VerifyAsync(new Dictionary<string, string> { ["db"] = a3 }, CancellationToken.None))["db"]);
         await RestoreAsync(_schema, backup);
-        held = await (await StartedAsync()).NewestChangesAsync(ask, CancellationToken.None);
+        var restored = await StartedAsync();
+        held = await restored.NewestChangesAsync(ask, CancellationToken.None);
         Assert.Equal(("a2", "x1"), (held["db"]!.MessageId, held["other"]!.MessageId));
+        // the receipt of a3, kept with a position that went back to it, says that it went back again; that of a2 that it has it
+        Assert.Equal(ReceiptState.Lost, (await restored.VerifyAsync(new Dictionary<string, string> { ["db"] = a3 }, CancellationToken.None))["db"]);
+        Assert.Equal(ReceiptState.Present, (await restored.VerifyAsync(new Dictionary<string, string> { ["db"] = held["db"]!.Receipt! }, CancellationToken.None))["db"]);
     }
 
     /// <summary>

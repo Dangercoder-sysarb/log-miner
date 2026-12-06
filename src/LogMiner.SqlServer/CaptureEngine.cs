@@ -709,8 +709,10 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
             if (earlier is not null)
             {
                 var safe = cp.Safe is { } s && earlier.LastCommitLsn == s.CommitLsn && earlier.RestartLsn == (s.Held ? s.CommitLsn : s.RestartLsn);
+                var stays = earlier.LastCommitLsn == cp.LastCommitLsn && earlier.RestartLsn == cp.RestartLsn;
                 _log.LogCritical("{Database}: {Sink} does not have what it acknowledged; publishing again from {Back}{How} (the position was {Position})", name, sink.Name, earlier.LastCommitLsn,
-                    safe ? ", the safe position" : $", the transaction of the newest change it still has (it lost more than what was published since the safe position {cp.Safe?.CommitLsn.ToString() ?? "(none)"}), read again from {earlier.RestartLsn}", cp.LastCommitLsn);
+                    safe ? ", the safe position" : stays ? ", the position: it still holds every change up to it (its newest change of the stream is newer)"
+                    : $", the transaction of the newest change it still has (it lost more than what was published since the safe position {cp.Safe?.CommitLsn.ToString() ?? "(none)"}), read again from {earlier.RestartLsn}", cp.LastCommitLsn);
                 positions[name] = earlier;
                 back.Add(earlier);
             }

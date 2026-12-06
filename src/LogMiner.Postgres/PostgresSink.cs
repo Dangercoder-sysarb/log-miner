@@ -582,10 +582,10 @@ public sealed class PostgresSink : ISink
             {
                 new NpgsqlBatchCommand($"SELECT (SELECT id FROM {_destination})"),
                 new NpgsqlBatchCommand($"""
-                    SELECT a.database, r.seq IS NOT NULL, e.message_id, e.position, e.headers::text, e.payload
+                    SELECT a.database, r.seq IS NOT NULL, e.message_id, e.position, e.headers::text, e.payload, e.seq
                     FROM unnest($1::text[]) AS a(database)
                     LEFT JOIN {_receipts} r ON r.database = a.database
-                    LEFT JOIN LATERAL (SELECT message_id, position, headers, payload FROM {_events} x
+                    LEFT JOIN LATERAL (SELECT message_id, position, headers, payload, seq FROM {_events} x
                                        WHERE x.seq <= r.seq AND x.database = a.database AND x.position IS NOT NULL ORDER BY x.seq DESC LIMIT 1) e ON true
                     """) { Parameters = { Array(byText.Keys.ToArray(), NpgsqlDbType.Text) } },
             },
@@ -606,7 +606,9 @@ public sealed class PostgresSink : ISink
                 if (!r.IsDBNull(4))
                     using (var doc = JsonDocument.Parse(r.GetString(4)))
                         foreach (var p in doc.RootElement.EnumerateObject()) headers.Add(new(p.Name, p.Value.ValueKind == JsonValueKind.String ? p.Value.GetString()! : p.Value.GetRawText()));
-                held = new HeldChange(r.GetString(2), headers, r.GetFieldValue<byte[]>(5), StreamPosition.FromBytes(r.GetFieldValue<byte[]>(3)));
+                // with the receipt ReceiptOf would give for it
+                held = new HeldChange(r.GetString(2), headers, r.GetFieldValue<byte[]>(5), StreamPosition.FromBytes(r.GetFieldValue<byte[]>(3)),
+                    string.Join('|', "pg", current.ToString("D"), r.GetInt64(6).ToString(CultureInfo.InvariantCulture), r.GetString(2)));
             }
             foreach (var asked in byText[r.GetString(0)]) answers[asked] = held;
         }

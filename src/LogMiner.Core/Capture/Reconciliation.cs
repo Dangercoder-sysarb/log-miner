@@ -210,8 +210,11 @@ public static class Reconciliation
     /// Where a stream goes on when the destination does not have what it acknowledged (its receipt is lost): back to the safe position, which the source
     /// still holds, or further back when the newest change the destination still holds of the stream is not newer than that (it went back further: restored
     /// from an older backup). Then to that change's transaction, read again from its beginning as neither acknowledged nor held: its tail may be what was lost.
-    /// What the log no longer reaches back to is then a gap, recorded where reading is refused. Null: from where the log begins now, with a gap (there is no
-    /// safe position and the destination cannot tell, or it holds no change of the stream any more).
+    /// What the log no longer reaches back to is then a gap, recorded where reading is refused. What a destination holds is a prefix of what it was sent, so
+    /// it holds every change up to its newest: without a safe position, a newest change beyond the position says that the position still stands. Whatever
+    /// is written back keeps the receipt of that change (<see cref="HeldChange.Receipt"/>), so that the next start asks again: the destination may go back
+    /// further before anything new is acknowledged (restored once more, from an older backup still). Null: from where the log begins now, with a gap (there
+    /// is no safe position and the destination cannot tell, or it holds no change of the stream any more).
     /// </summary>
     /// <param name="position">The stored position.</param>
     /// <param name="told">Whether the destination told what it holds (<see cref="ISink.NewestChangesAsync"/>).</param>
@@ -223,12 +226,13 @@ public static class Reconciliation
         if (newest is null) return null;
         if (ChangeFacts.Of(newest.Payload) is not { } f) return position.Rewound(); // not the envelope this source writes: as if it could not tell
         if (f.Incarnation != ChangeEvent.IncarnationId(position.Incarnation)) return null; // its newest change is another stream's: none of this one is left
-        // never later than where it would go back anyway: what survived beyond that is no measure of what was lost before it
-        if (f.CommitLsn > (position.Safe?.CommitLsn ?? position.LastCommitLsn) || f.BeginLsn.IsZero || f.CommitLsn.Slot == 0) return position.Rewound();
+        // newer than where it would go back anyway (without a safe position: the position, all of which it then holds): that is where it goes on
+        if (f.CommitLsn > (position.Safe?.CommitLsn ?? position.LastCommitLsn)) return (position.Rewound() ?? position) with { Receipt = newest.Receipt };
+        if (f.BeginLsn.IsZero || f.CommitLsn.Slot == 0) return position.Rewound(); // its transaction cannot be found: as if it could not tell
         return position with
         {
             RestartLsn = f.BeginLsn, LastCommitLsn = new Lsn(f.CommitLsn.Vlf, f.CommitLsn.Block, (ushort)(f.CommitLsn.Slot - 1)), LastBeginLsn = default,
-            Held = false, Settled = false, Receipt = null, Safe = null,
+            Held = false, Settled = false, Receipt = newest.Receipt, Safe = null,
         };
     }
 }

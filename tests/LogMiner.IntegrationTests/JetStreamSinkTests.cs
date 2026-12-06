@@ -780,7 +780,8 @@ public sealed class JetStreamSinkTests : IDisposable
 
     /// <summary>
     /// The newest change of each database the stream holds: across its tables, past its heartbeats (a subject of another number of parts), past rows and
-    /// markers of loads (looked for further back than the first two windows: 5,000 rows), and none for a database of which it holds no change.
+    /// markers of loads (looked for further back than the first two windows: 5,000 rows), and none for a database of which it holds no change. Each with
+    /// the receipt ReceiptOf would give for it, which the stream has.
     /// </summary>
     [Fact]
     public async Task The_newest_change_of_each_database_is_found()
@@ -799,6 +800,9 @@ public sealed class JetStreamSinkTests : IDisposable
         Assert.Equal("b2", held["b"]!.MessageId);
         Assert.True(held.ContainsKey("c") && held["c"] is null, "of c the stream holds a row of a load only");
         Assert.True(held.ContainsKey("d") && held["d"] is null, "of d it holds nothing");
+        Assert.Equal(sink.ReceiptOf("b"), held["b"]!.Receipt); // b2 is the newest message acknowledged of b
+        var states = await sink.VerifyAsync(new Dictionary<string, string> { ["a"] = held["a"]!.Receipt!, ["b"] = held["b"]!.Receipt! }, CancellationToken.None);
+        Assert.Equal((ReceiptState.Present, ReceiptState.Present), (states["a"], states["b"]));
     }
 
     /// <summary>Two databases whose names come to the same subject (<c>x.y</c> and <c>x_y</c>): a message says whose it is (lm-db), so the newest one is

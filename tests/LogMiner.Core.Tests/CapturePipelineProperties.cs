@@ -145,6 +145,18 @@ public class CapturePipelineProperties
         Assert.Equal(1, m.Gaps);
     }
 
+    /// <summary>The destination is restored from a backup older than the safe position, and before anything new was acknowledged from an older one still
+    /// (found with the model: the position written back after the first had no receipt, so the second was not noticed, and what it lost was not published
+    /// again): the position keeps the receipt of the newest change the destination still had, and the second is noticed, too.</summary>
+    [Fact]
+    public void A_destination_restored_twice_before_anything_new_was_acknowledged_loses_nothing()
+    {
+        using var m = new PipelineMachine(useSpool: false, preexistingRows: 0, maxRows: 40, delayed: true);
+        m.LostMoreThanTheSafeWindowTwice();
+        m.Settle();
+        Assert.Equal(0, m.Gaps);
+    }
+
     [Fact]
     public void What_is_gone_from_the_block_of_the_position_is_reported()
     {
@@ -1103,7 +1115,8 @@ public class CapturePipelineProperties
                 var held = Sync(() => _remote.NewestChangesAsync(new Dictionary<string, string> { ["db"] = _encoder.DestinationsOf("db") }, CancellationToken.None).AsTask());
                 if (Reconciliation.AfterLoss(position, held.TryGetValue("db", out var newest), newest) is { } earlier)
                 {
-                    if (earlier.Held || earlier.LastCommitLsn == position.Safe?.CommitLsn)
+                    if (earlier.LastCommitLsn == position.LastCommitLsn && earlier.RestartLsn == position.RestartLsn) Cover("position-stands");
+                    else if (earlier.Held || earlier.LastCommitLsn == position.Safe?.CommitLsn)
                     {
                         Cover("rewound-to-safe");
                         // what it goes back to is still held by SQL Server, unless somebody else released it
@@ -1554,6 +1567,25 @@ public class CapturePipelineProperties
             Assert.True(_db.ReleasedThrough >= _db.Expected[2].CommitLsn && safe > _db.Expected[2].CommitLsn, $"released through {_db.ReleasedThrough}, safe {safe}"); // the premise
             if (truncated) { _db.UntrackedTransaction(); _db.Truncate(); Assert.True(_db.Oldest > _db.BeginOf(_db.Expected[1].CommitLsn), $"the log begins at {_db.Oldest}"); }
             Assert.Equal(4, _remote.LoseBeyondSync(4));
+            _powerFailures++;
+            _capture = NewCapture();
+        }
+
+        /// <summary>The same, the backup keeping four of the six changes; and before anything new is acknowledged, the destination is restored from an older
+        /// backup still, which keeps two.</summary>
+        public void LostMoreThanTheSafeWindowTwice()
+        {
+            for (var i = 0; i < 6; i++)
+            {
+                _db.CommitNewInsert();
+                PumpOnce();
+                for (var look = 0; look < 2; look++) { _remote.Sync(); _now += Interval; Flush(); }
+            }
+            Assert.Equal(2, _remote.LoseBeyondSync(2));
+            _powerFailures++;
+            _capture = NewCapture();
+            Assert.NotNull(_store.Last!.Receipt); // of the newest change it still has: shown to it again at the next start
+            Assert.Equal(2, _remote.LoseBeyondSync(2));
             _powerFailures++;
             _capture = NewCapture();
         }
