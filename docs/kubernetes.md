@@ -314,7 +314,7 @@ heartbeat: see the table below.
 
 | Variable | Default | |
 |---|---|---|
-| `LogMiner__Signal__Push` | `true` | SQL Server pushes log flushes through an extended-event session (needs `ALTER ANY EVENT SESSION`); otherwise it polls |
+| `LogMiner__Signal__Push` | `true` | SQL Server pushes log flushes through an extended-event session (needs `ALTER ANY EVENT SESSION`); otherwise it polls (and `logminer_doorbell_pushing` is not reported) |
 | `LogMiner__Signal__EventSession` | `logminer_doorbell_<ServerName>` | |
 | `LogMiner__Signal__DispatchIntervalMs` | 4 | |
 | `LogMiner__Signal__AuditIntervalMs` | 1000 | |
@@ -348,7 +348,7 @@ Off unless an endpoint is set; then the same metrics as `/metrics`, under the sa
 | `OTEL_EXPORTER_OTLP_HEADERS` | | e.g. an API key (**secret**: put it in `secret.env`) |
 | `OTEL_METRIC_EXPORT_INTERVAL` | 60000 | milliseconds |
 | `OTEL_SERVICE_NAME` | `logminer` | |
-| `OTEL_RESOURCE_ATTRIBUTES` | | more resource attributes; the service adds `logminer.server` (`ServerName`) and `service.instance.id` (the pod's name) |
+| `OTEL_RESOURCE_ATTRIBUTES` | | more resource attributes; the service adds `logminer.server` (`ServerName`) and `service.instance.id` (the pod's name), and this wins over both |
 
 ## When something is wrong
 
@@ -367,7 +367,8 @@ Off unless an endpoint is set; then the same metrics as `/metrics`, under the sa
 | `self-test FAILED` with anything else, exit code 4 | this SQL Server build changed something logminer relies on. It does not capture, and the log is kept. Open an issue with the log |
 | `logminer-verify` does not end | its NATS user may not create or delete a consumer: the read permissions in [3. Prepare NATS](#3-prepare-nats) |
 | `logminer-verify`: `RESULT: nothing to verify` although the stream has messages | its NATS user may not fetch (`$JS.API.CONSUMER.MSG.NEXT...`). The exit code is still 0 |
-| `NO LOG IS RELEASED` | the stream does not hold what it acknowledged; see [the README](../README.md#missing-changes-are-never-silent) |
+| `THE LOG OF <n> DATABASE(S) IS NOT RELEASED` | the stream does not hold what it acknowledged for them; see [the README](../README.md#missing-changes-are-never-silent) |
+| `the OTLP export failed ...` | the collector at the address of the line `metrics over OTLP ... to ...` is not there, or the path is wrong (Prometheus' receiver: `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://<prometheus>:9090/api/v1/otlp/v1/metrics`). Capturing goes on |
 | `heartbeats: the stream LOGMINER does not allow roll-ups, so it keeps every heartbeat ...` | a stream that was there before: `nats stream edit LOGMINER --allow-rollup` (natscli 0.5.2), and it keeps the newest of each database; one with `deny_purge` cannot, its MaxAge decides |
 | `health: N database(s) have sent no heartbeat for ...` | their streams are stuck, faulted (`faulted:` lines) or behind; or they wait for a destination that does not answer |
 

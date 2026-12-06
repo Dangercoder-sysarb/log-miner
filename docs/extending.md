@@ -56,7 +56,8 @@ Implement `ISink` (in `LogMiner.Core/Sinks`) and an `ISinkProvider`. What the pi
   destination acknowledged of a stream; it is saved with the stream's position. At every start the source shows the destination its receipts
   (`VerifyAsync`): one it no longer has means it lost what it acknowledged, and the stream goes back to its safe position, which SQL Server still
   holds, and publishes it again; another destination is a recorded gap. Before the source lets go of its log for good, it asks `AuditAsync` whether
-  the destination still holds what it acknowledged; while it does not, nothing is released (`NO LOG IS RELEASED`). A sink without them is
+  the destination still holds what it acknowledged; while it does not, the log of those streams is not released (`THE LOG OF <n> DATABASE(S) IS NOT
+  RELEASED`). A sink without them is
   trusted. `JetStreamSink` has all three (stream, its creation time, sequence and message id).
 - **Heartbeats.** A message of kind `Heartbeat` says a stream is alive and carries no data. Order and acknowledge it like any other message of its
   key, but never count it as a message of its stream: not as the newest acknowledged one (receipt, audit, the check of a new connection), not as an

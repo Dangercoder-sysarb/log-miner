@@ -71,11 +71,17 @@ scrape_configs:
 | `OTEL_METRIC_EXPORT_INTERVAL` | 60000 | milliseconds between exports |
 | `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` | `cumulative` | `delta` for backends that want it |
 | `OTEL_SERVICE_NAME` | `logminer` | the resource's `service.name` |
-| `OTEL_RESOURCE_ATTRIBUTES` | | more resource attributes, `key=value,...`; they win over the service's own |
+| `OTEL_RESOURCE_ATTRIBUTES` | | more resource attributes, `key=value,...`; they win over the service's own, `logminer.server` too |
 
 The resource has `service.name`, `service.version` (the build), `service.instance.id` (the machine's, in a pod the pod's name) and `logminer.server`
-(the `ServerName` setting; on Windows its default, the machine's name). A protocol other than `grpc` or `http/protobuf`, or an endpoint that is not an
-http(s) address, stops the service at start with exit code 2.
+(the `ServerName` setting; on Windows its default, the machine's name). Of the variables the metrics use (the metrics' own when they are set, otherwise
+the generic ones), a protocol other than `grpc` or `http/protobuf`, or an endpoint that is not an http(s) address, stops the service at start with exit
+code 2. A generic variable that the metrics' own override is not checked: it may be meant for other signals of the pod (`http/json`, say).
+
+At start the log says where the metrics go: `metrics over OTLP (http/protobuf) to http://otel-collector:4318/v1/metrics, every 60000 ms` (scheme, host,
+port and path: no password of a URL, no header). An export that fails is logged as a warning, at most once a minute with a count of the rest:
+`the OTLP export failed (<n> more since the last report): Request to endpoint ... timed out. ...` (the exporter's own message, first line). Exports
+never hold up capturing: they run on the meter provider's thread, with their timeout.
 
 Into Prometheus directly: start it with `--web.enable-otlp-receiver`, set `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://<prometheus>:9090/api/v1/otlp/v1/metrics`,
 and promote the server's name to a label:
@@ -116,9 +122,10 @@ starts over.
 | `logminer_open_transactions` | | `{transaction}` | transactions read and not yet committed | |
 | `logminer_last_published_timestamp_seconds` | | `s` | when the newest event was acknowledged (0: nothing yet; it printed 0001-01-01, -62135596800, before) | with every batch; the newest the process saw |
 | `logminer_foreign_releases` | | `{database}` | databases whose log somebody else releases | the hold check (each minute) finds the bookmark released by another |
-| `logminer_release_blocked` | | | 1 while no log is released because the destination does not have what it acknowledged | `NO LOG IS RELEASED` in the log |
-| `logminer_release_lag_max_seconds` | | `s` | the longest acknowledged and saved log behind a bookmark has waited to be released | below |
+| `logminer_release_blocked` | | | 1 while the log of some databases is not released: the destination does not have what it acknowledged for them (the others are released; the help text, kept from before, says "no log") | `THE LOG OF <n> DATABASE(S) IS NOT RELEASED, e.g. <database>: <problem>` in the log |
+| `logminer_release_lag_max_seconds` | | `s` | the longest a saved position the miner made releasable has waited to be released | below |
 | `logminer_lease_acquired_timestamp_seconds` | | `s` | when this instance acquired the lease | every takeover and every run that starts over |
+| `logminer_stream_wait_max_seconds` | | `s` | the longest a database's read and publish has not come back: a destination or a server that does not answer (0: none under way) | grows while a destination acknowledges nothing or a read hangs; what the publish lag cannot show |
 
 ### Heartbeats, *active*, only when they are configured
 
@@ -139,7 +146,7 @@ said "since this run began" before; they count for the process now.
 |---|---|---|---|
 | `logminer_sink_healthy` | | | 1 while the destination is connected |
 | `logminer_sink_pending_messages` | | `{message}` | messages sent and not acknowledged |
-| `logminer_doorbell_pushing` | | | 1 while SQL Server pushes log flushes (0: polling, higher latency) |
+| `logminer_doorbell_pushing` | | | 1 while SQL Server pushes log flushes (0: polling, higher latency); not there with `Signal:Push=false`, which polls on purpose |
 | `logminer_doorbell_flushes_total` | counter | `{flush}` | pushed log flushes |
 | `logminer_doorbell_found_by_audit_total` | counter | `{write}` | log writes the audit found before the push |
 | `logminer_early_reads_total` | counter | `{read}` | reads repeated because a pushed block was not on disk yet |
@@ -147,9 +154,13 @@ said "since this run began" before; they count for the process now.
 ### The log of the SQL Server instance, *every phase*
 
 From one statement of master per `HoldCheckIntervalSeconds` (60), the one the hold check has always run, with more columns:
-`sys.databases CROSS APPLY sys.dm_db_log_stats(database_id)` for every online database. Neither enters a database, so a restore is never in their way
-(design.md, section 1). Of the *included* databases: CDC enabled, taken by `Databases`/`ExcludeDatabases`, online. Numbers over all of them, never one
-value per database; the health line names the worst database of each.
+`sys.databases CROSS APPLY sys.dm_db_log_stats(database_id)` for every online CDC-enabled database. Neither enters a database, so a restore is never in
+their way (design.md, section 1). Database snapshots are left out: they are online and have no log of their own (no sizes), and one of them anywhere
+on the instance made the statement fail for every database before (*tested*). Of the *included* databases: CDC enabled, taken by
+`Databases`/`ExcludeDatabases`, online. Numbers over all of them, never one value per database; the health line names the worst database of each: the
+active instance's, and while an instance does not capture (standby, starting) its own, at the health interval (`health: log of <n> database(s),
+sampled while this instance does not capture: ...`). While the engine captures, its hold check takes the sample; the source samples as well whenever
+the hold check has not for an interval (a round of bookmark checks that takes long), so the sample does not go stale.
 
 | Name | Unit | What it is |
 |---|---|---|
@@ -157,35 +168,56 @@ value per database; the health line names the worst database of each.
 | `logminer_log_replication_held_max_bytes` | `By` | the most active log one included database has while its log waits on REPLICATION |
 | `logminer_log_wait_databases{reason}` | `{database}` | included databases by what their log waits on to be truncated: `replication`, `log_backup`, `active_transaction`, `other`, `nothing` (all five always there) |
 | `logminer_log_used_max_ratio` | `1` | the largest part of its log files an included database's active log fills |
-| `logminer_log_backup_age_max_seconds` | `s` | since the oldest last log backup of an included database in FULL or BULK_LOGGED recovery (since its creation if it never had one); not there without such a database |
-| `logminer_log_held_over_limit_max_seconds` | `s` | the longest an included database has held more than `MaxHeldLogMb` of active log waiting on REPLICATION, sampled without a break |
+| `logminer_log_backup_age_max_seconds` | `s` | since the oldest last log backup of an included database in FULL or BULK_LOGGED recovery (a full backup counts); one that never had a backup does not count; not there without such a database |
+| `logminer_log_held_over_limit_max_seconds` | `s` | the longest an included database has held more than `MaxHeldLogMb` of active log waiting on REPLICATION, sampled without a break (below); of this process |
+| `logminer_log_held_over_limit_databases` | `{database}` | included databases that hold more than `MaxHeldLogMb` of active log waiting on REPLICATION, as the age counts them; a new process says so from its first sample |
 
 A sample older than three hold check intervals, and two minutes, is not reported (the checks failed meanwhile): better nothing than an old number.
+[LogMinerLogNotSampled](#logminerlognotsampled) fires when logminer reports and the log does not.
 
 **REPLICATION as such is normal.** The newest captured transaction of every database is held back as its *bookmark* (design.md, section 3, *Gaps*), so
 the log of a captured database waits on REPLICATION nearly all the time. What tells is the size and for how long. The bookmark may hold at most
 `MaxHeldLogMb` (64): when a caught-up database's log grows beyond that (busy tables that are not captured), the hold check releases the bookmark too,
-once a log backup (in SIMPLE: a checkpoint) has cut the log at it. So more than `MaxHeldLogMb` by REPLICATION, for longer than a few log backups, means
-the miner is behind, down or blocked, or the bookmark cannot be released yet. A quiet database that has no captured change can keep it longer: on the lab
-a quiet database's bookmark kept 3 MB (with `MaxHeldLogMb` 1), with log backups every half second, for the minute that was tried (*measured*; why the hold check did not release it
-was not looked into, so how often that happens to quiet tenants is open). The next captured change, or `Heartbeat:ActionQuery`, moves it on.
+once a log backup (in SIMPLE: a checkpoint) has cut the log at it. So more than `MaxHeldLogMb` by REPLICATION, for longer than a few log backups, usually
+means the miner is behind, down or blocked, or the bookmark cannot be released yet. Not always the miner: SQL Server names one wait reason only, and while
+log backups fail it may still say REPLICATION for a while (design.md, section 3, *Failing log backups*).
+
+Two states keep log until the database's next captured change, by design, and do not end by themselves:
+* a database whose CDC tables have had no captured change since logminer took it on: the miner has acknowledged nothing there, so the hold check has
+  nothing it may release (the review measured 14 MB held for about 100 hold checks in SIMPLE recovery, `MaxHeldLogMb` 1, while other tables were
+  written);
+* a database that went quiet after a catch-up saved in one checkpoint (after a takeover or a restart): the miner makes the previous saved position
+  releasable, never the newest transaction, so what lies between them waits (the review measured 3,600 transactions, about 30 MB, held for minutes).
+
+The next captured change moves both on: `Heartbeat:ActionQuery`, a statement that changes a CDC-enabled table in every database once per interval, makes
+one.
 
 **Held over the limit** (`logminer_log_held_over_limit_max_seconds`) is an age by sampling: from the first sample that saw a database over the limit, as
-long as every sample after it did (so up to one interval late, and a gap between two samples starts it over). It is kept for the process, not the run.
+long as no three samples in a row miss it (SQL Server names one wait reason, and that of a held log can change for a sample: one or two that miss are no
+break). It is up to one interval late. It is kept for the process, not the run, so it starts over when both pods are new (a rollout, a crash loop):
+[LogMinerLogHeldTooLong](#logminerlogheldtoolong) does not use it, it takes the hour from Prometheus' history of
+`logminer_log_held_over_limit_databases`, which a new process reports from its first sample.
 
-**Release lag** (`logminer_release_lag_max_seconds`): per database, how long the oldest log that is acknowledged, saved and behind the bookmark has
-waited for `sp_repldone`. Normally up to two release intervals (`ReleaseIntervalMs`, 10 s): one look makes a position safe, the next releases what lies
-behind it (design.md, section 3). It grows while releasing is withheld (`logminer_release_blocked`), while `sp_repldone` fails, or while the release
-loop is stuck. Databases published for replication and `ReleaseLog=false` are left out (the miner never releases them). It is measured from when a position
-became releasable (the coordinator's clock, which only goes forward); at most 64 positions are remembered one by one, and the lag never comes out
-shorter than it is.
+**Release lag** (`logminer_release_lag_max_seconds`): per database, how long a saved position the miner made releasable has waited for `sp_repldone`.
+When a newer position is saved, the miner makes the previous one releasable (the newest transaction stays as the bookmark); one look makes it safe, the
+next releases it (design.md, section 3). Normally that is up to two release intervals (`ReleaseIntervalMs`, 10 s). It grows while releasing is withheld
+(`logminer_release_blocked`), while `sp_repldone` fails, or while the release loop is stuck. Databases published for replication and `ReleaseLog=false`
+are left out (the miner never releases them). It is measured from when a position became releasable (the coordinator's clock, which only goes forward);
+at most 64 positions are remembered one by one, and the lag never comes out shorter than it is. It does **not** count acknowledged log behind the newest
+saved position that the miner has not made releasable yet (the second state above): that is the bookmark's design, not a release that is withheld or
+failing, and counting it would keep [LogMinerReleaseLag](#logminerreleaselag) firing for every database that goes quiet after a catch-up
+(`ReleaseLagTests` pins this). Its size shows in `logminer_log_replication_held_max_bytes`, and over `MaxHeldLogMb` in the age held over the limit.
 
 **The fullest log** is of the files' size now: a log that may still grow is full only when it cannot (max size, disk). Growth settings are not read:
 logminer asks nothing about the databases' logs but the statement above, which is known not to be in the way of a restore.
 
 **The last log backup** is `dm_db_log_stats.log_backup_time`, and a full backup sets it too (*measured*: `BACKUP DATABASE` set it to the full backup's
-time). With daily full backups the age stays below a day even if log backups stopped: watch `logminer_log_wait_databases{reason="log_backup"}` and the
-size as well, or the backup history (`msdb.dbo.backupset`, `type = 'L'`) with a SQL Server monitoring of its own.
+time), as does a restore (*measured*). With daily full backups the age stays below a day even if log backups stopped: watch
+`logminer_log_wait_databases{reason="log_backup"}` and the size as well, or the backup history (`msdb.dbo.backupset`, `type = 'L'`) with a SQL Server
+monitoring of its own. A database that never had a backup does not count (`log_backup_time` 1900-01-01): in FULL recovery without a first full backup,
+SQL Server truncates its log at checkpoints and no log backup is possible (*measured*: `log_reuse_wait` NOTHING after writes and a checkpoint), so a
+tenant created after the night's full backup is not a log backup that stopped; its first full backup gives it an age. `create_date` is not used for this:
+a rename sets it (*measured*).
 
 ### Publish lag
 
@@ -195,6 +227,10 @@ Server host and the pod** (the lab's ran 1.5-2.5 s apart from this host's, desig
 as 0. Batches without a commit time (rows of a historical load) do not count. The gauge is the largest lag among the databases' newest batches
 acknowledged in the last 5 minutes (a database that published nothing since drops out; 0 when none did); the histogram has every batch.
 
+So neither can show a stall: while the destination acknowledges nothing, the gauge reads the last small value, then 0, and the histogram records nothing;
+[LogMinerPublishLag](#logminerpublishlag) fires only in the catch-up after it. What waits shows in `logminer_stream_wait_max_seconds`
+([LogMinerStreamStalled](#logminerstreamstalled)).
+
 ## The alerts
 
 `infra/monitoring/prometheus-rules.yaml` (plain rule groups) and `infra/k8s/components/monitoring` (a `PrometheusRule` with the same groups). Checked with
@@ -203,26 +239,28 @@ and text). `MonitoringRulesTests` also checks that every metric a rule names is 
 
 | Alert | Severity | `for` | Fires when |
 |---|---|---|---|
-| [LogMinerMetricsAbsent](#logminermetricsabsent) | critical | 5m | no `logminer_active` at all (a dead man's switch) |
-| [LogMinerNoActiveInstance](#logminernoactiveinstance) | critical | 3m | neither instance of an SQL Server instance captures |
+| [LogMinerMetricsAbsent](#logminermetricsabsent) | critical | 5m | no `logminer_active` at all (a dead man's switch), or none from an SQL Server instance whose logminer reported within the last day |
+| [LogMinerNoActiveInstance](#logminernoactiveinstance) | critical | 3m | neither instance of an SQL Server instance captures: now, or at no sample of the last 10 minutes (a crash loop) |
 | [LogMinerNoStandby](#logminernostandby) | warning | 15m | one captures, none waits to take over |
 | [LogMinerRunsRestarting](#logminerrunsrestarting) | warning | | more than 3 runs ended with an error in 30 minutes |
 | [LogMinerGapRecorded](#logminergaprecorded) | critical | | a gap was recorded in the last hour |
 | [LogMinerForeignRelease](#logminerforeignrelease) | critical | 2m | somebody else releases a captured database's log |
-| [LogMinerReleaseBlocked](#logminerreleaseblocked) | critical | 5m | no log is released: the destination does not have what it acknowledged |
-| [LogMinerReleaseLag](#logminerreleaselag) | warning | 10m | releasable log has waited more than 10 minutes |
+| [LogMinerReleaseBlocked](#logminerreleaseblocked) | critical | 5m | the log of some databases is not released: the destination does not have what it acknowledged |
+| [LogMinerReleaseLag](#logminerreleaselag) | warning | 10m | a position the miner made releasable has waited more than 10 minutes |
 | [LogMinerDatabasesFaulted](#logminerdatabasesfaulted) | warning | 10m | a database's stream has failed |
 | [LogMinerDatabasesNotOpened](#logminerdatabasesnotopened) | warning | 30m | an included database cannot be opened |
 | [LogMinerSinkUnhealthy](#logminersinkunhealthy) | critical | 2m | the destination is not connected |
 | [LogMinerPublishLag](#logminerpublishlag) | warning | 10m | changes reach the destination more than 60 s after their commit |
-| [LogMinerDoorbellPolling](#logminerdoorbellpolling) | warning | 15m | SQL Server does not push log flushes |
+| [LogMinerStreamStalled](#logminerstreamstalled) | warning | 5m | a database's read and publish has not come back for 5 minutes |
+| [LogMinerDoorbellPolling](#logminerdoorbellpolling) | warning | 15m | SQL Server does not push log flushes (push being on) |
 | [LogMinerHeartbeatFailures](#logminerheartbeatfailures) | warning | 15m | heartbeats keep failing |
 | [LogMinerHeartbeatsStale](#logminerheartbeatsstale) | warning | 5m | a database sent no heartbeat for three intervals |
 | [LogMinerHeartbeatActionFailing](#logminerheartbeatactionfailing) | warning | 15m | the heartbeat action query keeps failing |
-| [LogMinerLogHeldTooLong](#logminerlogheldtoolong) | warning | 5m | a database has held more than `MaxHeldLogMb` by REPLICATION for over an hour |
+| [LogMinerLogHeldTooLong](#logminerlogheldtoolong) | warning | 5m | at every sample of the last hour, some database held more than `MaxHeldLogMb` by REPLICATION |
 | [LogMinerLogHeldTooLarge](#logminerlogheldtoolarge) | warning | 15m | a database's log holds more than 4 GiB by REPLICATION |
 | [LogMinerLogNearlyFull](#logminerlognearlyfull) | warning | 15m | a database's active log fills more than 90 % of its files |
-| [LogMinerLogBackupsNotRunning](#logminerlogbackupsnotrunning) | warning | 30m | a FULL-recovery database had no log backup for 6 hours |
+| [LogMinerLogBackupsNotRunning](#logminerlogbackupsnotrunning) | warning | 30m | a FULL-recovery database that had a backup had no log backup for 6 hours |
+| [LogMinerLogNotSampled](#logminerlognotsampled) | warning | 10m | logminer reports, the log does not: no alert on the log can fire |
 
 How they are built:
 
@@ -231,12 +269,23 @@ How they are built:
 * **What only the active instance reports** is taken `and on (job, instance) logminer_active == 1`: a standby's leftover value (over OTLP, for 5 minutes)
   does not count.
 * **The log** is reported by both instances and taken with `max`.
+* **Processes that live a few seconds** (both pods crash-looping, exit code 4 or 5) leave no 3 minutes of samples at any instant, and between two of them
+  there is no sample at all. `LogMinerNoActiveInstance` therefore also looks over 10 minutes (`max_over_time(logminer_active[10m]) == 0`); the instant look
+  stays, so a run that ends is reported 3 minutes after the first 0, not 10 (both tested).
+* **One instance gone among several**: the rules are the same in every namespace, so a plain `absent(logminer_active)` is answered by any other
+  instance's logminer. `LogMinerMetricsAbsent` also remembers, for a day (`present_over_time(logminer_active[1d])`), every `(namespace,
+  logminer_server)` that reported, and fires for one that has reported nothing for 5 minutes (tested). An instance taken away on purpose alerts until it
+  has been gone for a day: silence it.
+* **How long the log is held** comes from Prometheus' history, not from the age a process reports (that starts over when both pods are new):
+  `LogMinerLogHeldTooLong` wants `logminer_log_held_over_limit_databases` above 0 at every sample of the last hour, 55 of whose minutes have samples, so a
+  rollout or a crash loop that loses a few minutes is no break (tested). It says *some* database at every sample, not necessarily the same one.
 * **A counter that is born above zero** fires as well: a gap recorded while an instance takes over is in its first sample, where `increase()` sees
-  nothing. `LogMinerGapRecorded` is `increase(logminer_gaps_total[1h]) > 0 or (logminer_gaps_total > 0 unless logminer_gaps_total offset 1h)` (tested).
+  nothing. `LogMinerGapRecorded` is `increase(logminer_gaps_total[1h]) > 0 or (logminer_gaps_total > 0 unless present_over_time(logminer_gaps_total[1h]
+  offset 1h))`: a series with samples in the hour before the last is not new, also after a hole in the samples (a Prometheus restart; with an instant an
+  hour ago a hole of 5 minutes was enough to page for an old gap). Tested.
 * **Thresholds to set for your instance**: the log's size (4 GiB), how long it may be held (1 h: a few log backup intervals), the age of the last log
-  backup (6 h, and less than the interval of full backups, which set that time too), the publish lag (60 s).
-* `absent(logminer_active)` covers a Prometheus that monitors one SQL Server instance's logminer, or all of them at once. For one instance among many,
-  add `absent(logminer_active{namespace="logminer-sql01"})` per instance, or compare with what should run (kube-state-metrics' deployments).
+  backup (6 h, and less than the interval of full backups, which set that time too), the publish lag (60 s), the heartbeat rules' windows (longer than
+  `Heartbeat:IntervalSeconds`: a database tries one heartbeat per interval, and a window without one cannot see it fail).
 
 ## Runbook
 
@@ -246,16 +295,22 @@ release it (design.md, section 3, *A full log*); to give it room meanwhile, `ALT
 
 ### LogMinerMetricsAbsent
 
-No logminer reports metrics. Both pods are down, the scrape or the OTLP export is broken, or this Prometheus never had them. Nothing then says how much
-log SQL Server holds for the captured databases: it keeps all of it, by design, until logminer is back.
+No logminer reports metrics: none at all (no labels), or none of an SQL Server instance whose logminer reported within the last day (the alert names
+its namespace or server). Both of its pods are down (scaled to 0, an image that cannot be pulled, a Secret that is gone), the scrape or the OTLP export
+is broken, or this Prometheus never had them. Nothing then says how much log SQL Server holds for the captured databases: it keeps all of it, by design,
+until logminer is back.
 * `kubectl -n <namespace> get pods`; the last log of a pod that ended (`--previous`): exit code 2 is a setting (the log names it), 4 the self-test, 5 a
   run that did not end.
-* Prometheus' targets page; the collector's log for OTLP.
+* Prometheus' targets page; the collector's log for OTLP, and logminer's own (`the OTLP export failed ...`).
+* An instance taken away on purpose fires this until it has been gone for a day: silence it.
 * Meanwhile watch the log of the captured databases with the instance's own monitoring ([When logminer itself is down](#when-logminer-itself-is-down)).
 
 ### LogMinerNoActiveInstance
 
-Both instances run and neither captures: each starts over (Retrying), starts (the self-test of a new SQL Server build), or ended.
+Neither instance captures: each starts over (Retrying), starts (the self-test of a new SQL Server build), or ends again and again (both pods in
+`CrashLoopBackOff`: the alert sees that too, over 10 minutes, although such processes report for a few seconds at a time).
+* `kubectl -n <namespace> get pods`; a pod that restarts: its last log (`--previous`), exit code 4 the self-test (`self-test FAILED`), 5 a run that did not
+  end.
 * `/readyz` of each pod says the phase and why (`Retrying: can not connect uris: ...`, `Starting: lease acquired, starting`).
 * The log: `capture stopped (...)` lines say what ended the run; `configuration:` lines a setting.
 * The state database (`State:Database`, `logminer`) must be online; the lease is an application lock in it (`SELECT * FROM sys.dm_tran_locks WHERE
@@ -284,8 +339,11 @@ A gap was recorded: changes of a database (or a table) may be missing between tw
   Consumers converge with it (docs/nats.md, *Historical loads*). With `Continue`, request one yourself (README, *Historical loads*).
 * Find who released the log, if that was the reason ([LogMinerForeignRelease](#logminerforeignrelease)), and stop it.
 * Then mark it: `UPDATE logminer.dbo.gaps SET acknowledged = 1 WHERE id = ...`.
-* The alert also fires for a counter that has no sample from an hour ago (`unless ... offset 1h`): a new process, or a target Prometheus could not scrape for
-  over an hour (or lost the data of). Then the gap it reports may be old: the table above says when (`detected_at`).
+* The alert also fires for a counter with no sample in the hour before the last (`unless present_over_time(...[1h] offset 1h)`): a new process, or a
+  target Prometheus could not scrape for over an hour (or lost the data of). Then the gap it reports may be old: the table above says when (`detected_at`).
+* Not seen by the alert: a process restarted in place under the same `instance` label (a container restarted in its pod, a Windows service) that records
+  a gap before its first scrape, when its count before the restart was as high (1, then 1 again: no increase, no reset). The gap is in the table and the
+  log (critical) all the same; a SQL Server monitoring can watch `SELECT COUNT(*) FROM logminer.dbo.gaps WHERE acknowledged = 0`.
 
 ### LogMinerForeignRelease
 
@@ -298,20 +356,24 @@ recorded when that happens). The log names the database (`... Changes will be lo
 
 ### LogMinerReleaseBlocked
 
-`NO LOG IS RELEASED`: the destination does not hold what it acknowledged (its stream was purged or created again, or a NATS host lost power between two
-syncs). SQL Server keeps everything since the last release, so the logs grow.
-* The log names a database and the problem.
+The log of some databases is not released: the destination does not hold what it acknowledged for them (its stream was purged or created again, or a
+NATS host lost power between two syncs). SQL Server keeps everything of theirs since the last release, so their logs grow; the other databases are
+released as before.
+* The log names a database and the problem: `THE LOG OF <n> DATABASE(S) IS NOT RELEASED, e.g. <database>: <problem>`, and the health line
+  `health: no log is released: <n> database(s), e.g. <database>: <problem>`.
 * What the stream *lost* is published again by itself at the next start or reconnect (README, *Missing changes are never silent*). What was *purged or
   deleted* on purpose is not: load the affected databases again, then restart the service.
 * `nats stream info LOGMINER`: created recently? Purged?
 
 ### LogMinerReleaseLag
 
-Log that is acknowledged and saved has waited much longer than two release intervals to be released. The health line names the database
-(`the longest wait for a release: ...`).
-* `logminer_release_blocked` (above) withholds every release.
+A saved position the miner made releasable has waited much longer than two release intervals to be released. The active instance's health line names
+the database (`the longest wait for a release: ...`).
+* [LogMinerReleaseBlocked](#logminerreleaseblocked) (above): the release of the databases the audit found a problem with is withheld.
 * `sp_repldone failed for <database> (is a CDC capture job or Log Reader Agent running?)` in the log: a release that fails is tried again an interval later.
 * The log grows meanwhile; nothing is lost.
+* Log behind the newest saved position of a database that went quiet after a catch-up is not counted here: it waits for the next captured change by
+  design ([Release lag](#the-log-of-the-sql-server-instance-every-phase)).
 
 ### LogMinerDatabasesFaulted
 
@@ -340,18 +402,33 @@ Changes reach the destination more than a minute after their commit.
 * A constant offset is the clocks: compare `SELECT SYSUTCDATETIME()` on the instance with the pod's time.
 * A destination that is slow: `logminer_sink_pending_messages`; a database that waits: `health: <database> has been waiting for the destination or the
   server for ...`.
+* This alert cannot fire *while* the destination acknowledges nothing (the lag is of acknowledged batches, and a database that published nothing for 5
+  minutes drops out): that is [LogMinerStreamStalled](#logminerstreamstalled), [LogMinerSinkUnhealthy](#logminersinkunhealthy) and, with heartbeats on,
+  [LogMinerHeartbeatsStale](#logminerheartbeatsstale).
+
+### LogMinerStreamStalled
+
+A database's read and publish has not come back for more than 5 minutes: the destination does not acknowledge, or the server does not answer the read.
+Its log is kept meanwhile; nothing is lost. With NATS JetStream a connection whose acknowledgements stop is broken after `AckTimeoutSeconds` (then
+[LogMinerSinkUnhealthy](#logminersinkunhealthy) fires and the stream is retried), so this is mostly a sink without such a timeout, or a read that hangs.
+* The health line names the database: `health: <database> has been waiting for the destination or the server for <n> s`.
+* The destination: its own state and log (a stream at its storage limit with `discard: new`, no leader); `logminer_sink_pending_messages`.
+* The server: a blocked read (`sys.dm_exec_requests` of the login `logminer`, its `wait_type`).
 
 ### LogMinerDoorbellPolling
 
-SQL Server does not push log flushes, so the miner polls: p99 latency about 100 ms instead of about 7 ms, more CPU. Nothing is lost.
+SQL Server does not push log flushes although push is on, so the miner polls: p99 latency about 100 ms instead of about 7 ms, more CPU. Nothing is lost.
 * The health line: `doorbell POLLING (higher latency and CPU): <why>`.
 * The login needs `ALTER ANY EVENT SESSION` and `VIEW SERVER STATE` (README, *Prepare a SQL Server*).
+* An instance that polls on purpose (`LogMiner__Signal__Push=false`) does not report `logminer_doorbell_pushing`, so this alert does not fire for it.
 
 ### LogMinerHeartbeatFailures
 
 Heartbeats keep failing. The data is not affected; heartbeats of the other databases go on.
 * `health: heartbeats failed ...` names the newest error.
 * The stream does not capture the heartbeat subject, rejects a roll-up, or the account may not publish there (docs/nats.md, *Heartbeats*).
+* The rule's window (10 minutes) must be longer than `Heartbeat:IntervalSeconds`: a database tries one heartbeat per interval, and in a window without
+  one nothing can fail. With a longer interval, widen it; failing heartbeats also make databases stale ([LogMinerHeartbeatsStale](#logminerheartbeatsstale)).
 
 ### LogMinerHeartbeatsStale
 
@@ -362,29 +439,37 @@ A database sent no heartbeat for three intervals: its stream is stuck, faulted, 
 
 `Heartbeat:ActionQuery` fails in some database: its table is missing there, or the login may not write it.
 * `health: the heartbeat action query failed ...` names the database and the error.
+* The rule's window (15 minutes) must be longer than `Heartbeat:IntervalSeconds`: the query runs once per interval. Nothing else notices it failing.
 
 ### LogMinerLogHeldTooLong
 
-A database has held more than `MaxHeldLogMb` of active log by REPLICATION, without a break, for over an hour. The health line names it
-(`over <n> MB for the longest: <database>`). Normally a bookmark that holds that much is released after the next log backup.
-* Is the miner behind or down? `logminer_active`, faulted databases, the publish lag, `logminer_sink_healthy`.
+At every sample of the last hour, some database held more than `MaxHeldLogMb` of active log by REPLICATION (from Prometheus' history: a restart of both
+pods does not start it over, as it does the age a process reports). Normally a bookmark that holds that much is released after the next log backup.
+* Which database: the health line names it (`over <n> MB for the longest: <database>`), the active instance's, or a standby's own while it waits. The
+  statement in [When logminer itself is down](#when-logminer-itself-is-down) lists them by size from anywhere.
+* Is the miner behind or down? `logminer_active`, faulted databases, the publish lag, `logminer_stream_wait_max_seconds`, `logminer_sink_healthy`.
 * Is release withheld or failing? [LogMinerReleaseBlocked](#logminerreleaseblocked), [LogMinerReleaseLag](#logminerreleaselag).
-* A quiet database with no captured change: its bookmark can keep more than `MaxHeldLogMb` for a while (seen on the lab, not looked into); the next captured
-  change (or `Heartbeat:ActionQuery`) moves it on.
+* Do log backups fail? SQL Server names one wait reason, and while log backups fail it may still say REPLICATION: `logminer_log_wait_databases{reason="log_backup"}`,
+  `logminer_log_backup_age_max_seconds`, the backup jobs ([LogMinerLogBackupsNotRunning](#logminerlogbackupsnotrunning)).
+* A database whose CDC tables had no captured change since logminer took it on, or one that went quiet after a catch-up: this does not end by itself
+  ([REPLICATION as such is normal](#the-log-of-the-sql-server-instance-every-phase)). The remedy is a captured change: `Heartbeat:ActionQuery`, a statement
+  that changes a CDC-enabled table in every database once per interval.
 * In the database: `DBCC OPENTRAN` shows the oldest unreleased replicated transaction; `SELECT log_reuse_wait_desc FROM sys.databases`.
 * Never `sp_repldone`, never CDC off ([Runbook](#runbook)).
 
 ### LogMinerLogHeldTooLarge
 
-A database's log holds more than 4 GiB by REPLICATION. The same causes as above; the size is what fills a volume.
-* The total of all databases: `logminer_log_replication_held_bytes`.
+A database's log holds more than 4 GiB by REPLICATION. The same causes as above (log backups that fail among them); the size is what fills a volume.
+* The total of all databases: `logminer_log_replication_held_bytes`. Which database: the health line (`the most <n> MB in <database>`), or the
+  statement in [When logminer itself is down](#when-logminer-itself-is-down).
 * To give it room before it is released: `ALTER DATABASE ... MODIFY FILE (NAME = ..., SIZE = ...)` or `ADD LOG FILE`.
 
 ### LogMinerLogNearlyFull
 
 A database's active log fills more than 90 % of its log files, whoever holds it. A log that may still grow does; a log that cannot is full at 100 %
 (error 9002), and writes to that database stop.
-* What it waits on: `logminer_log_wait_databases`, and the health line names the database (`the fullest: ...`).
+* What it waits on: `logminer_log_wait_databases`, and the health line names the database (`the fullest: ...`; the active instance's, or a standby's
+  own).
 * REPLICATION: the miner or NATS is behind or down: start them; the miner reads and releases on a full log, and the next log backup (SIMPLE: checkpoint)
   frees it (design.md, section 3, *A full log*). LOG_BACKUP: log backups. ACTIVE_TRANSACTION: a long transaction.
 * Can it grow? `SELECT name, size, max_size, growth FROM sys.master_files WHERE type = 1 AND database_id = DB_ID(N'...')`, and the disk.
@@ -392,10 +477,22 @@ A database's active log fills more than 90 % of its log files, whoever holds it.
 ### LogMinerLogBackupsNotRunning
 
 A FULL- or BULK_LOGGED-recovery database has had no log backup (nor a full backup, which sets that time too) for 6 hours: its log is not truncated and
-grows, and its wait reason goes to LOG_BACKUP.
+grows, and its wait reason goes to LOG_BACKUP. A database that never had a backup does not count: until its first full backup SQL Server truncates its
+log at checkpoints.
 * The backup jobs (Veeam, SQL Server Agent, scripts) and their logs; `SELECT database_name, MAX(backup_finish_date) FROM msdb.dbo.backupset WHERE type =
-  'L' GROUP BY database_name`.
+  'L' GROUP BY database_name`. The health line names the database (`the oldest log backup: ...`).
 * The miner goes on releasing; backups never take log it has not released (design.md, section 3, *Backups and restores*).
+
+### LogMinerLogNotSampled
+
+logminer reports metrics, but no sample of the log: the one statement (per `HoldCheckIntervalSeconds`, `sys.databases CROSS APPLY sys.dm_db_log_stats`)
+fails or does not come back within its 60 s, for longer than a sample is kept (three hold check intervals, two minutes at least) and then the alert's 10
+minutes. Meanwhile every alert on the log is silent: a firing one resolves.
+* The log says why: `checking the held log failed` (the active instance's hold check, which also releases bookmarks that hold too much: it does not run
+  either) or `the log of the databases cannot be sampled` (a standby, a run that starts).
+* The login's `VIEW SERVER STATE`; a database that makes `sys.dm_db_log_stats` fail; a server so slow (a full log disk) that the statement times out.
+* Meanwhile watch the log with the instance's own monitoring ([When logminer itself is down](#when-logminer-itself-is-down)).
+* For a source that reports no log (a plugin source), drop this alert.
 
 ## When logminer itself is down
 
@@ -407,7 +504,7 @@ watch the log of the CDC-enabled databases. The statement logminer runs, which e
 -- log held by REPLICATION in CDC-enabled databases, the largest first
 SELECT d.name, d.log_reuse_wait_desc, s.active_log_size_mb, s.total_log_size_mb, s.log_backup_time
 FROM sys.databases d CROSS APPLY sys.dm_db_log_stats(d.database_id) s
-WHERE d.state = 0 AND d.is_cdc_enabled = 1 AND d.log_reuse_wait = 6
+WHERE d.state = 0 AND d.is_cdc_enabled = 1 AND d.source_database_id IS NULL AND d.log_reuse_wait = 6
 ORDER BY s.active_log_size_mb DESC;
 ```
 
@@ -423,7 +520,7 @@ metrics:
     query: |
       SELECT ISNULL(MAX(s.active_log_size_mb), 0) * 1048576 AS bytes
       FROM sys.databases d CROSS APPLY sys.dm_db_log_stats(d.database_id) s
-      WHERE d.state = 0 AND d.is_cdc_enabled = 1 AND d.log_reuse_wait = 6
+      WHERE d.state = 0 AND d.is_cdc_enabled = 1 AND d.source_database_id IS NULL AND d.log_reuse_wait = 6
   - metric_name: mssql_cdc_replication_held_log_bytes
     type: gauge
     help: 'Active log of the CDC-enabled databases whose log waits on REPLICATION, together.'
@@ -431,7 +528,7 @@ metrics:
     query: |
       SELECT ISNULL(SUM(s.active_log_size_mb), 0) * 1048576 AS bytes
       FROM sys.databases d CROSS APPLY sys.dm_db_log_stats(d.database_id) s
-      WHERE d.state = 0 AND d.is_cdc_enabled = 1 AND d.log_reuse_wait = 6
+      WHERE d.state = 0 AND d.is_cdc_enabled = 1 AND d.source_database_id IS NULL AND d.log_reuse_wait = 6
 ```
 
 with an alert such as `mssql_cdc_replication_held_log_max_bytes > 4 * 1024 * 1024 * 1024` for 30 minutes. The same caution applies: REPLICATION is the
@@ -442,7 +539,8 @@ normal wait reason of a captured database; alert on the size.
 *Measured* (2026-12-06, SQL Server 2022 CU28 on Linux, the lab container; this host):
 * OTLP into Prometheus 3.16.0 (`--web.enable-otlp-receiver`, default translation) against `/metrics` scraped by the same Prometheus, from the real
   service: the same 36 `logminer_*` series names; labels `job` and `instance` on both ways, `logminer_server` when promoted, `reason` and `le` where they
-  belong; `target_info` carries the resource.
+  belong; `target_info` carries the resource. (Two gauges came after that measurement, `logminer_log_held_over_limit_databases` and
+  `logminer_stream_wait_max_seconds`, named by the same code; not measured again.)
 * After a run ended (its lease session killed, NATS stopped), the SDK sent no more points of the active-only series (the newest 49 s old), and Prometheus
   still returned them; the scraped ones were gone. The log series went on through a minute of runs that failed as they started (Retrying, Starting): the
   newest sample 1 s old scraped, 2 s old over OTLP.
@@ -451,14 +549,25 @@ normal wait reason of a captured database; alert on the size.
 * The hold check's statement with 72 online user databases on the lab: as it was 381 µs of SQL Server CPU per run, as it is now 452 µs (about 6 µs
   per database; with 1,200 databases that would be about 8 ms per instance and minute: an estimate, not measured).
 * The histogram on the way of a batch: 0.2 ns with nobody listening, 9.3 ns with OpenTelemetry's meter provider, 19.6 ns with `/metrics`' listener.
-* `dm_db_log_stats.log_backup_time` is set by a full backup as well as by a log backup.
+* `dm_db_log_stats.log_backup_time` is set by a full backup as well as by a log backup, and by a restore. A database in FULL recovery that never had a
+  backup has `1900-01-01` there, and its log waited on NOTHING after writes and a checkpoint (auto-truncate); after a full backup it waited on
+  LOG_BACKUP. A rename sets `sys.databases.create_date`.
+* A database snapshot is online and has no log sizes in `dm_db_log_stats` (NULL); a snapshot of a CDC-enabled database says `is_cdc_enabled = 1`.
 
 *Tested*: `MetricsTests` (`/metrics` as literal text for fixed states, every instrument through a `MeterListener` with its kind, unit and description,
-counters across runs, the histogram), `OtlpTests` (an OTLP/HTTP receiver gets the meter's and the runtime's metrics with the resource; the standard
-variables; nothing listens without an endpoint; wrong settings are exit code 2), `MonitoringTests` (the real service on the lab: log held by REPLICATION
-in size and age on the active instance and on a standby whose lease is held, released after the takeover; a log backup resets the age; a gap the engine
-records itself is counted), `MonitoringRulesTests` and promtool (the rules), `ReleaseLagTests` (the release lag, three mutants caught).
+counters across runs, the histogram, no doorbell gauge with push off by setting), `OtlpTests` (an OTLP/HTTP receiver gets the meter's and the runtime's
+metrics with the resource; the standard variables, `OTEL_RESOURCE_ATTRIBUTES` winning for `logminer.server` too; nothing listens without an endpoint;
+wrong settings of the variables used are exit code 2, generic ones the metrics do not use are not checked; where the metrics go and a failing export are
+in the log), `MonitoringTests` (the real service on the lab: log held by REPLICATION in size and age on the active instance and on a standby whose lease
+is held, the standby naming the database in its own log, released after the takeover; a log backup resets the age; a gap the engine records itself is
+counted; no doorbell gauge with push off), `LogHoldsTests` (the statement with a database snapshot present; no backup age without a backup, kept through
+a rename; one or two samples that miss are no break; a new process counts what is held from its first sample), `MonitoringRulesTests` and promtool (the
+rules, among them a crash loop, one instance gone among several, the log held across a rollout, the log not sampled, a stalled stream, an old gap after
+a hole in the samples), `ReleaseLagTests` (the release lag, three mutants caught; what waits for the next captured change is not counted).
 
 *Not measured or not done*: an OpenTelemetry Collector and its Prometheus exporters (only Prometheus' own OTLP receiver), export over gRPC (only
 http/protobuf was sent end to end), the components on a real cluster with the Prometheus Operator (kustomize 5.8.3 builds them), the alerts in
-Alertmanager, the container image with the OpenTelemetry packages (not built here), 1,200 databases (the lab has a few), SQL Server on Windows.
+Alertmanager, the container image with the OpenTelemetry packages (not built here), 1,200 databases (the lab has a few: the sampler filling in for a slow
+round of bookmark checks is not tested at that size), SQL Server on Windows. The two states that keep log until the next captured change (no captured
+change yet, quiet after a catch-up) are the engine's design and are not changed here; the review measured them, and whether the engine should release
+that log by itself is open.

@@ -114,9 +114,9 @@ A log that is full (9002) because the miner or NATS is down is freed once they a
 backup frees it. If it cannot wait, give the log room (`ALTER DATABASE ... MODIFY FILE (NAME = ..., SIZE = ...)` or `ADD LOG FILE`). Never free it with
 `sp_repldone`: that gives up what the miner has not read.
 
-If the log says `NO LOG IS RELEASED`, the stream does not hold what it acknowledged (purged, recreated, or the NATS host lost power). What the stream
-*lost* is published again by itself at the next start or reconnect. What was *purged or deleted* on purpose is not: SQL Server keeps everything
-since the last release; load the affected databases again, then restart the service.
+If the log says `THE LOG OF <n> DATABASE(S) IS NOT RELEASED`, the stream does not hold what it acknowledged for them (purged, recreated, or the NATS
+host lost power). What the stream *lost* is published again by itself at the next start or reconnect. What was *purged or deleted* on purpose is not:
+SQL Server keeps everything of those databases since the last release; load them again, then restart the service.
 
 ## Does the stream match the tables?
 
