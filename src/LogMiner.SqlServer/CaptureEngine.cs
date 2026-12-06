@@ -34,6 +34,11 @@ public sealed class CaptureOptions
     public int MaxHeldLogMb { get; init; } = 64;
     /// <summary>How often the held log's size and the bookmarks (someone else releasing the log) are checked.</summary>
     public TimeSpan HoldCheckInterval { get; init; } = TimeSpan.FromSeconds(60);
+    /// <summary>A statement run in every captured database once per <see cref="HeartbeatActionInterval"/> (Debezium's heartbeat.action.query); null: none.</summary>
+    public string? HeartbeatActionQuery { get; init; }
+    public TimeSpan HeartbeatActionInterval { get; init; }
+    /// <summary>How long the statement may take in one database.</summary>
+    public TimeSpan HeartbeatActionTimeout { get; init; } = TimeSpan.FromSeconds(10);
 }
 
 /// <summary>
@@ -77,6 +82,12 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
     /// <summary>Faults when a part of the engine has stopped that must not stop: the rest would go on without it and nobody would notice
     /// (no checkpoints, no retries, no doorbell). Never completes otherwise.</summary>
     public Task Failure => _failure.Task;
+    /// <summary>Runs of the heartbeat action query (one per database and interval), and of them those that failed.</summary>
+    public long HeartbeatActionRuns { get; private set; }
+    public long HeartbeatActionFailures { get; private set; }
+    /// <summary>The newest failure of the heartbeat action query (database: why), and when.</summary>
+    public string? HeartbeatActionError { get; private set; }
+    public DateTimeOffset? HeartbeatActionErrorAt { get; private set; }
 
     public async Task StartAsync(CancellationToken ct)
     {
@@ -98,6 +109,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
             SuperviseAsync("housekeeping", HousekeepingLoopAsync, token),
             SuperviseAsync("historical load requests", SnapshotRequestLoopAsync, token),
             SuperviseAsync("the held log check", HoldLoopAsync, token),
+            SuperviseAsync("the heartbeat action query", HeartbeatActionLoopAsync, token),
         };
         for (var i = 0; i < options.Workers; i++)
         {
@@ -292,6 +304,64 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
         catch (Exception) when (ct.IsCancellationRequested) { }
     }
 
+    /// <summary>
+    /// Debezium's heartbeat.action.query: a statement in every captured database once per interval, so that quiet databases have changes, too (it has to
+    /// change a CDC-enabled table for that), which also keeps their bookmarks fresh. On a connection of its own, never a reader's; in the database's
+    /// context with its identity checked as for every statement there, with a command timeout. A failure is counted and logged once a minute at most,
+    /// and ends nothing.
+    /// </summary>
+    private async Task HeartbeatActionLoopAsync(CancellationToken ct)
+    {
+        if (options.HeartbeatActionQuery is not { } query || options.HeartbeatActionInterval <= TimeSpan.Zero)
+        {
+            try { await Task.Delay(Timeout.Infinite, ct); } catch (OperationCanceledException) { }
+            return;
+        }
+        using var timer = new PeriodicTimer(options.HeartbeatActionInterval);
+        SqlConnection? conn = null;
+        var (reported, unreported) = (DateTimeOffset.MinValue, 0);
+        try
+        {
+            do
+            {
+                foreach (var c in _captures.Values.ToArray())
+                {
+                    if (ct.IsCancellationRequested) return;
+                    if (!IsCurrent(c) || c.Superseded) continue; // only for what is captured now
+                    try
+                    {
+                        if (conn is not { State: System.Data.ConnectionState.Open })
+                        {
+                            if (conn is not null) await conn.DisposeAsync();
+                            conn = new SqlConnection(options.ConnectionString);
+                            await conn.OpenAsync(ct);
+                        }
+                        await using var cmd = DatabaseIdentity.Inside(conn, c.Database, query);
+                        cmd.CommandTimeout = Math.Max(1, (int)Math.Ceiling(options.HeartbeatActionTimeout.TotalSeconds));
+                        await cmd.ExecuteNonQueryAsync(ct);
+                        HeartbeatActionRuns++;
+                    }
+                    catch (SqlException ex) when (!ct.IsCancellationRequested && ex.Number is DatabaseIdentity.ChangedError or DatabaseIdentity.BusyError)
+                    {
+                        // another database by now, or one in single-user mode that the miner stays out of: not run, and its capture says so
+                    }
+                    catch (Exception ex) when (!ct.IsCancellationRequested)
+                    {
+                        HeartbeatActionRuns++;
+                        HeartbeatActionFailures++;
+                        var now = DateTimeOffset.UtcNow;
+                        (HeartbeatActionError, HeartbeatActionErrorAt) = ($"{c.Name}: {ex.Message}", now);
+                        if (now - reported < TimeSpan.FromMinutes(1)) { unreported++; continue; }
+                        _log.LogWarning(ex, "the heartbeat action query failed in {Database} ({More} more failure(s) since the last report, {Failures} in all); capturing goes on", c.Name, unreported, HeartbeatActionFailures);
+                        (reported, unreported) = (now, 0);
+                    }
+                }
+            } while (await timer.WaitForNextTickAsync(ct));
+        }
+        catch (Exception) when (ct.IsCancellationRequested) { }
+        finally { if (conn is not null) await conn.DisposeAsync(); }
+    }
+
     public async Task CheckHoldsAsync(CancellationToken ct)
     {
         await using var conn = new SqlConnection(options.ConnectionString);
@@ -415,6 +485,8 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
                 var now = DateTimeOffset.UtcNow;
                 foreach (var c in _captures.Values)
                     if (c.State == CaptureState.Faulted && now >= c.RetryAt) MarkDirty(c);
+                    // a quiet database is read when its heartbeat is due, not only at the sweep (an incremental read costs ~0.09 ms)
+                    else if (c.HeartbeatDue(options.Settings)) MarkDirty(c);
                 // Safety-net sweep, spread over the interval: a few databases per tick, so it never parks real changes behind
                 // a queue of 1,200 no-op reads (measured: an all-at-once sweep pushed p99 latency from ~130 ms to ~420 ms).
                 var all = _captures.Values.ToArray();
@@ -581,11 +653,25 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
         return (start == StartPosition.Auto ? StartPosition.Latest : start, end is null ? default : Lsn.Parse(end));
     }
 
+    /// <summary>The record the database's log begins with now (log_min_lsn): where a read without a position starts.</summary>
+    private static async Task<Lsn> OldestAsync(SqlConnection conn, DatabaseRef database, CancellationToken ct)
+    {
+        await using var cmd = DatabaseIdentity.Held(conn, database, "SELECT log_min_lsn FROM sys.dm_db_log_stats(@dbid);");
+        string? oldest;
+        try { oldest = await cmd.ExecuteScalarAsync(ct) as string; }
+        catch (SqlException ex) when (DatabaseIdentity.IsChanged(ex)) { throw new DatabaseChangedException(database, ex); }
+        return oldest is null ? throw new InvalidOperationException($"{database}: where its log begins is not known (is it offline?)") : Lsn.Parse(oldest);
+    }
+
     /// <summary>
     /// Before anything is sent: does the destination still have what these positions stand for? It may have acknowledged messages it had in memory
     /// only and lost power (with or without this host). Then the stream goes back to its safe position, durably, and publishes from there again.
     /// </summary>
-    private async Task CheckReceiptsAsync(Dictionary<string, Checkpoint> positions, IReadOnlyDictionary<string, string> incarnations, CancellationToken ct)
+    /// <param name="positions">The stored positions of the databases that are taken over, by name; those that go back are replaced.</param>
+    /// <param name="incarnations">Their incarnations now.</param>
+    /// <param name="oldestOf">The record a database's log begins with now (log_min_lsn).</param>
+    /// <param name="ct">Cancels.</param>
+    private async Task CheckReceiptsAsync(Dictionary<string, Checkpoint> positions, IReadOnlyDictionary<string, string> incarnations, Func<string, Task<Lsn>> oldestOf, CancellationToken ct)
     {
         var receipts = positions.Where(p => p.Value.Receipt is not null && incarnations.GetValueOrDefault(p.Key) == p.Value.Incarnation).ToDictionary(p => p.Key, p => p.Value.Receipt!, StringComparer.Ordinal);
         if (receipts.Count == 0) return;
@@ -610,11 +696,14 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
             }
             else
             {
-                _log.LogCritical("{Database}: {Sink} does not have what it acknowledged, and there is no safe position yet; publishing everything again that SQL Server still holds", name, sink.Name);
-                if (options.Gaps is not null) // all of it, unless somebody else released some
-                    await options.Gaps.RecordAsync(new CaptureGap(name, cp.Incarnation, default, cp.LastCommitLsn, LogContinuity.Unknown, $"the destination ({sink.Name}) lost what it had acknowledged before there was a position to go back to", DateTimeOffset.UtcNow),
+                // what began before the record the log begins with now may be gone (released by somebody else, also behind the position): the gap reaches
+                // up to it, and reading starts there, so that a truncation before the first read is noticed, too
+                var oldest = await oldestOf(name);
+                _log.LogCritical("{Database}: {Sink} does not have what it acknowledged, and there is no safe position yet; publishing everything again that SQL Server still holds, from {Oldest}", name, sink.Name, oldest);
+                if (options.Gaps is not null)
+                    await options.Gaps.RecordAsync(new CaptureGap(name, cp.Incarnation, default, oldest, LogContinuity.Unknown, $"the destination ({sink.Name}) lost what it had acknowledged before there was a position to go back to", DateTimeOffset.UtcNow),
                         options.Settings.OnGap == GapPolicy.Resync, ct);
-                positions[name] = cp with { RestartLsn = default, LastCommitLsn = default, LastBeginLsn = default, Held = false, Settled = false, Receipt = null };
+                positions[name] = cp.StartingOver(oldest);
                 back.Add(positions[name]);
             }
         }
@@ -709,7 +798,8 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
         var positions = new Dictionary<string, Checkpoint>(StringComparer.Ordinal);
         foreach (var (id, (name, incarnation, _)) in found)
             if (!_captures.ContainsKey(id) && await checkpoints.LoadAsync(name, ct) is { } position) positions[name] = position;
-        await CheckReceiptsAsync(positions, found.Values.ToDictionary(f => f.Name, f => f.Incarnation, StringComparer.Ordinal), ct);
+        var refs = found.ToDictionary(f => f.Value.Name, f => new DatabaseRef(f.Key, f.Value.Name, f.Value.Incarnation), StringComparer.Ordinal);
+        await CheckReceiptsAsync(positions, found.Values.ToDictionary(f => f.Name, f => f.Incarnation, StringComparer.Ordinal), async name => await OldestAsync(await openAsync(), refs[name], ct), ct);
         foreach (var (id, (name, incarnation, published)) in found)
         {
             if (_captures.ContainsKey(id)) continue;

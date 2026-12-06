@@ -64,8 +64,9 @@ public sealed record SinkHealth(
 /// retry at all and fault the acknowledgement; the pipeline (or <see cref="SpoolSink"/>) resends in order.</para>
 /// <para><b>Heartbeats.</b> A message of <see cref="SinkMessageKind.Heartbeat"/> says that its stream is alive (at its position) and carries no data.
 /// It is ordered and acknowledged like any other message of its key, but it is never counted as a message of its stream: not as the newest
-/// acknowledged one (<see cref="ReceiptOf"/>, <see cref="AuditAsync"/>), not as a published event. A sink may store it apart from the data
-/// (another subject or table, only the newest of a stream).</para>
+/// acknowledged one (<see cref="ReceiptOf"/>, <see cref="AuditAsync"/>, a check that the destination went back), not as a published event. A sink may
+/// store it apart from the data (another subject or table) and keep only the newest of a destination (a JetStream roll-up), so a heartbeat's
+/// <see cref="SinkMessage.Destination"/> is never one that data goes to. It comes alone in its call.</para>
 /// <para>Streams are named by <see cref="SinkMessage.Database"/> in the members below (the name predates other sources: SQL Server's streams are its
 /// databases).</para>
 /// </summary>
@@ -101,6 +102,10 @@ public interface ISink : IAsyncDisposable
 
     /// <summary>Asked before anything is sent: does the destination still have these messages? (Streams that are not in the answer: it cannot tell.)</summary>
     ValueTask<IReadOnlyDictionary<string, ReceiptState>> VerifyAsync(IReadOnlyDictionary<string, string> receipts, CancellationToken ct) => ValueTask.FromResult<IReadOnlyDictionary<string, ReceiptState>>(new Dictionary<string, ReceiptState>());
+
+    /// <summary>After <see cref="StartAsync"/>, for the log: null when the destination keeps only the newest heartbeat of a stream (or cannot tell);
+    /// otherwise that it keeps every one, and how to change that, in a sentence.</summary>
+    string? HeartbeatRetention => null;
 }
 
 public enum ReceiptState

@@ -41,6 +41,21 @@ public sealed class SqlServerSourceSettings
     public StateSettings State { get; set; } = new();
     public SignalSettings Signal { get; set; } = new();
     public RoutingSettings Routing { get; set; } = new();
+    public HeartbeatSettings Heartbeat { get; set; } = new();
+}
+
+/// <summary>Heartbeats, as Debezium's: a message per database and interval that says how far its log was read, also when nothing of it changes.</summary>
+public sealed class HeartbeatSettings
+{
+    /// <summary>A heartbeat per database at most this often, when its stream has caught up; 0: none (Debezium's heartbeat.interval.ms).</summary>
+    public int IntervalSeconds { get; set; }
+    /// <summary>Their subject; tokens {server} and {db}. Never the subject of a table: it has a different number of parts than Routing:DestinationTemplate.</summary>
+    public string DestinationTemplate { get; set; } = "cdc.{server}.{db}._heartbeat";
+    /// <summary>A statement run in every captured database once per interval (Debezium's heartbeat.action.query), e.g. an update of a CDC-enabled table, so
+    /// that quiet databases have changes, too. Empty: none.</summary>
+    public string ActionQuery { get; set; } = "";
+    /// <summary>How long the statement may take in one database.</summary>
+    public int ActionQueryTimeoutSeconds { get; set; } = 10;
 }
 
 public enum SelfTestMode
