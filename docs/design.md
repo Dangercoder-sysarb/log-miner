@@ -483,7 +483,8 @@ has the first one.
   was asked (found by a review: before, nothing said so).
 * With `AckOn=Spooled` a position is saved when its changes are on the spool's disk, so the newest change of a stream may be there only: the spool
   answers with what an earlier run spooled and the destination did not have yet when this one began (it forwards in order, so that comes after
-  everything the destination holds of the database; found by a review).
+  everything the destination holds of the database; found by a review), also when this run has `AckOn=Delivered` over what a `Spooled` run left (those
+  records are forwarded all the same, and heartbeats wait for them: found when heartbeats and the reconciliation were merged).
 * During a run: when SQL Server started again (`sys.dm_os_sys_info.sqlserver_start_time`, with VIEW SERVER STATE as polling needs it: every read says
   it, and it is asked before a release and at every refresh; a new connection alone does not show it, since the client opens a dropped idle connection
   again by itself), the run ends before anything more is read or released, and the next one compares every database: it may have come back from older
@@ -493,7 +494,8 @@ has the first one.
   check used first: SQL Server lets logins in and starts user databases before it creates tempdb anew, and until then that says what master says
   (*measured* on the lab, logging in inside the container: at the first login, 1.4 s after the process started, it was the start before's for 2.5 s
   more; in a restore test, the time the copy had, which is the one a run that began before the copy was taken knows). A read the log refuses as beyond
-  its end (`50004`; also when the layouts are read again, which said `9005` before) ends the run, too.
+  its end (`50004`; also when the layouts are read again, which said `9005` before) ends the run, too. Such a run ends as any run that fails does:
+  `logminer_runs_failed_total` counts it, and once after an ordinary restart of SQL Server is expected (monitoring.md, *LogMinerRunsRestarting*).
 
 **A new stream.** A database that went back goes on as a new generation of its stream: `{incarnation}~{n}.{tag}`, one more than the stored one, with
 a random tag (e.g. `~2.3F9A61C0B2D4`, 64 characters in all; the column holds 80), so that a state restored from before it was made, which counts the
