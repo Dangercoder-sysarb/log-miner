@@ -767,16 +767,19 @@ public sealed class JetStreamSinkTests : IDisposable
     }
 
     /// <summary>A change as the encoder makes it (its headers say the database and the operation, and only a change has a commit position), or a row or
-    /// a marker of a load (op r or l).</summary>
-    private static SinkMessage Change(string id, string db, string table, string op = "c") => new()
+    /// a marker of a load (op r or l); its id begins with its database and identity, as the encoder's do.</summary>
+    private static SinkMessage Change(string id, string db, string table, string op = "c", string identity = "1") => new()
     {
-        Database = db, Stream = db + "#1", Position = op is "r" or "l" ? null : StreamPosition.FromBytes(Encoding.UTF8.GetBytes(id)), Destination = $"cdc.s.{EventEncoder.Token(db)}.dbo.{table}",
-        Key = db, MessageId = id, Payload = Encoding.UTF8.GetBytes(id),
+        Database = db, Stream = op is "r" or "l" ? null : $"{db}#{identity}", Position = op is "r" or "l" ? null : StreamPosition.FromBytes(Encoding.UTF8.GetBytes(id)),
+        Destination = $"cdc.s.{EventEncoder.Token(db)}.dbo.{table}", Key = db, MessageId = $"{db}:{identity}:{id}", Payload = Encoding.UTF8.GetBytes(id),
         Headers = op is "r" or "l" ? [new("lm-db", EventEncoder.HeaderValue(db)), new("lm-table", "dbo." + table), new("lm-op", op)]
             : [new("lm-db", EventEncoder.HeaderValue(db)), new("lm-table", "dbo." + table), new("lm-op", op), new("lm-commit-lsn", "0000002A:00000010:0001")],
     };
 
     private static string Destinations(string db) => new EventEncoder(new EncoderOptions { ServerName = "s" }).DestinationsOf(db);
+
+    /// <summary>What is asked about a database's stream of an identity (as <see cref="EventEncoder.QueryOf"/> asks).</summary>
+    private static StreamQuery Ask(string db, string identity = "1", string? receipt = null) => new(Destinations(db), $"{db}#{identity}", $"{db}:{identity}:", receipt);
 
     /// <summary>
     /// The newest change of each database the stream holds: across its tables, past its heartbeats (a subject of another number of parts), past rows and
@@ -795,14 +798,51 @@ public sealed class JetStreamSinkTests : IDisposable
         await SendAsync(sink, [Change("a-begin", "a", "t1", "l"), .. Enumerable.Range(0, 5000).Select(i => Change($"a-r{i}", "a", i % 2 == 0 ? "t1" : "t2", "r")), Change("a-end", "a", "t1", "l")]);
         await SendAsync(sink, Beat("hb2", "a"));
         await SendAsync(sink, Change("c-r", "c", "t1", "r"));
-        var held = await sink.NewestChangesAsync(new[] { "a", "b", "c", "d" }.ToDictionary(d => d, Destinations), CancellationToken.None);
-        Assert.Equal(("a2", "a2", "u"), (held["a"]!.MessageId, Encoding.UTF8.GetString(held["a"]!.Payload.Span), held["a"]!.Headers.Single(h => h.Key == "lm-op").Value));
-        Assert.Equal("b2", held["b"]!.MessageId);
-        Assert.True(held.ContainsKey("c") && held["c"] is null, "of c the stream holds a row of a load only");
-        Assert.True(held.ContainsKey("d") && held["d"] is null, "of d it holds nothing");
-        Assert.Equal(sink.ReceiptOf("b"), held["b"]!.Receipt); // b2 is the newest message acknowledged of b
-        var states = await sink.VerifyAsync(new Dictionary<string, string> { ["a"] = held["a"]!.Receipt!, ["b"] = held["b"]!.Receipt! }, CancellationToken.None);
+        var held = await sink.NewestChangesAsync(new[] { "a", "b", "c", "d" }.ToDictionary(d => d, d => Ask(d)), CancellationToken.None);
+        var a = held["a"].Newest!;
+        Assert.Equal(("a:1:a2", "a2", "u"), (a.MessageId, Encoding.UTF8.GetString(a.Payload.Span), a.Headers.Single(h => h.Key == "lm-op").Value));
+        Assert.Equal("b:1:b2", held["b"].Newest!.MessageId);
+        Assert.True(held["c"] is { Newest: null, Later: null, Failure: null }, "of c the stream holds a row of a load only");
+        Assert.True(held["d"] is { Newest: null, Later: null, Failure: null }, "of d it holds nothing");
+        Assert.All(held.Values, h => Assert.True(h.Later is null && h.Failure is null));
+        Assert.Equal(sink.ReceiptOf("b"), held["b"].Newest!.Receipt); // b2 is the newest message acknowledged of b
+        var states = await sink.VerifyAsync(new Dictionary<string, string> { ["a"] = a.Receipt!, ["b"] = held["b"].Newest!.Receipt! }, CancellationToken.None);
         Assert.Equal((ReceiptState.Present, ReceiptState.Present), (states["a"], states["b"]));
+    }
+
+    /// <summary>
+    /// A database whose stream has another identity after this one (the source made a new generation, and a state from before it came back): asked for the
+    /// identity that is older, the stream says that it holds a message of another identity after everything of this one (Later), with or without the
+    /// receipt of this one (which says it in one more request: without it the stream is read back to this identity's newest change, also past a load of
+    /// the other). Asked for the newer identity: its newest change, nothing later. Asked for one it holds nothing of: nothing. (Found by a review: only
+    /// the newest change of the database was asked for, and one of another identity said nothing.)
+    /// </summary>
+    [Fact]
+    public async Task A_message_of_another_identity_stored_after_this_one_is_told()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using var sink = Sink();
+        await sink.StartAsync(CancellationToken.None);
+        await SendAsync(sink, Change("c1", "a", "t1"));
+        await SendAsync(sink, Change("c2", "a", "t2", "u"));
+        var receipt = sink.ReceiptOf("a")!; // of c2, the newest message of identity 1
+        await SendAsync(sink, Change("c1", "a", "t1", identity: "2"));
+        await SendAsync(sink, Change("c2", "a", "t1", "d", identity: "2"));
+        var held = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["a"] = Ask("a") }, CancellationToken.None);
+        Assert.Equal(("a:1:c2", "a:2:c2"), (held["a"].Newest?.MessageId, held["a"].Later?.MessageId));
+        held = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["a"] = Ask("a", receipt: receipt) }, CancellationToken.None);
+        Assert.Equal(("a:1:c2", "a:2:c2"), (held["a"].Newest?.MessageId, held["a"].Later?.MessageId));
+        held = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["a"] = Ask("a", "2") }, CancellationToken.None);
+        Assert.Equal(("a:2:c2", null), (held["a"].Newest?.MessageId, held["a"].Later?.MessageId));
+        held = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["a"] = Ask("a", "3") }, CancellationToken.None);
+        Assert.True(held["a"] is { Newest: null, Later: null, Failure: null }, $"{held["a"]}");
+        // a load of the newer identity behind its changes: the older identity is still older than all of it, the newer one's newest change is before the load
+        await SendAsync(sink, [Change("begin", "a", "t1", "l", "2"), .. Enumerable.Range(0, 300).Select(i => Change($"r{i}", "a", "t1", "r", "2")), Change("end", "a", "t1", "l", "2")]);
+        held = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["a"] = Ask("a") }, CancellationToken.None);
+        Assert.Equal(("a:1:c2", "a:2:end"), (held["a"].Newest?.MessageId, held["a"].Later?.MessageId));
+        held = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["a"] = Ask("a", "2") }, CancellationToken.None);
+        Assert.Equal(("a:2:c2", null), (held["a"].Newest?.MessageId, held["a"].Later?.MessageId));
     }
 
     /// <summary>Two databases whose names come to the same subject (<c>x.y</c> and <c>x_y</c>): a message says whose it is (lm-db), so the newest one is
@@ -818,13 +858,66 @@ public sealed class JetStreamSinkTests : IDisposable
         Assert.Equal(Destinations("x.y"), Destinations("x_y"));
         await SendAsync(sink, Change("u1", "x_y", "t"));
         await SendAsync(sink, Change("d1", "x.y", "t"));
-        var held = await sink.NewestChangesAsync(new[] { "x.y", "x_y" }.ToDictionary(d => d, Destinations), CancellationToken.None);
-        Assert.Equal("d1", held["x.y"]!.MessageId);
+        var held = await sink.NewestChangesAsync(new[] { "x.y", "x_y" }.ToDictionary(d => d, d => Ask(d)), CancellationToken.None);
+        Assert.Equal("x.y:1:d1", held["x.y"].Newest!.MessageId);
         Assert.False(held.ContainsKey("x_y"));
         await SendAsync(sink, Change("u2", "x_y", "t"));
         await SendAsync(sink, Change("d-r", "x.y", "t", "r"));
-        held = await sink.NewestChangesAsync(new[] { "x.y", "x_y" }.ToDictionary(d => d, Destinations), CancellationToken.None);
+        held = await sink.NewestChangesAsync(new[] { "x.y", "x_y" }.ToDictionary(d => d, d => Ask(d)), CancellationToken.None);
         Assert.Empty(held);
+    }
+
+    /// <summary>
+    /// A fetch that delivers nothing before the end of the window it reads is no answer: the message at the window's end is there, it has not come yet (a
+    /// slow server, a stream leader just elected; the test makes fetches deliver nothing, <see cref="JetStreamSink.Slow"/>). The database's newest change
+    /// is in the first window, behind 100 rows of a load. Two fetches that deliver nothing: waited for again, longer, and the right answer comes. Every fetch
+    /// delivers nothing: no answer (Failure), never "none" or an older change. Found by a review (before, an empty fetch was taken for the end of the
+    /// window, and the walk went on to older windows: here it came back with "none").
+    /// </summary>
+    [Fact]
+    public async Task A_fetch_that_delivers_nothing_is_no_answer()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using var sink = Sink();
+        await sink.StartAsync(CancellationToken.None);
+        await SendAsync(sink, Change("c1", "a", "t1"));
+        await SendAsync(sink, [Change("begin", "a", "t1", "l"), .. Enumerable.Range(0, 100).Select(i => Change($"r{i}", "a", "t1", "r")), Change("end", "a", "t1", "l")]);
+        async Task<StreamHolding> AskAsync() => (await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["a"] = Ask("a") }, CancellationToken.None))["a"];
+        var empty = 0;
+        try
+        {
+            JetStreamSink.Slow = () => Interlocked.Increment(ref empty) <= 2;
+            var twice = await AskAsync();
+            Assert.True(twice.Failure is null && twice.Newest?.MessageId == "a:1:c1", $"after two fetches that delivered nothing: {twice}");
+            JetStreamSink.Slow = () => true;
+            var never = await AskAsync();
+            Assert.True(never.Failure is not null && never.Newest is null && never.Later is null, $"no fetch delivered anything: {never}");
+        }
+        finally { JetStreamSink.Slow = null; }
+        Assert.Equal("a:1:c1", (await AskAsync()).Newest?.MessageId);
+    }
+
+    /// <summary>
+    /// A load of more than <see cref="JetStreamSink.LookBackLimit"/> rows behind a quiet database's newest change: how long a start takes to find that it cannot
+    /// tell (measured here; the rows are published on keys of their own so that they go out in parallel). It is said, not taken for "none".
+    /// </summary>
+    [Fact]
+    public async Task What_a_look_back_past_a_large_load_costs()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using var sink = Sink(ackTimeout: 30);
+        await sink.StartAsync(CancellationToken.None);
+        await SendAsync(sink, Change("c1", "a", "t1"));
+        var rows = JetStreamSink.LookBackLimit + 1000;
+        foreach (var chunk in Enumerable.Range(0, rows).Chunk(5000))
+            await (await sink.SendAsync([.. chunk.Select(i => { var m = Change($"r{i}", "a", "t1", "r"); return new SinkMessage { Database = m.Database, Destination = m.Destination, Key = $"a/{i % 64}", MessageId = m.MessageId, Payload = m.Payload, Headers = m.Headers }; })], CancellationToken.None)).WaitAsync(TimeSpan.FromMinutes(5));
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var held = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["a"] = Ask("a") }, CancellationToken.None);
+        sw.Stop();
+        Console.WriteLine($"{rows} rows of a load behind the newest change: answered in {sw.Elapsed.TotalSeconds:0.0} s ({(held.ContainsKey("a") ? held["a"].ToString() : "it cannot tell")})");
+        Assert.False(held.ContainsKey("a"), "more than the limit behind the newest change: it cannot tell");
     }
 
     private sealed class GapList(List<CaptureGap> gaps) : IGapLog

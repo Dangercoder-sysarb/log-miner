@@ -171,72 +171,154 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
         return states;
     }
 
-    /// <summary>Messages looked at before it cannot tell: a load of more rows than that behind the newest change of a database.</summary>
+    /// <summary>Messages of a database looked at before it cannot tell: rows of loads (or messages of another identity) behind the newest change.</summary>
     internal const int LookBackLimit = 100_000;
 
+    /// <summary>How long one database may take: longer is no answer (<see cref="StreamHolding.Failure"/>), neither "none" nor "cannot tell".</summary>
+    internal static TimeSpan LookBackTimeout { get; set; } = TimeSpan.FromSeconds(60);
+
+    /// <summary>How long a fetch that delivers nothing is waited for, each time (an empty fetch before the window's end is no answer: the messages are there).
+    /// More than a second each: the client refuses less.</summary>
+    internal static TimeSpan[] FetchWaits { get; set; } = [TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(15)];
+
+    /// <summary>For the tests: true makes a fetch deliver nothing, as a server does that is too slow for its wait (which a test cannot make it be).</summary>
+    internal static Func<bool>? Slow { get; set; }
+
     /// <summary>
-    /// The newest change of each database the stream holds (<see cref="ISink.NewestChangesAsync"/>): the newest message on the database's subjects, in one
-    /// request ($JS.API.STREAM.MSG.GET with <c>last_by_subj</c> and the wildcard filter; measured on nats-server 2.15.3: the highest sequence of all subjects
-    /// that match, a heartbeat's subject does not). While that is a row or a marker of a load (<c>lm-op</c> other than c, u, d), the newest before it, read
-    /// from further back in windows that grow, through an ordered consumer of the filter that delivers headers only (a request per message would take
-    /// minutes after a load of every database), up to <see cref="LookBackLimit"/> messages. A subject is not an identity: two databases can share a
-    /// sanitised one, so a message of another database (<c>lm-db</c>) makes the answer ambiguous (left out: cannot tell).
+    /// What the stream holds of each database (<see cref="ISink.NewestChangesAsync"/>), in the order of its sequence numbers: the newest message on the
+    /// database's subjects, in one request ($JS.API.STREAM.MSG.GET with <c>last_by_subj</c> and the wildcard filter; measured on nats-server 2.15.3: the highest
+    /// sequence of all subjects that match, a heartbeat's subject does not). Its <c>Nats-Msg-Id</c> says its identity (<see cref="StreamQuery.IdPrefix"/>).
+    /// <list type="bullet">
+    /// <item>A change of this identity: that is the newest.</item>
+    /// <item>A message of another identity: it came after everything of this one there is (<see cref="StreamHolding.Later"/>), if there is any. The receipt
+    /// names a message of this one: when that is still there, it says so in one more request; otherwise further back.</item>
+    /// <item>A row or a marker of a load of this identity: the newest change is before it, further back.</item>
+    /// </list>
+    /// Further back is read in windows that grow, through an ephemeral consumer of the filter that delivers headers only (a request per message would take
+    /// minutes after a load of every database) and is deleted after each window, up to <see cref="LookBackLimit"/> messages of the database. That needs
+    /// <c>$JS.API.CONSUMER.CREATE</c>, <c>MSG.NEXT</c> and <c>DELETE</c> on the stream (docs/kubernetes.md). A fetch that delivers nothing before the window's
+    /// end is waited for again, longer; one that still does not, or a database that takes longer than <see cref="LookBackTimeout"/> altogether, is no answer
+    /// (<see cref="StreamHolding.Failure"/>): before, an empty fetch was taken for the end of the window, and an older change (or none) came back as the newest.
+    /// A subject is not an identity: two databases can share a sanitised one, so a message of another database (<c>lm-db</c>) makes the answer ambiguous
+    /// (left out: cannot tell).
     /// </summary>
-    public async ValueTask<IReadOnlyDictionary<string, HeldChange?>> NewestChangesAsync(IReadOnlyDictionary<string, string> streams, CancellationToken ct)
+    public async ValueTask<IReadOnlyDictionary<string, StreamHolding>> NewestChangesAsync(IReadOnlyDictionary<string, StreamQuery> streams, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(streams);
         var c = _current ?? throw new InvalidOperationException("sink not started");
         var js = new NatsJSContext(c.Nats);
         var stream = await js.GetStreamAsync(options.StreamName, cancellationToken: ct);
-        var answers = new ConcurrentDictionary<string, HeldChange?>(StringComparer.Ordinal);
+        var answers = new ConcurrentDictionary<string, StreamHolding>(StringComparer.Ordinal);
         await Parallel.ForEachAsync(streams, new ParallelOptions { MaxDegreeOfParallelism = 16, CancellationToken = ct }, async (s, token) =>
         {
-            var (told, change) = await NewestChangeAsync(js, stream, s.Key, s.Value, token);
-            if (told) answers[s.Key] = change;
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+            limit.CancelAfter(LookBackTimeout);
+            try
+            {
+                if (await HoldingAsync(js, stream, s.Key, s.Value, limit.Token) is { } held) answers[s.Key] = held;
+            }
+            catch (Exception ex) when (!token.IsCancellationRequested)
+            {
+                answers[s.Key] = new StreamHolding(null, Failure: ex is OperationCanceledException
+                    ? $"the stream {options.StreamName} did not say within {LookBackTimeout.TotalSeconds:0} s what it holds of the database"
+                    : $"{ex.GetType().Name}: {ex.Message} (reading the stream back past a load needs $JS.API.CONSUMER.CREATE.{options.StreamName}.>, $JS.API.CONSUMER.MSG.NEXT.{options.StreamName}.> and " +
+                      $"$JS.API.CONSUMER.DELETE.{options.StreamName}.>: docs/kubernetes.md)");
+            }
         });
         return answers;
     }
 
-    private static async Task<(bool Told, HeldChange? Change)> NewestChangeAsync(NatsJSContext js, INatsJSStream stream, string database, string filter, CancellationToken ct)
+    /// <summary>Null: it cannot tell.</summary>
+    private static async Task<StreamHolding?> HoldingAsync(NatsJSContext js, INatsJSStream stream, string database, StreamQuery query, CancellationToken ct)
     {
         var db = EventEncoder.HeaderValue(database);
-        if (await MessageAsync(stream, new StreamMsgGetRequest { LastBySubj = filter }, ct) is not { } newest) return (true, null);
-        var (headers, kind) = Read(newest, db);
-        if (kind == Kind.Other) return (false, null);
-        if (kind == Kind.Change) return (true, Held(stream, newest, headers));
-        // the newest message of the database is a load's: the newest change is before it
-        var end = newest.Seq;
+        if (await MessageAsync(stream, new StreamMsgGetRequest { LastBySubj = query.Destinations }, ct) is not { } top) return new StreamHolding(null);
+        var (headers, kind) = Read(top, db);
+        if (kind == Kind.Other) return null;
+        bool Own(string? id) => id?.StartsWith(query.IdPrefix, StringComparison.Ordinal) == true;
+        var mine = Own(Id(headers));
+        if (mine && kind == Kind.Change) return new StreamHolding(Held(stream, top, headers));
+        // of another identity, and the newest: after everything of this one there is. The receipt names a message of this one
+        if (!mine && query.Receipt is { } receipt && SeqOf(receipt, stream) is { } at && at < top.Seq && await MessageAsync(stream, new StreamMsgGetRequest { Seq = at }, ct) is { } acknowledged)
+        {
+            var (h, k) = Read(acknowledged, db);
+            if (k != Kind.Other && Own(Id(h))) return new StreamHolding(k == Kind.Change ? Held(stream, acknowledged, h) : null, Held(stream, top, headers));
+        }
+        // further back: to the newest change of this identity (past rows of its loads), or, when the newest message is another identity's, to anything of this one
+        var end = top.Seq;
         var first = Math.Max(1, stream.Info.State.FirstSeq);
         var looked = 0;
-        for (ulong span = 256; end > first; span = Math.Min(span * 16, ulong.MaxValue / 32))
+        ulong? found = null;
+        var any = mine;
+        for (ulong span = 256; end > first && found is null && (mine || !any); span = Math.Min(span * 16, ulong.MaxValue / 32))
         {
             var from = end - first > span ? end - span : first;
-            var consumer = await js.CreateOrderedConsumerAsync(stream.Info.Config.Name!, new NatsJSOrderedConsumerOpts
+            var window = await WindowAsync(js, stream, query.Destinations, from, end, LookBackLimit - looked, ct);
+            if (window is null) return null; // more than it looks at
+            looked += window.Count;
+            foreach (var m in window)
             {
-                FilterSubjects = [filter], DeliverPolicy = ConsumerConfigDeliverPolicy.ByStartSequence, OptStartSeq = from, HeadersOnly = true,
-            }, ct);
-            ulong? last = null;
-            for (var reached = false; !reached;)
-            {
-                var got = 0;
-                await foreach (var m in consumer.FetchAsync<byte[]>(new NatsJSFetchOpts { MaxMsgs = 1000, Expires = TimeSpan.FromSeconds(2) }, cancellationToken: ct))
-                {
-                    got++;
-                    var seq = m.Metadata?.Sequence.Stream ?? 0;
-                    if (seq >= end) { reached = true; break; }
-                    if (++looked > LookBackLimit) return (false, null);
-                    string? Get(string name) => m.Headers is { } h && h.TryGetValue(name, out var v) ? v.ToString() : null;
-                    if (Get("lm-db") != db) return (false, null);
-                    if (Get("lm-op") is "c" or "u" or "d") last = seq;
-                }
-                if (got == 0) reached = true; // the window's end went away meanwhile
+                if (m.Db != db) return null;
+                if (!Own(m.Id)) continue;
+                any = true;
+                if (m.Op is "c" or "u" or "d") found = m.Seq;
             }
-            if (last is { } at)
-                return await MessageAsync(stream, new StreamMsgGetRequest { Seq = at }, ct) is { } change ? (true, Held(stream, change, Read(change, db).Headers)) : (false, null);
             end = from;
         }
-        return (true, null); // of the database there are rows and markers of loads only
+        var later = mine || !any ? null : Held(stream, top, headers);
+        if (found is not { } change) return new StreamHolding(null, later);
+        return await MessageAsync(stream, new StreamMsgGetRequest { Seq = change }, ct) is { } newest ? new StreamHolding(Held(stream, newest, Read(newest, db).Headers), later)
+            : throw new NatsJSException($"message {change} of the stream went away while it was read");
     }
+
+    private sealed record Seen(ulong Seq, string? Db, string? Op, string? Id);
+
+    /// <summary>The messages of the filter from <paramref name="from"/> up to (not including) <paramref name="end"/>, headers only, in order; null: more than
+    /// <paramref name="budget"/>.</summary>
+    private static async Task<List<Seen>?> WindowAsync(NatsJSContext js, INatsJSStream stream, string filter, ulong from, ulong end, int budget, CancellationToken ct)
+    {
+        var name = stream.Info.Config.Name!;
+        var consumer = await js.CreateOrUpdateConsumerAsync(name, new ConsumerConfig
+        {
+            // named, so that the request's subject has the name ($JS.API.CONSUMER.CREATE.<stream>.<name>, what a permission names, docs/kubernetes.md), and
+            // a list of one filter: with FilterSubject the client puts it in that subject too, and nats-server 2.15 refuses a wildcard there
+            Name = $"logminer-{Guid.NewGuid():N}", FilterSubjects = [filter], DeliverPolicy = ConsumerConfigDeliverPolicy.ByStartSequence, OptStartSeq = from, HeadersOnly = true, AckPolicy = ConsumerConfigAckPolicy.None,
+            InactiveThreshold = TimeSpan.FromSeconds(30), MemStorage = true, NumReplicas = 1,
+        }, ct);
+        try
+        {
+            var seen = new List<Seen>();
+            for (var empty = 0; ;)
+            {
+                var got = 0;
+                if (Slow?.Invoke() != true)
+                await foreach (var m in consumer.FetchAsync<byte[]>(new NatsJSFetchOpts { MaxMsgs = 1000, Expires = FetchWaits[Math.Min(empty, FetchWaits.Length - 1)] }, cancellationToken: ct))
+                {
+                    got++;
+                    var seq = m.Metadata?.Sequence.Stream ?? throw new NatsJSException("a message of the stream came without its sequence number");
+                    if (seq >= end) return seen;
+                    if (seen.Count >= budget) return null;
+                    string? Get(string header) => m.Headers is { } h && h.TryGetValue(header, out var v) ? v.ToString() : null;
+                    seen.Add(new Seen(seq, Get("lm-db"), Get("lm-op"), Get("Nats-Msg-Id")));
+                }
+                // the message at the window's end (or one after it) matches the filter: a fetch that brings nothing has not got there yet
+                if (got > 0) empty = 0;
+                else if (++empty == FetchWaits.Length) throw new TimeoutException($"the stream delivered nothing of {filter} after sequence {(seen.Count > 0 ? seen[^1].Seq : from - 1)}, before {end}, within {FetchWaits.Sum(w => w.TotalSeconds):0} s");
+            }
+        }
+        finally
+        {
+            try { await js.DeleteConsumerAsync(name, consumer.Info.Name, CancellationToken.None).AsTask().WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None); }
+            catch (Exception) { /* it goes away by itself when it is inactive */ }
+        }
+    }
+
+    private static string? Id(List<KeyValuePair<string, string>> headers) => headers.FirstOrDefault(h => h.Key == "Nats-Msg-Id").Value;
+
+    /// <summary>The stream sequence a receipt of this sink names (<see cref="ReceiptOf"/>).</summary>
+    private static ulong? SeqOf(string receipt, INatsJSStream stream) =>
+        receipt.Split('|', 5) is ["js", var name, var created, var seq, _] && name == Uri.EscapeDataString(stream.Info.Config.Name!)
+        && created == stream.Info.Created.UtcTicks.ToString(System.Globalization.CultureInfo.InvariantCulture) && ulong.TryParse(seq, out var s) ? s : null;
 
     private enum Kind { Change, Load, Other }
 
