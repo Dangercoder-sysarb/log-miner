@@ -115,8 +115,8 @@ and `COMMIT` waits as long as Postgres does: with a synchronous standby that doe
 its log (*tested*: `A_commit_waiting_for_a_synchronous_standby_is_not_acknowledged_by_the_command_timeout`,
 `A_disposal_does_not_acknowledge_a_commit_that_waits_for_the_standby`). A `COMMIT` that comes back with a warning (a cancel somebody else sent,
 `pg_cancel_backend`) is not acknowledged: the call faults (*tested*: `A_commit_whose_wait_for_the_standby_was_cancelled_is_not_acknowledged`). A
-`statement_timeout` of the role does not end the wait: Postgres turns it off before it commits (*measured*:
-`A_statement_timeout_does_not_end_the_wait_for_the_standby`). A network that goes away while `COMMIT` waits is noticed by TCP keepalive,
+`statement_timeout` of the role does not end the wait: Postgres turns it off before it commits (*measured*, with a control that the timeout cancels
+a statement of the same sessions: `A_statement_timeout_does_not_end_the_wait_for_the_standby`). A network that goes away while `COMMIT` waits is noticed by TCP keepalive,
 which the sink turns on unless the connection string sets it (`Tcp Keepalive Time=30`, `Tcp Keepalive Interval=10`: about two minutes; not tested).
 
 **Every transaction writes.** Postgres waits for a synchronous standby only at the commit of a transaction that wrote (*measured* on Postgres 17.12:
@@ -157,8 +157,8 @@ with the rows, so they go back with them, while a consumer's deletes only touch 
   release, is checked by its next call or at the next start). When the destination went
   back, the sink fails for good (the service starts the run again), stores nothing more, and nothing is released: newer rows would otherwise come
   before the repetition of the lost ones. The audit takes what it expects before it reads the receipts, so a call that commits meanwhile is never
-  taken for a destination that went back (*tested*: `An_audit_beside_calls_of_its_streams_never_takes_them_for_a_go_back`, 26,928 audits beside
-  4,067 calls); an audit whose connection broke (a pooled connection the server or the network closed while it was idle) asks again on a new one
+  taken for a destination that went back (*tested*: `An_audit_beside_calls_of_its_streams_never_takes_them_for_a_go_back`: 26,928 and 25,110
+  audits beside 4,067 and 3,092 calls in two runs); an audit whose connection broke (a pooled connection the server or the network closed while it was idle) asks again on a new one
   before it reports that Postgres cannot be asked (*tested*: `An_audit_on_a_connection_closed_while_idle_asks_again`).
 - **A call sent again while an earlier attempt's `COMMIT` still runs** (it waits for a standby, or a slow disk) waits in its insert for that commit,
   and reads the receipts after it: what it acknowledges is the destination's newest receipt, never the one from before, so a later go-back behind

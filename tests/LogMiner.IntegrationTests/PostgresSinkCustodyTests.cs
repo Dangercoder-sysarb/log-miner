@@ -161,7 +161,15 @@ public sealed class PostgresSinkCustodyTests(ITestOutputHelper output) : IAsyncL
     public async Task A_statement_timeout_does_not_end_the_wait_for_the_standby()
     {
         if (await SkipStandbyAsync()) return;
-        var sink = await StartedAsync(("ConnectionString", Cs(b => b.Options = "-c statement_timeout=1s")));
+        var timed = Cs(b => b.Options = "-c statement_timeout=1s");
+        // the control: a session of that connection string has the timeout (a statement longer than it is cancelled)
+        await using (var session = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(timed) { ApplicationName = "logminer-tests", Pooling = false }.ConnectionString))
+        {
+            await session.OpenAsync();
+            await using var sleep = new NpgsqlCommand("SELECT pg_sleep(3)", session);
+            Assert.Equal("57014", (await Assert.ThrowsAsync<PostgresException>(() => sleep.ExecuteNonQueryAsync())).SqlState);
+        }
+        var sink = await StartedAsync(("ConnectionString", timed));
         await SendAsync(sink, Msg("before"));
         Task call;
         try

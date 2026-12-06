@@ -143,6 +143,7 @@ Tables need a primary key or a unique clustered index. From code: `CaptureEngine
 dotnet test tests/LogMiner.Core.Tests            # properties + stateful models (no server needed)
 $env:LOGMINER_SOAK = 10                          # ten times as many random histories against the real engine
 dotnet test tests/LogMiner.IntegrationTests      # needs the local SQL Server with the LogMinerTdeCert certificate, and nats-server (LOGMINER_NATS_SERVER)
-                                                 # and for the Postgres sink LOGMINER_PG_CS (and LOGMINER_PG_RESTART, a command that restarts it)
+                                                 # and for the Postgres sink LOGMINER_PG_CS (and LOGMINER_PG_RESTART, a command that restarts it;
+                                                 # LOGMINER_PG_STANDBY_CS, _NAME, _STOP and _START for a real streaming standby of it)
 dotnet run --project tools/LogMiner.Lab -c Release -- e2e --dbs 1200 --tps 200 --seconds 40   # latency benchmark (NATS on :4222)
 ```
