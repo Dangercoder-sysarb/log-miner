@@ -389,7 +389,7 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
 | `SqlStateStoreTests` (integration) | checkpoints round trip; standby takes over when the active instance dies; a fenced instance cannot overwrite |
 | `FormatGoldenTests` | message ids, headers, the JSON envelope, spool records (of both layouts) and checkpoints as literal bytes and strings: taken before the sink and source seams were cut, unchanged since |
 | `StreamPositionProperties` | positions are bytes: SQL Server's order as (commit LSN, sequence), read back exactly, compared as unsigned bytes |
-| `PluginTests` (integration, no server) | a source and a sink of their own project, built against `LogMiner.Abstractions` alone, in the service's host: the standby does not touch the destination, order per stream, heartbeats not counted, a failed run started again, probes, `/metrics` and the health line |
+| `PluginTests` (integration, no server) | a source and a sink of their own project, built against `LogMiner.Abstractions` alone, in the service's host: the standby does not touch the destination, order per stream, heartbeats not counted, a failed run started again, a source's exit code ending the process, probes, `/metrics` and the health line |
 
 **Mutation-tested**: planted bugs that the tests must catch.
 * **Stream and spool (8 of 8 caught):** checkpoint ignoring open transactions, release beyond the durable checkpoint,

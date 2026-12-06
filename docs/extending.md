@@ -117,7 +117,8 @@ and in `src/LogMiner.Service/LogMiner.Service.csproj` a `<ProjectReference>` to 
 ## What is tested, and what is not
 
 - *Tested*: a source and a sink of another project, built against `LogMiner.Abstractions` alone, run in the service's host: the standby is ready and
-  does not touch the destination, the run publishes in order and its heartbeats are not counted, a failing run is started again, and the probes,
+  does not touch the destination, the run publishes in order and its heartbeats are not counted, a failing run is started again, an exit code
+  ends the process, and the probes,
   `/metrics` and the health line show it (`PluginTests`). The SQL Server source through the same seam passes the service's tests (`ServiceTests`,
   `ContainerSettingsTests`), and its `/metrics` and log lines were compared with those of the version before the seam: the same apart from the
   times and counts that move.
