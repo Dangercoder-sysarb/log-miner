@@ -276,20 +276,27 @@ whole `ConnectionString`, not both. Tables, guarantees and how to consume: [post
 | `Port` | 5432 | |
 | `Database` | the user's name | |
 | `User` / `Password` | | the role; the password is a **secret** |
-| `SslMode` | `VerifyFull` | `VerifyFull` (encrypted, the certificate and its name checked), `VerifyCA`, `Require` (encrypted, the certificate NOT checked), `Prefer`, `Allow`, `Disable` |
+| `SslMode` | `VerifyFull` | `VerifyFull` (encrypted, the certificate and its name checked), `VerifyCA`, `Require` (encrypted, the certificate NOT checked), `Prefer`, `Allow`, `Disable`; `VerifyFull` also for a `ConnectionString` that does not name `SSL Mode` |
 | `RootCertificate` | | PEM file of the CA that signed the server's certificate, when the system does not trust it |
 | `ClientCertificate` / `ClientKey` | | client certificate and key, if the server checks clients by certificate (not tested here) |
 | `ConnectTimeoutSeconds` | 15 | |
 | `Options` | | more Npgsql keywords, e.g. `Keepalive=30;Target Session Attributes=primary` (not the ones above) |
 | `ConnectionString` | | instead of all of the above: a whole Npgsql connection string (**secret** if it holds a password) |
-| `Schema` | `logminer` | the schema of the tables; lower-case letters, digits and `_` |
-| `ManageSchema` | `true` | create the schema and the tables when they are missing (never changes what exists) |
+| `Schema` | `logminer` | the schema of the tables; lower-case letters, digits and `_`. One per miner (`Owner`) |
+| `Owner` | `LogMiner__ServerName` | the miner the schema belongs to, recorded in the destination's row when the first sink makes it; a sink of another miner is refused at the start, so give each miner a `Schema` of its own ([postgres.md](postgres.md#one-miner-per-schema)) |
+| `ManageSchema` | `true` | create the schema and the tables when they are missing (never changes what exists; on a schema that has its tables a start runs no DDL) |
 | `MaxConnections` | 16 | transactions at a time, each on a pooled connection (the pool has two more, for the audit and the start) |
 | `MaxPayloadBytes` | 67108864 (64 MiB) | larger events come with their largest values marked as unavailable |
 | `AllowUndurableCommits` | `false` | `true`: accept a Postgres with `synchronous_commit` or `fsync` off, which may lose what it acknowledged in a crash |
 
-A file setting is checked at start: a missing file means the Secret is not mounted. A Postgres that acknowledges commits it may lose is refused when a
-run starts (the log names the setting), and the service tries again.
+Whichever form is used, the sink adds what the connection string does not say itself: `SSL Mode=VerifyFull` (a `ConnectionString`; the parts
+default to it too), `Target Session Attributes=read-write` when `Host` names several hosts (the audit must read the primary, not a standby that
+lags; Npgsql takes none with one host), and TCP keepalive (`Tcp Keepalive Time=30`, `Tcp Keepalive Interval=10`: a `COMMIT` waits without a
+timeout, and a network that goes away is noticed by TCP). `Command Timeout=0` (no limit) is refused, exit code 2: every statement but `COMMIT`
+needs one.
+
+A file setting is checked at start: a missing file means the Secret is not mounted. A Postgres that acknowledges commits it may lose (or an `UNLOGGED`
+table), and a schema of another miner, are refused when a run starts (the log says why), and the service tries again.
 
 ### Capture
 

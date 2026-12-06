@@ -9,16 +9,18 @@ and how a consumer reads them. The settings are in [kubernetes.md](kubernetes.md
 
 | | |
 |---|---|
-| **Order** | Per key (by default per database): the rows of a key have ascending `seq` in the order the database committed them. Across keys, `seq` order is *not* the order in which rows become visible: read per key, or delete what you processed ([consuming](#consuming)). |
+| **Order** | Per key (by default per database): the rows of a key have ascending `seq` in the order the database committed them. The calls of one stream (database) are stored one at a time, so its rows commit in the order of `seq`. Across streams, `seq` order is *not* the order in which rows become visible: read per key, or delete what you processed ([consuming](#consuming)). |
 | **De-duplication** | Exact while the row is in the table: `message_id` is unique, and a message sent again is not stored again. After a consumer deleted a row, a message sent again is stored again, behind newer rows. |
-| **Durability** | A call is acknowledged when its `COMMIT` has returned. A Postgres with `synchronous_commit` or `fsync` off is refused, unless `AllowUndurableCommits`. |
+| **Durability** | A call is acknowledged when its `COMMIT` has returned without a warning. `COMMIT` is never cancelled and every transaction writes, so with a synchronous standby nothing is acknowledged that the standby has not confirmed. A Postgres with `synchronous_commit` or `fsync` off, and an `UNLOGGED` table, are refused, unless `AllowUndurableCommits`. |
 | **Losses** | A Postgres restored from an older backup, or a standby that took over without the newest commits, is noticed through `receipts`: the miner stops releasing log and publishes again what SQL Server still has (since its safe position, `ReleaseIntervalMs` back). |
+| **One miner per schema** | A schema belongs to the miner (`LogMiner__ServerName`) that made its destination's row; a sink of another miner is refused at the start ([why](#one-miner-per-schema)). |
 | **Retention** | The consumer's: delete the rows you processed. The sink never deletes. |
 | **Payload** | `bytea`, byte for byte as encoded. Not `json` or `jsonb`: see [Values](#values-and-names). |
 
 ## Tables
 
-The sink creates what is missing in its schema (`Schema`, default `logminer`; `ManageSchema`, default `true`) and never changes what exists:
+The sink creates what is missing in its schema (`Schema`, default `logminer`; `ManageSchema`, default `true`), with the index of a table it creates,
+and never changes what exists:
 
 ```sql
 CREATE TABLE logminer.events (
@@ -33,12 +35,12 @@ CREATE TABLE logminer.events (
     headers      jsonb,                  -- {"lm-db": ..., "lm-table": ..., "lm-op": ..., "lm-commit-lsn": ...}
     payload      bytea NOT NULL,         -- the JSON envelope (nats.md, "Payload")
     stored_at    timestamptz NOT NULL DEFAULT now());
-CREATE INDEX events_key_seq ON logminer.events (key, seq);
+CREATE INDEX events_key_seq ON logminer.events (hashtextextended(key, 0), seq);  -- a hash: a key can be longer than a btree entry holds
 
-CREATE TABLE logminer.destination (id uuid PRIMARY KEY, created timestamptz NOT NULL DEFAULT now());
-CREATE UNIQUE INDEX destination_one_row ON logminer.destination ((true));  -- exactly one row: the destination's identity
+CREATE TABLE logminer.destination (id uuid PRIMARY KEY, owner text NOT NULL, created timestamptz NOT NULL DEFAULT now());
+CREATE UNIQUE INDEX destination_one_row ON logminer.destination ((true));  -- exactly one row: the destination's identity and its miner
 
-CREATE TABLE logminer.receipts (        -- the newest message acknowledged of each stream
+CREATE TABLE logminer.receipts (        -- the newest message acknowledged of each stream, written by every call of the stream
     database text PRIMARY KEY, seq bigint NOT NULL, message_id text NOT NULL, stored_at timestamptz NOT NULL DEFAULT now());
 
 CREATE TABLE logminer.heartbeats (      -- the newest heartbeat of each stream
@@ -46,19 +48,28 @@ CREATE TABLE logminer.heartbeats (      -- the newest heartbeat of each stream
 ```
 
 - **`events`** holds the changes, rows of historical loads and their markers, one row per message, in the order of `seq` per key.
-- **`destination`** has one row, made once by the first sink that starts: the destination's identity, in every receipt. A schema that is dropped
-  and created again is another destination, and the miner records a gap for every database (nothing that was published before is there).
-- **`receipts`** has the newest acknowledged message of each stream, written in the same transaction as its rows. It is the destination's memory of
-  what it acknowledged, which a consumer's retention never touches ([losses](#when-postgres-goes-back)). Do not change it.
+- **`destination`** has one row, made once by the first sink that starts: the destination's identity, in every receipt, and `owner`, the miner it
+  belongs to ([one miner per schema](#one-miner-per-schema)). A schema that is dropped and created again is another destination, and the miner
+  records a gap for every database (nothing that was published before is there).
+- **`receipts`** has the newest acknowledged message of each stream, written in the same transaction as its rows by every call of the stream, also
+  one whose messages were all stored before (`stored_at`: when a call last wrote it). It is the destination's memory of what it acknowledged, which
+  a consumer's retention never touches ([losses](#when-postgres-goes-back)). Do not change it.
 - **`heartbeats`**: a heartbeat says that a stream is alive and carries no data. It is upserted here, the newest per stream, and never stored in
   `events` or counted as a message of its stream.
 
 Tables made by somebody else (`ManageSchema` = `false`, or a script) are used as they are, if they have what the sink relies on, which it checks
-at the start and refuses with what is missing: the columns above with these types, a unique index on `events (message_id)` alone, on
-`receipts (database)` and on `heartbeats (database)`, and an identity on `events.seq` that counts up by a positive step with a cache of 1 (with a
-cache, sessions hand out numbers out of order). The sink inserts the destination's row when it is missing. Its role needs `USAGE` on the schema,
-`SELECT, INSERT` on `events` and `destination`, `SELECT, INSERT, UPDATE` on `receipts` and `heartbeats`, and `USAGE, SELECT` on the identity's
-sequence (and `CREATE` on the database or schema to create them).
+at the start and refuses with what is missing: the columns above with these types, permanent tables (not `UNLOGGED`: Postgres empties one in a
+crash, after it acknowledged its rows), a unique index on `events (message_id)` alone, on `receipts (database)` and on `heartbeats (database)`, and
+an identity on `events.seq` that counts up by a positive step with a cache of 1 (with a cache, sessions hand out numbers out of order). The sink
+inserts the destination's row when it is missing. With `ManageSchema` = `true` it looks first and creates only what is missing (waiting at most 10 s
+for a lock): on a schema that has its four tables a start runs no DDL at all, so it takes no lock (it does not wait behind a consumer's open
+transaction on `events`) and needs no right to create.
+
+**Rights.** On tables that are there, with either setting of `ManageSchema`: `USAGE` on the schema, `SELECT, INSERT` on `events` and `destination`,
+`SELECT, INSERT, UPDATE` on `receipts` and `heartbeats`, and `SELECT` on the identity's sequence (`events_seq_seq`). To let the sink create what is
+missing: `CREATE` on the database when the schema is missing, `CREATE` on the schema when tables are missing (the role then owns what it creates).
+*Tested* with roles that have exactly these rights (`A_role_with_the_documented_rights_works`: tables there, with and without `ManageSchema`; a
+schema there whose tables the role creates).
 
 ## Guarantees
 
@@ -67,7 +78,14 @@ sequence (and `CREATE` on the database or schema to create them).
 A call of the miner holds the messages of one database (the key) in commit order. The sink inserts them in one statement, in the call's order,
 and Postgres numbers the rows as it inserts them; every call checks that the numbers it got ascend in its order (from what the insert returns) and
 fails otherwise. The miner sends a key's next call only after the previous one was acknowledged, so a key's rows are numbered and committed in
-its order. Calls of different keys run in parallel on pooled connections (`MaxConnections`, default 16).
+its order. Calls of different streams run in parallel on pooled connections (`MaxConnections`, default 16).
+
+**The calls of one stream run one at a time.** A stream's receipt is the newest `seq` acknowledged of it, and stands for every row of the stream
+below it only if the stream's rows commit in the order of their numbers. Two calls of one stream with different keys (the sink contract allows them
+at once; the miner sends one call per database at a time anyway) would not: one could take higher numbers and commit while the other, with lower
+ones, had not, and a restore (or a standby's state) of that moment would lose the lower ones with the receipt not behind. So the sink starts a
+transaction of a stream only after the previous one's `COMMIT` returned (*tested*: `Calls_of_one_stream_commit_in_the_order_of_their_numbers`,
+which without it saw the second call commit first and a restore to that moment pass the audit).
 
 **`seq` across keys is not commit order.** A row gets its number at the insert and becomes visible at the commit. While the transaction of one
 database is committing, another database's transaction can take a higher number and commit first: a reader then sees the higher number before the
@@ -78,7 +96,9 @@ keys (`WHERE seq > <the last seq read>`) passes over that row for good. Within a
 
 `INSERT ... ON CONFLICT (message_id) DO NOTHING`: a message the miner sends again (after a restart, or a failure that rewound a database) is not
 stored again, however long after, while its row is in the table. A row a consumer has deleted is stored again when its message comes again; it
-comes behind newer rows, and a consumer passes over it by its position as [nats.md](nats.md#writing-a-consumer) says. Rows of a historical load have
+comes behind newer rows, and a consumer passes over it by its position as [nats.md](nats.md#writing-a-consumer) says. A message the insert did not
+store is looked up in the same transaction, after the insert: it was there before, or a trigger or a rule on `events` kept it out, and then the
+call faults and nothing of it is stored (*tested*: `A_message_the_insert_did_not_store_is_not_acknowledged`). Rows of a historical load have
 an id of their own for every reading of a chunk (nats.md), so a chunk read again is stored again; they are upserts.
 
 ### Durability
@@ -88,13 +108,41 @@ outcome is unknown) faults, and nothing of it is visible unless it was committed
 already is not stored twice. A `COMMIT` that is on disk while Postgres waits for a synchronous standby, and whose session ends meanwhile, is such a
 call: it faults although its rows are there, and sent again it stores nothing twice (*tested*).
 
+**`COMMIT` is never cancelled, and has no timeout.** Npgsql's command timeout, and a disposal, would send Postgres a cancel, and Postgres ends a
+cancelled wait for a synchronous standby by committing without the standby, with a warning (*the transaction has already committed locally, but
+might not have been replicated*). So every statement of a call but `COMMIT` has the command timeout (`Command Timeout=0`, no limit, is refused),
+and `COMMIT` waits as long as Postgres does: with a synchronous standby that does not answer, the call waits, unacknowledged, and SQL Server keeps
+its log (*tested*: `A_commit_waiting_for_a_synchronous_standby_is_not_acknowledged_by_the_command_timeout`,
+`A_disposal_does_not_acknowledge_a_commit_that_waits_for_the_standby`). A `COMMIT` that comes back with a warning (a cancel somebody else sent, or a
+`statement_timeout` of the role) is not acknowledged: the call faults (*tested* with `pg_cancel_backend`:
+`A_commit_whose_wait_for_the_standby_was_cancelled_is_not_acknowledged`). A network that goes away while `COMMIT` waits is noticed by TCP keepalive,
+which the sink turns on unless the connection string sets it (`Tcp Keepalive Time=30`, `Tcp Keepalive Interval=10`: about two minutes; not tested).
+
+**Every transaction writes.** Postgres waits for a synchronous standby only at the commit of a transaction that wrote (*measured* on Postgres 17.12:
+a transaction that only took a transaction id, only read, or whose insert met only conflicts, committed at once while the standby was away; one
+that updated a row to the same values waited). Every call writes the receipts of the streams it has data of, also when they do not move, and a call
+of heartbeats writes them: so a call made only of messages stored before (sent again after its first attempt faulted, its commit on the primary
+only) waits for the standby behind that commit, and is acknowledged once the standby has it (*tested*:
+`Messages_sent_again_are_not_acknowledged_until_a_synchronous_standby_has_their_commit`). A message must therefore name its stream (`Database`):
+one without is refused, as a heartbeat without one always was.
+
+**What the receipts, the audit and `Present` vouch for.** They are read on the server the sink is connected to, the primary (with several hosts it
+connects to the primary: `Target Session Attributes=read-write`, unless the connection string says otherwise): that it holds what was acknowledged.
+With a synchronous standby, every commit the sink acknowledged was also confirmed by the standby, at the level `synchronous_commit` asks for (with
+`on`, flushed to its disk), for the two reasons above. The primary may hold more than the standby (the commit of a call that faulted because its
+wait was cancelled), and the audit does not see that difference; the log is released only behind acknowledged positions, which the standby has.
+With an asynchronous standby nothing waits for it: a failover loses what it had not received, and the receipts show it afterwards
+([next section](#when-postgres-goes-back)).
+
 With `synchronous_commit = off`, Postgres acknowledges a commit before it is on disk and loses the last of them in a crash; with `fsync = off`, a
 crash can lose anything. Either makes an acknowledgement a promise Postgres may forget, so the sink refuses it, at the start and in every
 transaction (the setting can be a role's or a database's default, and is the session's): `LogMiner__Sink__Postgres__AllowUndurableCommits=true`
-accepts it. A refusal at the start ends the run with that message, and the service tries again (1 s, doubling to 30 s), as it does when Postgres is
-not there; it is not exit code 2, because the settings are checked before the start without touching the destination (a standby checks them too).
-What a crash took with `synchronous_commit = off` is noticed through the receipts like any other loss (next section), and republished when it is
-within `ReleaseIntervalMs`; that was not measured.
+accepts it. An `UNLOGGED` table (made by somebody else, or `ALTER TABLE ... SET UNLOGGED` later) is the same: Postgres empties it in a crash while
+the logged receipts stay, and the loss would look like a consumer's delete; it is refused at the start and in every call, unless
+`AllowUndurableCommits` (*tested*: `An_unlogged_table_is_refused`). A refusal at the start ends the run with that message, and the service tries
+again (1 s, doubling to 30 s), as it does when Postgres is not there; it is not exit code 2, because the settings are checked before the start
+without touching the destination (a standby checks them too). What a crash took with `synchronous_commit = off` is noticed through the receipts like
+any other loss (next section), and republished when it is within `ReleaseIntervalMs`; that was not measured.
 
 ### When Postgres goes back
 
@@ -107,16 +155,25 @@ with the rows, so they go back with them, while a consumer's deletes only touch 
   **The audit** that the miner asks before it releases log checks the same for the databases it is about to release (a quiet stream, with nothing to
   release, is checked by its next call or at the next start). When the destination went
   back, the sink fails for good (the service starts the run again), stores nothing more, and nothing is released: newer rows would otherwise come
-  before the repetition of the lost ones.
+  before the repetition of the lost ones. The audit takes what it expects before it reads the receipts, so a call that commits meanwhile is never
+  taken for a destination that went back (*tested*: `An_audit_beside_calls_of_its_streams_never_takes_them_for_a_go_back`, 26,928 audits beside
+  4,067 calls); an audit whose connection broke (a pooled connection the server or the network closed while it was idle) asks again on a new one
+  before it reports that Postgres cannot be asked (*tested*: `An_audit_on_a_connection_closed_while_idle_asks_again`).
+- **A call sent again while an earlier attempt's `COMMIT` still runs** (it waits for a standby, or a slow disk) waits in its insert for that commit,
+  and reads the receipts after it: what it acknowledges is the destination's newest receipt, never the one from before, so a later go-back behind
+  that commit is noticed (*tested*: `Messages_sent_again_behind_a_commit_still_running_get_the_receipt_after_it`).
 - **At every start** the miner shows the sink the receipts it saved with its positions: one whose stream the destination has behind it is `Lost`, and
   that database goes back to its safe position, whose log SQL Server still has, and publishes again by itself; another destination is a recorded gap.
+  A receipt of another sink (the miner published to NATS and was switched to Postgres, its positions kept) is another destination too: what was
+  acknowledged is not here (*tested* at the sink: `A_receipt_of_another_sink_is_another_destination`).
 - **The identity is no witness.** After a crash Postgres sets an identity to the value it logged ahead: *measured* on Postgres 17.12 (`docker kill`),
   the next value was 39 with 8 the last committed (a clean restart: exact). A restore from a physical backup and a promoted standby carry the same.
   A restore within that margin would hand out numbers beyond everything acknowledged, so the numbers alone cannot tell; the receipts can.
 - **An identity behind what is stored or acknowledged** (reset by hand, `TRUNCATE ... RESTART IDENTITY`, or rows restored without their receipts)
   is refused: a running sink fails at its next call, and a new one does not start while the identity is behind and says how to move it past them
   (`SELECT setval(pg_get_serial_sequence('logminer.events', 'seq'), <the highest>)`), once nothing is lost. Newer rows never get numbers below older
-  ones; rows deleted by hand are deleted, as a consumer's are.
+  ones; rows deleted by hand are deleted, as a consumer's are. An identity moved forward (`ALTER TABLE ... ALTER COLUMN seq RESTART WITH n`, whose
+  next value is `n`) is not refused (*tested*: `An_identity_moved_forward_is_not_refused`).
 - **Only what is within `ReleaseIntervalMs` comes again.** The miner goes back to its safe position. A backup older than that lost rows whose log
   SQL Server no longer has: they are not published again and no gap is recorded; the log's critical line `does not have what it acknowledged;
   publishing again from ...` is all, and those databases need a historical load (*measured*:
@@ -124,6 +181,14 @@ with the rows, so they go back with them, while a consumer's deletes only touch 
   not how far: that is the sink contract's, and the same for every sink. A standby's loss is its replication lag: keep `ReleaseIntervalMs` well above it.
 - What a consumer deleted (any rows, also the newest of a stream, also all of them, `TRUNCATE`) is not a loss: the receipts are not behind, and the
   receipt's state is `Unknown`.
+
+### One miner per schema
+
+Receipts and heartbeats go by the name of a stream (the database), and two miners of two SQL Server instances may both have a database of that name:
+one miner's newer receipt would hide that the destination went back for the other's. So a schema belongs to one miner: the destination's row
+records its `owner`, the miner's `LogMiner__ServerName` (or `LogMiner__Sink__Postgres__Owner`, for another source), when the first sink makes it,
+and a sink of another miner is refused at the start, with the name of the miner the schema belongs to. The pods of one miner share its name and its
+schema. Give each miner a schema of its own (`LogMiner__Sink__Postgres__Schema`) (*tested*: `Two_miners_cannot_share_a_schema`).
 
 ### Heartbeats
 
@@ -149,10 +214,13 @@ Use the same rules as for the NATS stream ([nats.md](nats.md#writing-a-consumer)
 - **Per key, a cursor per key.** With the default `PartitionKey` the key is the database:
 
   ```sql
-  SELECT seq, payload FROM logminer.events WHERE key = $1 AND seq > $2 ORDER BY seq LIMIT 1000;   -- $2: the last seq read of this key
+  SELECT seq, payload FROM logminer.events
+  WHERE hashtextextended(key, 0) = hashtextextended($1, 0) AND key = $1 AND seq > $2 ORDER BY seq LIMIT 1000;   -- $1: the key, $2: its last seq read
   ```
 
-  (`events_key_seq` serves it). Keys whose rows you have not seen yet: `SELECT DISTINCT key FROM logminer.events`, or the `receipts` table.
+  (`events_key_seq` serves it. It holds a hash of the key, because a btree entry holds at most 2,704 bytes and a row's key (`PartitionKey`
+  `RowKey`) can be longer: *tested* with a key of 5,121 bytes, `A_row_key_as_long_as_SQL_Server_allows_is_stored_and_read_by_its_key`.) Keys whose
+  rows you have not seen yet: `SELECT DISTINCT key FROM logminer.events`, or the `receipts` table.
 - **Or the table as the queue.** One worker for all keys (or one per key, with `WHERE key = $1`) reads what is there in `seq` order, applies it, and
   deletes it in the transaction that stores its positions; what commits later is still there at the next round:
 
@@ -184,15 +252,31 @@ alone, so the sink refuses such a table at the start.
   work stop the service with exit code 2; with
   the real engine, an older backup put back while the miner runs is noticed, nothing is released, and the next run publishes it again
   (`What_an_older_backup_lost_is_published_again`), and the service does it by itself.
-- *Measured*: the identity after a crash (above); after a restart of Postgres with eight idle pooled connections, one call failed, also when the
-  sink does not clear the pool (Npgsql drops those connections itself; the sink clears it all the same, for connections a network loses without a word,
-  which was not tested).
+- *Tested* (`PostgresSinkCustodyTests`; a real standby with `LOGMINER_PG_STANDBY_CS`, `_NAME`, `_STOP` and `_START`): a synchronous standby that
+  never answers (a name no standby has): a `COMMIT` is not acknowledged by the command timeout, by a disposal, or when its wait is cancelled, and
+  messages sent again wait for it; a real streaming standby (Postgres 17.12, stopped and started again): what was acknowledged is on it, and with
+  both hosts named, the standby first, the sink writes to and audits the primary; a call sent again behind a `COMMIT` still running gets the receipt
+  after it; the audit beside calls of its streams, and on connections the server closed while idle; two keys of one stream; two miners in one
+  schema; a receipt of the NATS sink; a message a trigger kept out; a message without a stream; `UNLOGGED` tables at the start and under a running
+  sink; an identity moved forward; a start beside a consumer's open transaction; roles with exactly the rights listed above; a row key of 5,121
+  bytes. Each of these failed before its fix, except a role with those rights and `ManageSchema` = `false`, which worked already.
+- *Measured*: the identity after a crash (above); which transactions wait for a synchronous standby (above); after a restart of Postgres with eight
+  idle pooled connections, one call failed, also when the sink does not clear the pool (Npgsql drops those connections itself; the sink clears it
+  all the same, for connections a network loses without a word, which was not tested).
 - *Mutation-tested*: 12 planted bugs, 10 caught: acknowledging before the commit, acknowledging a failed `COMMIT`, an audit, a call or a
   verification that ignores the receipts, durability checked at the start only, no de-duplication, no identity floor, heartbeats stored as data, the
   destination's row not checked. The two that survive: no check that the identity follows the call's order (Postgres numbered every row in order in
-  every test: the check guards that it goes on doing so) and the pool not cleared (above).
+  every test: the check guards that it goes on doing so) and the pool not cleared (above). The fixes of a review, each old behaviour put back on its
+  own: 21 planted bugs, 21 caught: a `COMMIT` cancelled by the command timeout or a disposal, a warning at `COMMIT` ignored, a call of messages
+  stored before that writes nothing, the receipt read before the inserts, the owner not checked, the audit reading what it expects after the
+  receipts, the audit not asking again, no turns per stream, another sink's receipt `Unknown`, `UNLOGGED` tables at the start and in a call, Npgsql's
+  `SslMode` for a whole connection string, DDL at every start, the identity's start taken for its next value, the index on the key itself, no
+  `Target Session Attributes`, `Command Timeout=0` accepted, no TCP keepalive, a message the insert did not store taken for a duplicate, a message
+  without a stream, the owner not taken from `LogMiner:ServerName`.
 - *Not tested*: `fsync = off` (the same check as `synchronous_commit`, but it needs the server's setting changed); TLS (`SslMode`, certificates); a
-  physical restore or a promoted standby (a restore is played by putting back a copy of the tables, with the identity as a crash leaves it);
-  `PartitionKey` `Table` or `RowKey` (several keys of one stream at a time); a role with only the rights listed above (the tests' roles own their
-  schema); the spool in front of the sink; another destination through the engine (its recorded gap); payloads near `MaxPayloadBytes` (25 MiB were);
-  the container image; throughput with 1,200 databases.
+  physical restore or a promoted standby (a restore is played by putting back a copy of the tables, with the identity as a crash leaves it; the real
+  standby was stopped and started, and what was acknowledged was found on it, but no failover was run); TCP keepalive on a network that loses packets
+  (in the lab a relay answers for the server); the engine with `PartitionKey` `Table` or `RowKey` (the sink was tested with two keys of one stream,
+  and with a long row key); the spool in front of the sink; another destination through the engine (its recorded gap; the sink's answer was
+  tested); payloads near `MaxPayloadBytes` (25 MiB were); the container image; throughput with 1,200 databases, and the time the receipts' write and
+  the lookup of messages stored before add to a call (the lookup is a second statement, only in a call that holds such messages).

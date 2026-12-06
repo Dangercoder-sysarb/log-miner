@@ -66,7 +66,8 @@ Implement `ISink` (in `LogMiner.Core/Sinks`) and an `ISinkProvider`. What the pi
 - **The spool** stores messages as records whose position is SQL Server's (14 bytes): a message with a position of another length is refused with
   a message that says so. Without the spool any length works.
 - `Problem` checks the section before anything starts (exit code 2 with its message); `Describe` is the log line, never with a secret.
-  `MaxPayloadBytes` makes larger events come with their largest values marked as unavailable.
+  `MaxPayloadBytes` makes larger events come with their largest values marked as unavailable. A provider registered by its type gets the service's
+  configuration if its constructor asks for `IConfiguration` (the Postgres sink's does, for the miner's name, `LogMiner:ServerName`).
 
 Examples: `FileSink` and `FileSinkProvider` (append, fsync, acknowledge), `JetStreamSink` and `NatsJetStreamSinkProvider` (a lane per key, nothing
 sent late, receipts and audit), `PostgresSink` and `PostgresSinkProvider` in [`src/LogMiner.Postgres`](../src/LogMiner.Postgres) (a sink of its own

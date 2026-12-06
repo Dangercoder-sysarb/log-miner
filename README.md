@@ -63,7 +63,7 @@ On the database host it connects through shared memory with its Windows account.
 variable (`LogMiner__Sql__Host`). All of them: [docs/kubernetes.md](docs/kubernetes.md#settings).
 
 To store the events in Postgres instead of NATS: `LogMiner:Sink:Type` `postgres`, and `LogMiner:Sink:Postgres` (`Host`, `Database`, `User`, `Password`,
-`SslMode`, ... or one `ConnectionString`; the tables are created in the schema `logminer`). How to read them: [docs/postgres.md](docs/postgres.md).
+`SslMode`, ... or one `ConnectionString`; the tables are created in the schema `logminer`, one schema per miner). How to read them: [docs/postgres.md](docs/postgres.md).
 
 Exit codes: 2 configuration (the log names the setting), 4 the self-test failed, 5 a previous run did not come to an end.
 
