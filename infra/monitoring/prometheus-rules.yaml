@@ -1,0 +1,183 @@
+# Alert rules for logminer, as plain Prometheus rule groups (rule_files). The same groups are in infra/k8s/components/monitoring as a PrometheusRule.
+# Every alert and what to do about it: docs/monitoring.md. Checked with promtool 3.16.0 (`promtool check rules`, `promtool test rules` with
+# prometheus-rules.test.yaml).
+#
+# One SQL Server instance has two logminer instances (one captures, one waits). Rules about the instance as a whole group by (namespace, logminer_server):
+# in Kubernetes the namespace is the instance (one per instance, docs/kubernetes.md); over OTLP, logminer_server is the resource attribute logminer.server
+# once Prometheus promotes it (otlp: promote_resource_attributes: [logminer.server]). A label that is not there groups as empty, so either works. Anywhere
+# else, give each instance's targets a namespace or logminer_server label in the scrape configuration.
+#
+# What only the active instance reports is gated on logminer_active == 1 of the same target (job, instance): over OTLP the last value of a series that is
+# not reported any more is still found for 5 minutes. The log of the SQL Server instance is reported by both instances (the standby samples it too), so it
+# is taken with max. Thresholds marked "set" depend on your instance: change them here and in the PrometheusRule.
+groups:
+  - name: logminer
+    rules:
+      - alert: LogMinerMetricsAbsent
+        expr: absent(logminer_active)
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "No logminer reports metrics: nothing captures, and nothing would say how much log SQL Server holds"
+          runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminermetricsabsent
+
+      - alert: LogMinerNoActiveInstance
+        expr: max by (namespace, logminer_server) (logminer_active) == 0
+        for: 3m
+        labels: { severity: critical }
+        annotations:
+          summary: "logminer {{ $labels.namespace }}{{ $labels.logminer_server }}: no instance captures"
+          runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminernoactiveinstance
+
+      - alert: LogMinerNoStandby
+        expr: max by (namespace, logminer_server) (logminer_active) == 1 and sum by (namespace, logminer_server) (logminer_standby) == 0
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "logminer {{ $labels.namespace }}{{ $labels.logminer_server }}: no instance waits to take over"
+          runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminernostandby
+
+      - alert: LogMinerRunsRestarting
+        expr: increase(logminer_runs_failed_total[30m]) > 3
+        labels: { severity: warning }
+        annotations:
+          summary: "logminer {{ $labels.namespace }}{{ $labels.logminer_server }} ({{ $labels.instance }}): {{ $value | humanize }} runs ended with an error in 30 minutes"
+          runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerrunsrestarting
+
+      - alert: LogMinerGapRecorded
+        # also a counter whose first value is already 1 (a gap recorded while the instance took over): increase() needs two samples
+        expr: increase(logminer_gaps_total[1h]) > 0 or (logminer_gaps_total > 0 unless logminer_gaps_total offset 1h)
+        labels: { severity: critical }
+        annotations:
+          summary: "logminer {{ $labels.namespace }}{{ $labels.logminer_server }}: a gap was recorded, changes may be missing (logminer.dbo.gaps)"
+          runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminergaprecorded
+
+      - alert: LogMinerForeignRelease
+        expr: max by (namespace, logminer_server) (logminer_foreign_releases and on (job, instance) logminer_active == 1) > 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "logminer {{ $labels.namespace }}{{ $labels.logminer_server }}: somebody else releases the log of {{ $value }} database(s)"
+          runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerforeignrelease
+
+      - alert: LogMinerReleaseBlocked
+        expr: max by (namespace, logminer_server) (logminer_release_blocked and on (job, instance) logminer_active == 1) == 1
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "logminer {{ $labels.namespace }}{{ $labels.logminer_server }}: no log is released, the destination does not have what it acknowledged"
+          runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerreleaseblocked
+
+      - alert: LogMinerReleaseLag
+        # normally up to two release intervals (ReleaseIntervalMs, 10 s)
+        expr: max by (namespace, logminer_server) (logminer_release_lag_max_seconds and on (job, instance) logminer_active == 1) > 600
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "logminer {{ $labels.namespace }}{{ $labels.logminer_server }}: acknowledged log has waited {{ $value | humanizeDuration }} to be released"
+          runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerreleaselag
+
+      - alert: LogMinerDatabasesFaulted
+        expr: max by (namespace, logminer_server) (logminer_databases_faulted and on (job, instance) logminer_active == 1) > 0
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "logminer {{ $labels.namespace }}{{ $labels.logminer_server }}: the stream of {{ $value }} database(s) has failed for 10 minutes"
+          runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerdatabasesfaulted
+
+      - alert: LogMinerDatabasesNotOpened
+        expr: max by (namespace, logminer_server) (logminer_databases_not_opened and on (job, instance) logminer_active == 1) > 0
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: "logminer {{ $labels.namespace }}{{ $labels.logminer_server }}: {{ $value }} included database(s) cannot be opened and are not captured"
+          runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerdatabasesnotopened
+
+      - alert: LogMinerSinkUnhealthy
+        expr: min by (namespace, logminer_server) (logminer_sink_healthy and on (job, instance) logminer_active == 1) == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "logminer {{ $labels.namespace }}{{ $labels.logminer_server }}: the destination is not connected"
+          runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminersinkunhealthy
+
+      - alert: LogMinerPublishLag
+        # acknowledged minus committed: includes the difference between SQL Server's clock and the pod's
+        expr: max by (namespace, logminer_server) (logminer_publish_lag_max_seconds and on (job, instance) logminer_active == 1) > 60
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "logminer {{ $labels.namespace }}{{ $labels.logminer_server }}: changes reach the destination {{ $value | humanizeDuration }} after their commit"
+          runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerpublishlag
+
+      - alert: LogMinerDoorbellPolling
+        expr: max by (namespace, logminer_server) (logminer_doorbell_pushing and on (job, instance) logminer_active == 1) == 0
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "logminer {{ $labels.namespace }}{{ $labels.logminer_server }}: SQL Server does not push log flushes, the miner polls (higher latency and CPU)"
+          runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerdoorbellpolling
+
+  - name: logminer-heartbeats
+    rules:
+      - alert: LogMinerHeartbeatFailures
+        expr: increase(logminer_heartbeat_failures_total[10m]) > 0
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "logminer {{ $labels.namespace }}{{ $labels.logminer_server }}: heartbeats keep failing ({{ $value | humanize }} in 10 minutes)"
+          runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerheartbeatfailures
+
+      - alert: LogMinerHeartbeatsStale
+        expr: max by (namespace, logminer_server) (logminer_heartbeat_stale_databases and on (job, instance) logminer_active == 1) > 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "logminer {{ $labels.namespace }}{{ $labels.logminer_server }}: {{ $value }} database(s) sent no heartbeat for three intervals"
+          runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerheartbeatsstale
+
+      - alert: LogMinerHeartbeatActionFailing
+        expr: increase(logminer_heartbeat_action_failures_total[15m]) > 0
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "logminer {{ $labels.namespace }}{{ $labels.logminer_server }}: the heartbeat action query keeps failing"
+          runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerheartbeatactionfailing
+
+  - name: logminer-log
+    rules:
+      - alert: LogMinerLogHeldTooLong
+        # set: more than MaxHeldLogMb held by REPLICATION, without a break, for longer than this
+        expr: max by (namespace, logminer_server) (logminer_log_held_over_limit_max_seconds) > 3600
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "logminer {{ $labels.namespace }}{{ $labels.logminer_server }}: a database has held more than MaxHeldLogMb of log by REPLICATION for {{ $value | humanizeDuration }}"
+          runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerlogheldtoolong
+
+      - alert: LogMinerLogHeldTooLarge
+        # set: what one database's log volume can take (4 GiB here)
+        expr: max by (namespace, logminer_server) (logminer_log_replication_held_max_bytes) > 4 * 1024 * 1024 * 1024
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "logminer {{ $labels.namespace }}{{ $labels.logminer_server }}: a database's log holds {{ $value | humanize1024 }}B by REPLICATION"
+          runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerlogheldtoolarge
+
+      - alert: LogMinerLogNearlyFull
+        # of the log files' size now: a log that may still grow is full only when it cannot
+        expr: max by (namespace, logminer_server) (logminer_log_used_max_ratio) > 0.9
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "logminer {{ $labels.namespace }}{{ $labels.logminer_server }}: a database's log is {{ $value | humanizePercentage }} full"
+          runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerlognearlyfull
+
+      - alert: LogMinerLogBackupsNotRunning
+        # set: a few log backup intervals, and less than the interval of full backups (they set that time too)
+        expr: max by (namespace, logminer_server) (logminer_log_backup_age_max_seconds) > 6 * 3600
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: "logminer {{ $labels.namespace }}{{ $labels.logminer_server }}: a FULL-recovery database had no log backup for {{ $value | humanizeDuration }}"
+          runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerlogbackupsnotrunning

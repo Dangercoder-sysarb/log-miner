@@ -1,0 +1,10 @@
+# A kustomize component for an overlay (../example) whose cluster runs the Prometheus Operator: logminer's alert rules as a PrometheusRule. The base does
+# not need the operator's CRDs; only an overlay that lists this component does:
+#   components:
+#     - ../components/monitoring
+#     - ../components/monitoring/podmonitor   # a PodMonitor too, if Prometheus does not scrape the pods' prometheus.io annotations
+# docs/monitoring.md says what each alert means and what to do.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - prometheusrule.yaml

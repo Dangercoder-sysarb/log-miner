@@ -1,0 +1,12 @@
+# Scrapes /metrics of both logminer pods of the namespace. If your Prometheus selects PodMonitors by a label (podMonitorSelector), add it with a patch.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: logminer
+  labels: { app.kubernetes.io/name: logminer }
+spec:
+  selector: { matchLabels: { app.kubernetes.io/name: logminer } }
+  podMetricsEndpoints:
+    - port: http
+      path: /metrics
+      interval: 30s
