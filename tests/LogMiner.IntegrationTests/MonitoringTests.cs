@@ -258,6 +258,7 @@ public sealed class MonitoringTests(ITestOutputHelper output)
         await rig.UntilStoredAsync(m => Scenario.Has(m, a, 1), "the first row");
         await WholeServerRestoreTests.CaughtUpAsync(rig, a);
         rig.StopService();
+        var before = (await rig.GapsAsync(a)).Count; // recorded by the first process (its counter is gone with it)
         var (_, end, _, _, _) = await ThrowawayLab.LogAsync(a);
         var beyond = Convert.ToHexString(new Lsn(end.Vlf + 1000, 16, 1).ToBinary());
         await TestServer.ExecAsync($"UPDATE dbo.checkpoints SET restart_lsn = 0x{beyond}, commit_lsn = 0x{beyond}, held = 0 WHERE server_name = N'{rig.ServerName}' AND database_name = N'{a}';", rig.State);
@@ -270,9 +271,20 @@ public sealed class MonitoringTests(ITestOutputHelper output)
             rig.KeepRunning();
             await Task.Delay(250);
         }
+        // every gap this process recorded is counted, the reconciliation's among them: the counter comes to what the table has (reading from where the log
+        // begins records gaps of its own, the tables captured from some point on: a counter that is short of the reconciliation's gap is short for good)
+        double? counted = null;
+        sw.Restart();
+        while (true)
+        {
+            gaps = await rig.GapsAsync(a);
+            if (await GetAsync(port, "/metrics") is (200, var body) && (counted = Metric(body, "logminer_gaps_total")) == gaps.Count - before) break;
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(20), $"logminer_gaps_total is {counted}, but this process recorded {gaps.Count - before} gap(s): {string.Join(" | ", gaps.Skip(before))}\n{rig.Tail()}");
+            rig.KeepRunning();
+            await Task.Delay(250);
+        }
         output.WriteLine($"recorded: {string.Join(" | ", gaps)}");
-        var metrics = await UntilMetricsAsync(rig, port, m => Metric(m, "logminer_gaps_total") >= gaps.Count, $"logminer_gaps_total counts the {gaps.Count} recorded gap(s)", 15);
-        output.WriteLine($"logminer_gaps_total {Metric(metrics, "logminer_gaps_total")}");
+        output.WriteLine($"logminer_gaps_total {counted}");
         // the new generation goes on: a change after it arrives
         await Scenario.InsertAsync(a, 2);
         await rig.UntilStoredAsync(m => Scenario.Has(m, a, 2), "the change after the new generation began");
