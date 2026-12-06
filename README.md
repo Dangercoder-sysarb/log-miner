@@ -108,11 +108,13 @@ SELECT * FROM logminer.dbo.gaps WHERE acknowledged = 0;
 
 **A whole-server restore** (a VM restore, Instant Recovery, a snapshot of the disks put back) brings SQL Server back from older disks without a
 RESTORE: its databases keep their incarnation, and what is written afterwards takes the positions and transaction ids of what was published after
-the backup. Before anything is sent, every run compares each database with the destination's newest change of it (and with the end of its log). A
-database that went back is recorded as a gap and goes on as a new stream: a new `source.incarnation`, under which nothing is passed over or dropped as
-a duplicate, and a load that settles what only the lost history had (*measured*; [docs/design.md](docs/design.md#backups-and-restores-veeam-and-others),
-also for what it cannot notice). The same comparison finds a destination that went back further than the safe position (restored from an older
-backup): the stream goes back to the newest change the destination still holds, and what SQL Server no longer has from there is a gap.
+the backup. Before anything is sent, every run compares each database's position with its log, and with what the destination holds of its stream
+(its newest change, and anything of a later identity of the database); a run that outlives the restore ends when SQL Server is back. A database that
+went back is recorded as a gap and goes on as a new stream: a new `source.incarnation`, under which nothing is passed over or dropped as a duplicate,
+and a load that settles what only the lost history had (*measured*, also for the same backup restored twice; [docs/design.md](docs/design.md#backups-and-restores-veeam-and-others),
+also for what it cannot notice: a database the destination says nothing comparable of is logged at every start as `NOT COMPARED`). The same
+comparison finds a destination that went back further than the safe position (restored from an older backup): the stream goes back to the newest
+change the destination still holds, and what SQL Server no longer has from there is a gap.
 
 Backups do not take log the miner has not released: log backups (Veeam's "truncate logs" too), full backups, SIMPLE and back, BULK_LOGGED (*measured*).
 A log that is full (9002) because the miner or NATS is down is freed once they are back: the miner reads and releases on a full log, and the next log

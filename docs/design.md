@@ -203,17 +203,28 @@ SQL Server log ──read──> DatabaseCapture ──SendAsync──> [SpoolSi
    the stored receipt covers its end). A receipt says *lost*, not how far: when the newest change the destination still holds of the stream is not newer
    than the safe position (a backup older than it put back), the stream goes back further, to that change's transaction, read again from its
    beginning as neither acknowledged nor held (its tail may be what was lost); what SQL Server has truncated since is a recorded gap (`Unknown`, with a
-   load). The position written back keeps the receipt of that change, so the next start shows it again: a destination put back once more, from an
-   older backup still, before anything new was acknowledged, is noticed as well (found with the model: without it the second went unnoticed, and what
-   it lost was not published again). Another stream than the one the receipt is of is a recorded gap and goes back, too. A stream that has no safe
-   position yet stays where it is when the destination's newest change is newer than its position (what a destination holds is a prefix of what it
-   was sent, so it holds all of that), and otherwise goes back to that change, or to where it began. An ordinary power failure of the destination
-   still goes back to the safe position, or to the beginning of its transaction when the destination's newest change is in it (SQL Server keeps that
-   log), and records no gap (*tested*: the model's fixed cases, with a log backup meanwhile). The price: when the safe position is a transaction that
-   published nothing (it changed a captured table and undid that before it committed), a power failure leaves the destination's newest change older
-   than the safe position, which nothing tells from an older backup put back; the stream goes back to that change, and when the log behind the safe
-   position has been backed up since, that is an `Unknown` gap with a load although nothing was missing (*tested*). The same newest change tells
-   whether the *source* went back (a whole-server restore, *Backups and restores* below).
+   load), and every load that ended after that change's commit time is requested again, since the log has no rows of loads (found by a review: before,
+   only those that had ended within the last release intervals were). The position written back keeps the receipt of that change, so the next start
+   shows it again: a destination put back once more, from an older backup still, before anything new was acknowledged, is noticed as well (found with the
+   model: without it the second went unnoticed, and what it lost was not published again). Another stream than the one the receipt is of is a recorded gap
+   and goes back, too. A stream that has no safe position yet stays where it is when the destination's newest change is newer than its position (what a
+   destination holds is a prefix of what it stored, so it holds all of that), and otherwise goes back to that change, or to where it began. One that holds
+   no change of the stream any more starts it over from where the log begins, with a gap; unless the safe position acknowledged nothing (it is where
+   the stream began, as after a new generation): then it goes back there, and records no gap (found by a review). A destination that cannot tell how much
+   it lost (a sink without `NewestChangesAsync`, a JetStream subject that another database shares) goes back to the safe position and records an
+   `Unknown` gap, since what it lost before that would not be published again (found by a review: before, it went back and said nothing). With more than
+   one key per database (`PartitionKey` `Table` or `RowKey`) a JetStream stream may store a later commit of one key before an earlier one of another (a
+   lane per key), so its newest change is no prefix in commit order: newer than the safe position it still says enough (a database's next call is sent
+   only once the one before was acknowledged, so the safe position's call was stored whole before it), not newer, the stream goes back to its
+   transaction and records a gap (found by a review). An ordinary power failure of the destination still goes back to the safe position, or to the
+   beginning of its transaction when the destination's newest change is in it (SQL Server keeps that log), and records no gap (*tested*: the model's
+   fixed cases, with a log backup meanwhile). The price: when the safe position is a transaction that published nothing (it changed a captured table
+   and undid that before it committed, or it changed only the schema: DDL publishes no change), a power failure leaves the destination's newest change
+   older than the safe position, which nothing tells from an older backup put back; the stream goes back to that change, and when the log behind the
+   safe position has been backed up since, that is an `Unknown` gap with a load although nothing was missing (*tested*). The same happens when the
+   newest change is the safe position's own transaction and the safe position is not held (its bookmark released after `MaxHeldLogMb`): reading again
+   from that transaction's beginning reaches back before the safe position's restart point, whose log may be backed up (not tested). The same
+   destination tells whether the *source* went back (a whole-server restore, *Backups and restores* below).
 5. Any failure rewinds that database to its durable checkpoint (never forward); the log is retained meanwhile. What committed before a
    transaction that cannot be decoded goes out first; it and everything behind it waits, however often it is tried.
 6. **The durable position never moves back** (a model invariant): not while the log is re-read after a restart, and not when the sink fails
@@ -319,8 +330,11 @@ harmless — `experiments/08`.)
   promoted standby takes them back together. Every call checks its streams' receipts before it commits, the audit checks them before log is released,
   and a destination that went back fails the sink and stores nothing more. The identity is no witness: after a crash it comes back ahead of the last
   committed value (*measured*: the next was 39 with 8 committed, Postgres 17.12). `seq` is call order per key, not across keys: a reader with one cursor
-  over all keys can pass over a row that commits after a higher one (*measured*); read per key, or delete what was processed. What a backup older
-  than the safe position lost is published again from the newest change of the stream that is still in `events` (section 3, item 4); before the sink
+  over all keys can pass over a row that commits after a higher one (*measured*); read per key, or delete what was processed. The newest change of each
+  stream (database and incarnation) is kept in `streams`, with its payload, in the same transaction as its row: what the miner compares with the source
+  at every start (section 3, item 4; *Backups and restores*). A consumer's deletes do not touch it, and a restore takes it back with the rows (found by a
+  review: it was read from the rows, so a consumer that deleted what it processed left nothing to compare, and every start read `events` backwards,
+  without an index, for every database). What a backup older than the safe position lost is published again from that change; before the sink
   could be asked for it, only what was within `ReleaseIntervalMs` was, and the rest was neither published again nor recorded as a gap (*measured*).
 
 ### Backups and restores (Veeam and others)
@@ -423,27 +437,61 @@ has the first one.
 (`CaptureEngine.TakeOverAsync`, `Reconciliation.ReconcileAsync`):
 * The position beyond the end of its log (`log_end_lsn`). Every position the miner keeps is a record it read on disk, so only a log that went back
   ends before it.
-* The destination's newest change of the stream (`ISink.NewestChangesAsync`; JetStream: one `$JS.API.STREAM.MSG.GET` with `last_by_subj` and the
-  database's subjects as a wildcard filter, *measured* on nats-server 2.15.3, and further back past rows of loads; Postgres: `events` by database,
-  behind its receipt), when its commit is at or after the position's: compared with the log at its commit position. The database went back when the
-  log ends before it, or the record there is no commit of that transaction (its `xid` and `begin_lsn`), or the same transaction committed at another
-  time (`commit_time`, converted as the decoder converts it): after such a restore only the commit time differs. At the position itself, too: a
-  position that did not go back with the server (kept elsewhere) is in the log again once the log has grown past it (found with the model). A change
-  of another incarnation, or one the log no longer reaches back to, says nothing.
+* What the destination holds of the stream's **identity** (`ISink.NewestChangesAsync`: its message ids begin with the identity's hash), and whether it
+  stored a message of **another identity of the same database after everything of this one**. A later identity is made only from a durable position
+  and published under only once that is durable, so such a message says that the stored position is from before it was made: the same backup restored
+  a second time after the first restore made a generation, an older backup, the state database alone put back to before a generation, or to before the
+  database was restored or re-created (found by a review: before, the newest change of the *database* was asked for, and one of another identity said
+  nothing; *measured* below). JetStream: one `$JS.API.STREAM.MSG.GET` with `last_by_subj` and the database's subjects as a wildcard filter (*measured*
+  on nats-server 2.15.3: the highest sequence of all subjects that match, a heartbeat's does not), its `Nats-Msg-Id` saying whose it is; when that is
+  another identity's, the receipt stored with the position names a message of this one (one more request), otherwise, and past rows of loads, the
+  stream is read further back. Postgres: `streams`, two key lookups. (A message id begins with the server's name, too: on JetStream, a `ServerName`
+  changed so that its subjects stay the same makes every database look like it went back: a gap and a load each, nothing lost.)
+* **The position itself**, where reading goes on, as a record of this log. A held position's own transaction is kept by SQL Server, so its commit must
+  be there, and must have begun where it began; a position whose bookmark was released (`MaxHeldLogMb`) goes on at its restart point, beyond the last
+  acknowledged commit, and every captured commit that was read was acknowledged, in order, so the log must have no captured commit between the two and a
+  record at the restart point. Neither can fail while the log is the one the position was read in (found by a review: a position kept elsewhere whose
+  bookmark was released, read on beyond the backup with nothing captured: after the restore the applications wrote below its restart point, and that
+  was never read; or the position was no record of the new log, and every read failed with 9003 for ever).
+* The destination's newest change of the identity, **wherever the log still has it**, also below the position: compared with the log at its commit
+  position. The database went back when the log ends before it, or the record there is no commit of that transaction (its `xid` and `begin_lsn`), or
+  the same transaction committed at another time (`commit_time`, converted as the decoder converts it): after such a restore only the commit time
+  differs. A position that did not go back with the server (kept elsewhere) is in the log again once the log has grown past it, and when the last
+  transaction it acknowledged published nothing the destination's newest change is below it (found by a review: before, a newest change below the
+  position was not compared; *measured* below). A commit time a whole number of quarter hours from the published one (up to 26 hours), to the
+  millisecond, is the same commit: the log keeps the server's local time, and a changed time zone (corrected, or a container started again with another
+  `TZ`) would otherwise make every database look like a restore (found by a review; another commit at that position lands on such a difference about once
+  in 900,000 comparisons). One the log no longer reaches back to says nothing.
 * The log at a position is read from the first record of its VLF (`sys.dm_db_log_info.vlf_first_lsn`, *measured*: `VLF:00000010:0001`), up to the
   position: a position of the other history may be no record of this one, and `fn_full_dblog` started there fails with 9003 (severity 20: the session
-  ends), 9004 or 9005 (`experiments/31`). At most one VLF per database (*measured*: 4 ms for the 616 records of a 2 MB VLF with TDE, 13-16 ms
-  for the 6,817 records of a 16 MB VLF without); databases are asked as many at a time as there are workers. A login without `sysadmin` reads it
-  with what `create-login.sql` grants with `Sysadmin=0` (*measured*: `dm_db_log_stats`, `dm_db_log_info` and `fn_full_dblog`, as the miner calls them).
-* During a run, a read the log refuses as beyond its end (`50004`; now also when the layouts are read again, which said `9005` before) ends the run,
-  and the next one compares every database: the others may have gone back with it. Until the run has ended nothing more is read, and nothing released.
+  ends), 9004 or 9005 (`experiments/31`). At most one VLF per database for a commit (*measured*: 4 ms for the 616 records of a 2 MB VLF with TDE, 13-16 ms
+  for the 6,817 records of a 16 MB VLF without; a review's probe on the lab: 4.6 s for a commit 320 MB into a 385 MB VLF with TDE, paid at every start for
+  a database whose newest change lies that deep), and for a released position from the VLF of its last acknowledged commit (or where the log begins) to
+  its restart point; databases are asked as many at a time as there are workers. A login without `sysadmin` reads it with what `create-login.sql` grants
+  with `Sysadmin=0` (*measured*: `dm_db_log_stats`, `dm_db_log_info` and `fn_full_dblog`, as the miner calls them).
+* A destination that cannot be asked now (JetStream slow, a fetch that delivers nothing before the end of what it reads, a permission missing: the
+  look further back reads through a consumer, kubernetes.md) does not start the database: it may have gone back; it is tried again. Before, an empty fetch
+  was taken for the end of what was read (an older change, or "none", came back as the newest), and without the consumer's permissions the start did
+  not return (found by a review). A database the destination said nothing comparable of (it cannot tell, or it holds nothing of the stream any more
+  although it acknowledged something: retention) starts, and is logged at every start (`NOT COMPARED`, `NotCompared` in health): for it only the log
+  was asked (found by a review: before, nothing said so).
+* With `AckOn=Spooled` a position is saved when its changes are on the spool's disk, so the newest change of a stream may be there only: the spool
+  answers with what an earlier run spooled and the destination did not have yet when this one began (it forwards in order, so that comes after
+  everything the destination holds of the database; found by a review).
+* During a run: when SQL Server started again (tempdb is created anew at every start; asked on every connection a worker opens, before a release,
+  and at every refresh), the run ends before anything more is read or released, and the next one compares every database: it may have come back from
+  older disks. Before, a capture that outlived the restore read on as soon as the log had grown past its position (found with the model: also when
+  nothing it saved went back, the destination holding what it had stored and not acknowledged). A read the log refuses as beyond its end (`50004`; also
+  when the layouts are read again, which said `9005` before) ends the run, too.
 
 **A new stream.** A database that went back goes on as a new generation of its stream: `{incarnation}~{n}.{tag}`, one more than the stored one, with
 a random tag (e.g. `~2.3F9A61C0B2D4`, 64 characters in all; the column holds 80), so that a state restored from before it was made, which counts the
 same generations again, never comes to the same identity. Message ids and `source.incarnation` are hashes of the whole incarnation, so both are new,
 with no change of format: consumers keep a new position for it (one per incarnation, [nats.md](nats.md#writing-a-consumer)), nothing is passed over,
 and JetStream drops nothing. The new identity is saved in the position **before** anything is published under it, so a crash in between only makes
-the next start decide again. Where incarnations tell databases apart (the refresh, the take-over, `DatabaseCapture`, the receipts) the part before the
+the next start decide again; the positions are saved database by database, each after its gap is recorded, so a failure on the way decides again
+only those not saved yet (found by a review: before, all were saved at the end, and a failure recorded every gap again). Where incarnations tell
+databases apart (the refresh, the take-over, `DatabaseCapture`, the receipts) the part before the
 suffix counts; `DatabaseIdentity` reads the recovery fork from its first 32 characters, as before. A `Broken` gap is recorded first, with a load under
 `OnGap: Resync` ("the database was put back to an earlier state without a restore ...: what was published after X is not its history any more"),
 whose end marker deletes what only the lost history had. The lost history stays in the stream under the old incarnation.
@@ -484,16 +532,21 @@ again under the new identity), no id or position stood for two changes, nothing 
 restore), which the load the gap requests deletes (the engine alone, without loads, in this test).
 
 **Not covered** (each a scenario that would lose changes without a gap):
-* A position that went back to before a generation was made: the same backup restored a second time, after the first restore made a generation. The
-  destination's newest change is then of the newer generation, and the comparison is with the newest change of the stored identity only (a change of
-  another incarnation says nothing, since nothing tells an older incarnation's from a newer generation's: both are hashes). Not modelled (a backup is
-  used once in the model).
-* An engine that outlives the restore (`State: File`) and reads for the first time after the log has grown past its position: no read is refused, and it
-  reads on (in the model its first read after the restore comes before any write). With the state database on the server the run ends with the lease
-  when SQL Server goes away, before it is back (*measured*: "the lease is lost"), and the next run compares.
 * A database without a stored position from before the restore (nothing to compare).
-* A sink that cannot tell (without `NewestChangesAsync`, or a JetStream subject shared with another database, or more than 100,000 messages of loads
-  behind the newest change): only a position beyond the end of the log is noticed.
+* A position that went back with the server while the destination holds nothing of the lost history any more: it cannot tell (a sink without
+  `NewestChangesAsync`; a JetStream subject shared with another database: a destination template whose database has no part of its own, warned at the
+  start; more than 100,000 messages of loads or of another identity behind the newest change, *measured*: found in 0.3 s on this host, a load of 101,000
+  rows), or what it held of the lost history is gone (a JetStream `MaxAge` or another limit took it: a restore to a backup older than that, or a database
+  quiet for longer; deleted by hand). Then only the log is asked (a position beyond its end, or not of it, above), and every such database is logged
+  at every start (`NOT COMPARED`; `NotCompared` in health). The Postgres sink keeps the newest change apart from the rows (`streams`), so a consumer's
+  deletes do not take it; a restore of Postgres takes it back, consistently with the rows.
+* A state from before a later identity of the database (the same backup restored twice) whose own messages are gone from the destination while the later
+  identity's are there (retention): which of two identities is the newer one is in the order the destination stored them, and of the older nothing is
+  left to order. Not modelled.
+
+The double restore and a position kept elsewhere were not covered before (found by a review, and the first with the model's random rules once they
+could use a copy twice): the destination was asked for the newest change of the database, not of the identity, and below the position nothing was
+compared; and a capture that outlived a restore read on when the log had grown past its position. *Measured* with the fix, below.
 
 ### Heartbeats
 Optional, off by default (`Heartbeat:IntervalSeconds`, as Debezium's `heartbeat.interval.ms`): a database's stream says how far it has read, also when
@@ -605,7 +658,7 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
 | `LogWriteAuditProperties` | writes, late, early and lost events in any order: a lost one is found by the next poll, a pushed one is not read again; outages; stalls |
 | `DoorbellTests` (integration) | commits pushed within milliseconds with their log block; session dropped, stopped, robbed of its event, stream or dispatcher killed → still noticed, and the push comes back; missing permission; stuck reader; prompt stop; **stateful: with the sweep off the doorbell alone must wake the capture while all of that happens** |
 | `CapturePipelineProperties` (more) | a checkpoint taken while a transaction is being prepared, then a fault or a crash; a transaction that cannot be decoded holds back what follows and nothing else; a restart position moved anywhere later loses nothing; read and batch sizes are drawn; **power failures of the destination (what it had acknowledged and not synced is gone), with the release interval, also before there is a safe position; a destination restored from an older backup (what it had on disk too, also before the safe position), with and without the log backed up meanwhile, and restored again from an older one before anything new was acknowledged; log blocks, and the log beginning inside the block of the position; a consumer that uses load markers: behind gaps, too, its replica equals the table; at every restart the comparison with the destination (`Reconciliation`), never taking it for a server that went back** |
-| `CapturePipelineProperties` (whole-server restore) | the simulated server put back to a copy of its disks (log, rows, open transactions, replication state; ids, values and commit times go on), with the positions on it or kept elsewhere, the capture outliving it or the process starting again after the applications wrote; sink failures, crashes, log backups; the real `Reconciliation` and `DatabaseCapture`: **no message id for two changes; a change is handed over only under the identity of the durable position (a new generation is durable before anything is published under it, and nothing is published under the old one after it); every change of the database's history is delivered**; never a gap of a restore without one |
+| `CapturePipelineProperties` (whole-server restore) | the simulated server put back to a copy of its disks (log, rows, open transactions, replication state; ids, values and commit times go on), with the positions on it or kept elsewhere, the engine outliving it (the run ends when SQL Server started again) or the process starting again after the applications wrote; the same copy put back twice; a position kept elsewhere after a transaction that published nothing (also with the same work again), and one whose bookmark was released with its restart point beyond the copy; sink failures, crashes, log backups; the real `Reconciliation` and `DatabaseCapture`: **no message id for two changes; a change is handed over only under the identity of the durable position (a new generation is durable before anything is published under it, and nothing is published under the old one after it); every change of the database's history is delivered**; never a gap of a restore without one |
 | `CapturePipelineProperties` (heartbeats) | heartbeats at every pump that may send one or once per interval of the model's clock, directly or past a spool that acknowledges on delivery, with `Latest` starts that catch up silently: **whenever one is sent, the read before it reached the end of the log at the record it names, a `Latest` start point was durable, and every committed change up to that record that is published at all was acknowledged before it**; never a receipt; a sink that fails them (not stored, stored and unacknowledged, refused at once) faults nothing and loses nothing |
 | `EventProperties` | message ids are equal for the same change only (any names, servers, incarnations, readings); any nvarchar value as JSON, any varchar bytes in 17 code pages, numbers bit by bit; headers, destinations, oversized events; keys equal exactly when their values are |
 | `DurabilityProperties` | spool records and their damage; spool directories with files flipped, cut, zeroed, deleted, renamed: everything acknowledged is delivered or it refuses to start; checkpoint files; event files |
@@ -613,9 +666,9 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
 | `DatabaseIdentityTests` (integration) | names swapped, ids reused, restored over itself, not openable; **stateful: random renames, restores, drops, detach/attach, offline while rows are written → a row is only published under a name its database had, and none is missing** |
 | `HistoricalLoadKeyTests` (integration) | 16 kinds of key (fractions of a second, NULLs, Cyrillic, UTF-8, Japanese, Turkish, half surrogate pairs, 38 digits, CLR …): every row once for every chunk size, the stream's JSON, no row dropped because of another |
 | `UnloggedChangeTests` (integration) | SWITCH in and out, live and while down, is a gap once; rebuild, split, merge are not; converting DDL is reported; large rebuilds and drops; a DDL transaction whose beginning is truncated |
-| `PostgresSinkTests` (integration) | a real Postgres: order per key with 16 keys in parallel; sessions killed at random moments (a property) and a call killed in the middle of its insert and at its `COMMIT`: nothing partial, each message once, acknowledged only after the commit; a call of more than one statement; a `COMMIT` whose outcome is unknown; restarted; undurable commits refused, also a role's default; consumers' deletes and `TRUNCATE` are not losses, a schema created again is another destination, an older backup put back is lost (the identity as it was, and ahead as after a crash), an identity reset by hand is refused; heartbeats; a lone surrogate byte for byte; **with the real engine, an older backup put back while it runs: nothing released, published again by the next run**; one older than the safe position: published again from the newest change it still holds (before the fix: neither published again nor a gap, measured); the newest change of each stream (past rows of loads and heartbeats, with its receipt, which says Lost once a restore took it; none of a database it holds nothing of; cannot tell when a consumer deleted the rows) |
+| `PostgresSinkTests` (integration) | a real Postgres: order per key with 16 keys in parallel; sessions killed at random moments (a property) and a call killed in the middle of its insert and at its `COMMIT`: nothing partial, each message once, acknowledged only after the commit; a call of more than one statement; a `COMMIT` whose outcome is unknown; restarted; undurable commits refused, also a role's default; consumers' deletes and `TRUNCATE` are not losses, a schema created again is another destination, an older backup put back is lost (the identity as it was, and ahead as after a crash), an identity reset by hand is refused; heartbeats; a lone surrogate byte for byte; **with the real engine, an older backup put back while it runs: nothing released, published again by the next run**; one older than the safe position: published again from the newest change it still holds (before the fix: neither published again nor a gap, measured); the newest change of each stream, kept in `streams` (past rows of loads and heartbeats, with its receipt, which says Lost once a restore took it; none of a database it holds nothing of; told also after a consumer deleted the rows; cannot tell of a database with rows of loads only); a change of another identity stored after this one's |
 | `PostgresServiceTests` (integration) | the real `logminer.exe` into Postgres: every change of three databases, in commit order per database; Postgres restarted and restored from an older backup under it: it comes back and publishes what was lost by itself; settings that cannot work: exit code 2 |
-| `JetStreamSinkTests` (integration) | a real server stopped, restarted, purged, put back, its stream deleted, others answering: stored in order, nothing late, only its acknowledgement counts, the audit notices; **a power failure that takes acknowledged messages: published again by itself, also with heartbeats between them**; heartbeats rolled up to one per database with receipts and the audit unchanged, a heartbeat a power failure took is no loss, one the stream does not capture or rejects fails alone, what a stream that exists does with them is told; **the newest change of each database** (past heartbeats and 5,000 rows of a load, with the receipt the stream has; none of a database it holds nothing of; two databases that share a subject: cannot tell); **a stream put back to before the safe position: published again from its newest change, with the log backed up meanwhile a gap for what the log no longer has; restarts, clean and with the position behind the stream, never taken for a server that went back** |
+| `JetStreamSinkTests` (integration) | a real server stopped, restarted, purged, put back, its stream deleted, others answering: stored in order, nothing late, only its acknowledgement counts, the audit notices; **a power failure that takes acknowledged messages: published again by itself, also with heartbeats between them**; heartbeats rolled up to one per database with receipts and the audit unchanged, a heartbeat a power failure took is no loss, one the stream does not capture or rejects fails alone, what a stream that exists does with them is told; **the newest change of each database** (past heartbeats and 5,000 rows of a load, with the receipt the stream has; none of a database it holds nothing of; two databases that share a subject: cannot tell); **a message of another identity stored after this one's** (with and without the receipt, past a load of the other); a fetch that delivers nothing before the end of what it reads is no answer, never "none"; what a look back past a load of 101,000 rows costs (0.3 s, then: cannot tell); a load that a stream restored from before the safe position lost is requested again; **a stream put back to before the safe position: published again from its newest change, with the log backed up meanwhile a gap for what the log no longer has; restarts, clean and with the position behind the stream, never taken for a server that went back** |
 | `HeartbeatTests` | the heartbeat as literals (id, headers, subject, payload), subjects that could be a table's refused, a spool that passes them on (`Delivered`) or refuses them (`Spooled`), one the destination refuses holds up nothing |
 | `HeartbeatEngineTests` (integration) | the real engine into a real stream: every database, quiet ones too and with no sweep, sends heartbeats on its subject, each behind every change up to its lsn and before every later one, naming the newest; a faulted database goes silent while the other goes on; the action query makes databases publish changes and counts where it fails; behind a spool |
 | `ServiceTests` (integration) | the real `logminer.exe`: no NATS at boot, lease killed, NATS stopped, state database offline, a captured database offline, every session killed → the same process delivers everything; killed and started again; a standby takes over; heartbeats of every database, `/metrics`, a faulted database counted stale and named in the health line; heartbeats behind a spool, off with `AckOn=Spooled` |
@@ -626,7 +679,8 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
 | `FormatGoldenTests` | message ids, headers, the JSON envelope, spool records (of both layouts) and checkpoints as literal bytes and strings: taken before the sink and source seams were cut, unchanged since |
 | `StreamPositionProperties` | positions are bytes: SQL Server's order as (commit LSN, sequence), read back exactly, compared as unsigned bytes |
 | `PluginTests` (integration, no server) | a source and a sink of their own project, built against `LogMiner.Abstractions` alone, in the service's host: the standby does not touch the destination, order per stream, heartbeats not counted, a failed run started again, a source's exit code ending the process, probes, `/metrics` and the health line |
-| `WholeServerRestoreTests` (integration, docker) | **a whole-server restore** (the lab container committed and run again from that image, the real service, NATS, a docs/nats.md consumer, `logminer-verify`), inside and outside JetStream's duplicate window: noticed before anything is sent, a gap with a load and a new stream; nothing lost, no id or position for two changes, the consumer's copy is the table after the load (before the fix: changes lost without a gap); a position that did not go back with the server (the real engine outliving the restore, the positions in a store elsewhere): its refused read ends the run, the next one notices, every row written after the restore is published (before: 30 of 60 lost); the same server restarted as it was loses nothing and is not taken for a restore |
+| `WholeServerRestoreTests` (integration, docker) | **a whole-server restore** (the lab container committed and run again from that image, the real service, NATS, a docs/nats.md consumer, `logminer-verify`), inside and outside JetStream's duplicate window: noticed before anything is sent, a gap with a load and a new stream; nothing lost, no id or position for two changes, the consumer's copy is the table after the load (before the fix: changes lost without a gap); a position that did not go back with the server (the real engine outliving the restore, the positions in a store elsewhere): its refused read ends the run, the next one notices, every row written after the restore is published (before: 30 of 60 lost); the same server restarted as it was loses nothing and is not taken for a restore; **the same backup restored twice** (the second time the state is from before the generation the first one made: noticed, nothing lost; before the fix 42 of 45 changes in no stored message, no gap); **SQL Server killed twice under writes**, a transaction open, heartbeats on: never taken for a restore; **a position kept elsewhere whose last transaction published nothing**, the applications writing past it before the service starts, with the same work again and without (before the fix: 10 and 70 rows never published, no gap) |
+| `ReconciliationTests` | the reconciliation case by case: a commit time whole quarter hours apart is the same commit (a changed time zone), a millisecond more is not; a later identity at the destination; a held position whose commit is not in the log, or began elsewhere; a released position with a captured commit before its restart point, or no record there; a newest change below the position compared; a failure while the new positions are saved decides again only those not saved; what was not compared is reported, what cannot be asked is not started; after a lost receipt: nothing held of a stream that began at its safe position, a destination that cannot tell, more than one key; the query is what the stream's messages carry; a spool that acknowledges on its disk answers with what it did not deliver |
 | `LogTruncationTests` (integration) | log backups to NUL and to a file, full backups copy-only or not, SIMPLE / CHECKPOINT / FULL, BULK_LOGGED (a bulk insert into a captured table, too), while the miner runs, lags and is down: the log never begins beyond SQL Server's oldest unreleased transaction; every change once, no gap |
 | `LogFullTests` (integration) | a log full (9002) because nothing was released, in FULL and SIMPLE: the miner reads, publishes and releases on the full log, the next log backup (checkpoint) frees it, writes go on, every change once, no gap |
 | `FailingLogBackupTests` (integration) | log backups failing for a long time: releases go on, the bookmark is not released while LOG_BACKUP holds the log, no gap once they work again |
@@ -680,6 +734,11 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
   change notices the same restores there), and by `WholeServerRestoreTests` with a destination that cannot tell (the restore was never noticed).
   The survivor (a position without a safe one going back to where the log begins although the destination holds all of it) loses nothing: it
   records a gap that was none and publishes again what was there.
+* **What a review of that found (11 of 11 caught):** a later identity at the destination ignored; a newest change below the position not compared (by
+  the model's same-work-again case too); a held position, and a released one, not checked against the log (the released one by the model too); commit
+  times compared as text; the new positions saved at the end only; more than one key without a gap; a destination that cannot tell without a gap; a
+  stream that began at its safe position started over; the spool answering with the destination only; loads that a destination lost not requested
+  again (`JetStreamSinkTests`). By `ReconciliationTests` unless said otherwise.
 * Five of these survived the first run and were only caught after the tests were strengthened (a model that tolerated self-healing faults, no
   `DROP COLUMN` inside a transaction, no real mid-page split, no second capture instance created while down).
 
@@ -704,7 +763,13 @@ position was published again from the safe position only, the rest neither publi
 for its newest change, section 3); going on from a position that did not go back with the server passed over changes written after the restore (found
 with the model before the fix was done); a destination restored twice, the second time before anything new was acknowledged, lost what the second
 restore took, since the position written back after the first had no receipt (found with the model; the position now keeps the receipt of the
-destination's newest change).
+destination's newest change); a review of that work found more ways to lose changes without a gap (the same backup restored twice, a position kept
+elsewhere whose last transaction published nothing or whose bookmark was released, a spool that acknowledges on its disk, a JetStream fetch that delivers
+nothing taken for the end of what it read, rows a consumer deleted from Postgres, a destination with more than one key per database that went back
+further than the safe position) and ways it could not work (a changed time zone taken for a restore, a look back without its NATS permissions that never
+returned, a Postgres query without an index at every start); and the restore model, once it could use a copy twice and ran longer, found that a capture
+that outlived a restore read on from a position inside the restored log and published under its identity what the destination already had from the lost
+history (stored, not acknowledged): the engine now ends the run when SQL Server started again (section 3).
 
 ## 7. Measured end-to-end (lab host, 1,200 databases, 200 transactions/s spread over all of them)
 
@@ -802,9 +867,10 @@ after 60 s; run to run, p99 varies between 7 and 14 ms):
 * **Backups and restores** (Veeam and others; section 3, *Backups and restores*, all *measured*):
   * **A whole-server restore** (VM restore, Instant Recovery, a snapshot of the disks put back) is noticed at the next start, before anything is
     sent: per database a gap ("put back to an earlier state without a restore"), a load, and a new `source.incarnation`; consumers that keep a
-    position per incarnation (nats.md) need nothing else. It is not noticed after the same backup was restored a second time once a generation was
-    made, by an engine with `State: File` that outlives the restore and first reads after the log has grown past its position (restart the service
-    after such a restore), for a database without a position from before it, or by a sink that cannot say what it holds (section 3).
+    position per incarnation (nats.md) need nothing else. A run that outlives it ends when SQL Server is back ("SQL Server started again"), and the next
+    one compares. It is not noticed for a database without a position from before it, or when the destination says nothing it can be compared with
+    (it cannot tell, or the lost history is gone from it: logged at every start as `NOT COMPARED`, and `NotCompared` in health; section 3). A
+    JetStream account needs the consumer permissions of kubernetes.md for it.
   * Log backups (Veeam's "truncate logs", its periodic log backups, native ones), full backups, SIMPLE and back, BULK_LOGGED never take log the miner
     has not released. Alert on the **size** of a captured database's log and on log-backup jobs that fail (the wait reason then goes from REPLICATION
     to LOG_BACKUP), not on REPLICATION as such.

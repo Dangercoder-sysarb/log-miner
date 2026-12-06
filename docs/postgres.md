@@ -12,7 +12,7 @@ and how a consumer reads them. The settings are in [kubernetes.md](kubernetes.md
 | **Order** | Per key (by default per database): the rows of a key have ascending `seq` in the order the database committed them. Across keys, `seq` order is *not* the order in which rows become visible: read per key, or delete what you processed ([consuming](#consuming)). |
 | **De-duplication** | Exact while the row is in the table: `message_id` is unique, and a message sent again is not stored again. After a consumer deleted a row, a message sent again is stored again, behind newer rows. |
 | **Durability** | A call is acknowledged when its `COMMIT` has returned. A Postgres with `synchronous_commit` or `fsync` off is refused, unless `AllowUndurableCommits`. |
-| **Losses** | A Postgres restored from an older backup, or a standby that took over without the newest commits, is noticed through `receipts`: the miner stops releasing log and publishes again what SQL Server still has, from the newest change of the stream the destination still holds (from its safe position, `ReleaseIntervalMs` back, when that is older); what SQL Server no longer has is a recorded gap. |
+| **Losses** | A Postgres restored from an older backup, or a standby that took over without the newest commits, is noticed through `receipts`: the miner stops releasing log and publishes again what SQL Server still has, from the newest change of the stream the destination still holds (kept in `streams`; from its safe position, `ReleaseIntervalMs` back, when that is newer); what SQL Server no longer has is a recorded gap. |
 | **Retention** | The consumer's: delete the rows you processed. The sink never deletes. |
 | **Payload** | `bytea`, byte for byte as encoded. Not `json` or `jsonb`: see [Values](#values-and-names). |
 
@@ -43,6 +43,11 @@ CREATE TABLE logminer.receipts (        -- the newest message acknowledged of ea
 
 CREATE TABLE logminer.heartbeats (      -- the newest heartbeat of each stream
     database text PRIMARY KEY, message_id text NOT NULL, destination text NOT NULL, payload bytea NOT NULL, stored_at timestamptz NOT NULL DEFAULT now());
+
+CREATE TABLE logminer.streams (         -- the newest change of each stream (database#incarnation), as its row has it
+    stream text PRIMARY KEY, database text NOT NULL, seq bigint NOT NULL, message_id text NOT NULL, position bytea NOT NULL, headers jsonb,
+    payload bytea NOT NULL, stored_at timestamptz NOT NULL DEFAULT now());
+CREATE INDEX streams_database_seq ON logminer.streams (database, seq);
 ```
 
 - **`events`** holds the changes, rows of historical loads and their markers, one row per message, in the order of `seq` per key.
@@ -52,13 +57,17 @@ CREATE TABLE logminer.heartbeats (      -- the newest heartbeat of each stream
   what it acknowledged, which a consumer's retention never touches ([losses](#when-postgres-goes-back)). Do not change it.
 - **`heartbeats`**: a heartbeat says that a stream is alive and carries no data. It is upserted here, the newest per stream, and never stored in
   `events` or counted as a message of its stream.
+- **`streams`** has the newest change of each stream (a database's incarnation, `events.stream`), with its payload, written in the same transaction
+  as its row. The miner compares it with SQL Server at every start (a server put back to an earlier state, [design.md](design.md#backups-and-restores-veeam-and-others)),
+  and goes back to it when the destination went back further than the safe position (below). A consumer's retention never touches it. Do not change it.
 
 Tables made by somebody else (`ManageSchema` = `false`, or a script) are used as they are, if they have what the sink relies on, which it checks
 at the start and refuses with what is missing: the columns above with these types, a unique index on `events (message_id)` alone, on
-`receipts (database)` and on `heartbeats (database)`, and an identity on `events.seq` that counts up by a positive step with a cache of 1 (with a
-cache, sessions hand out numbers out of order). The sink inserts the destination's row when it is missing. Its role needs `USAGE` on the schema,
-`SELECT, INSERT` on `events` and `destination`, `SELECT, INSERT, UPDATE` on `receipts` and `heartbeats`, and `USAGE, SELECT` on the identity's
-sequence (and `CREATE` on the database or schema to create them).
+`receipts (database)`, on `heartbeats (database)` and on `streams (stream)`, and an identity on `events.seq` that counts up by a positive step with a
+cache of 1 (with a cache, sessions hand out numbers out of order). The sink inserts the destination's row when it is missing. Its role needs `USAGE`
+on the schema, `SELECT, INSERT` on `events` and `destination`, `SELECT, INSERT, UPDATE` on `receipts`, `heartbeats` and `streams`, and `USAGE, SELECT`
+on the identity's sequence (and `CREATE` on the database or schema to create them). A destination made before `streams` existed gets it at the next
+start (`ManageSchema`); until a stream has stored a change since, the miner cannot compare it, and says so (`NOT COMPARED`).
 
 ## Guarantees
 
@@ -119,13 +128,14 @@ with the rows, so they go back with them, while a consumer's deletes only touch 
   (`SELECT setval(pg_get_serial_sequence('logminer.events', 'seq'), <the highest>)`), once nothing is lost. Newer rows never get numbers below older
   ones; rows deleted by hand are deleted, as a consumer's are.
 - **A backup older than the safe position.** A receipt says that the destination went back, not how far. How far says the newest change the
-  destination still holds of the stream (`NewestChangesAsync`: the newest row of its database that has a position, at or before its receipt): when it is
-  older than the safe position, the miner goes back to that change's transaction, read again from its beginning, as neither acknowledged nor held (its
-  tail may be what was lost). What SQL Server has released and truncated since is a recorded gap (`Unknown`, with a load). (Before, it went back to the
-  safe position only: the rows between were neither published again nor recorded as a gap, *measured*.) The position written back keeps that row's
-  receipt, so a second restore, from an older backup still, before anything new was acknowledged is noticed, too. When none of the stream's rows has
-  a position any more (a consumer deleted them, or only rows of loads are left), it cannot tell, and the miner goes back to the safe position. A
-  standby's loss is its replication lag: keep `ReleaseIntervalMs` well above it.
+  destination still holds of the stream (`NewestChangesAsync`: its row in `streams`, which went back with the rows): when it is older than the safe
+  position, the miner goes back to that change's transaction, read again from its beginning, as neither acknowledged nor held (its tail may be what was
+  lost), and requests again the loads that ended after it. What SQL Server has released and truncated since is a recorded gap (`Unknown`, with a load).
+  (Before, it went back to the safe position only: the rows between were neither published again nor recorded as a gap, *measured*.) The position
+  written back keeps that row's receipt, so a second restore, from an older backup still, before anything new was acknowledged is noticed, too. A
+  consumer that deleted the rows takes nothing from it (before `streams`, the newest change was read from the rows: after such deletes the miner
+  could not tell, and went back to the safe position only; found by a review). Of a stream that only rows of loads were stored of it cannot tell: the
+  miner goes back to the safe position and records a gap. A standby's loss is its replication lag: keep `ReleaseIntervalMs` well above it.
 - What a consumer deleted (any rows, also the newest of a stream, also all of them, `TRUNCATE`) is not a loss: the receipts are not behind, and the
   receipt's state is `Unknown`.
 

@@ -59,14 +59,21 @@ Implement `ISink` (in `LogMiner.Core/Sinks`) and an `ISinkProvider`. What the pi
   gap. Before the source lets go of its log for good, it asks `AuditAsync` whether the destination still holds what it acknowledged; while it does
   not, nothing is released (`NO LOG IS RELEASED`). A sink without them is trusted. `JetStreamSink` has all three (stream, its creation time,
   sequence and message id).
-- **The newest change it holds** (optional: `NewestChangesAsync`). For given streams, each with a pattern of where its changes go (the destination
-  with the parts that vary as `*`), the newest *change* the destination holds of it, as it holds it: message id, headers, payload, and the position
-  if it keeps one; never a heartbeat, never a row or marker of a load. A stream mapped to null: it holds no change of it; left out: it cannot tell (the
-  default, and the answer when it would be ambiguous). Before anything is sent, the source compares it with its own history: a source that went back
-  without saying so (a whole-server restore, design.md) and a destination that went back further than the safe position are found that way. Without
-  it a whole-server restore is noticed only when a position is beyond the end of the log, and a destination that went back is taken back to the safe
-  position only. `JetStreamSink` reads the newest message on the database's subjects (one request), and further back past loads; `PostgresSink`
-  reads `events` by database, behind its receipt.
+- **What it holds of a stream** (optional: `NewestChangesAsync`). For given streams, each with a `StreamQuery` (where its changes go, as a pattern
+  with the parts that vary as `*`; the stream's identity as its changes carry it, `SinkMessage.Stream`; what the ids of its messages begin with; and
+  the receipt stored with its position), a `StreamHolding`: the newest *change* of that identity the destination holds, as it holds it (message id,
+  headers, payload, and the position if it keeps one; never a heartbeat, never a row or marker of a load), and `Later`, a message of the same
+  database but another identity that it stored after everything of this one (the source made a new identity of the database from a durable
+  position; a state from before that came back). Left out: it cannot tell (the default, and the answer when it would be ambiguous). `Failure`: it
+  cannot be asked now (slow, a permission missing); the source does not start the stream until it can be. **Newest** is in the order the destination
+  stored its messages, and what it holds after it went back must be a prefix of what it had stored in that order (a tail lost, nothing in the middle);
+  with more than one key per database (`PartitionKey` `Table` or `RowKey`) a destination with a lane per key may store a later commit before an earlier
+  one, and the source records a gap when such a destination went back further than the safe position. Before anything is sent, the source compares the
+  answer with its own history: a source that went back without saying so (a whole-server restore, design.md) and a destination that went back further
+  than the safe position are found that way. Without it a whole-server restore is noticed only from the log (a position beyond its end, or not of it),
+  each start logs every database it could not compare, and a destination that lost what it acknowledged is taken back to the safe position with a gap.
+  `JetStreamSink` reads the newest message on the database's subjects (one request), and further back past loads and other identities through a
+  consumer; `PostgresSink` keeps the newest change of each stream in `streams`, with its row.
 - **Heartbeats.** A message of kind `Heartbeat` says a stream is alive and carries no data. Order and acknowledge it like any other message of its
   key, but never count it as a message of its stream: not as the newest acknowledged one (receipt, audit, the check of a new connection), not as an
   event. It may be stored apart from the data (another subject or table) and only the newest of a destination kept (`JetStreamSink` sends a
@@ -141,6 +148,6 @@ and in `src/LogMiner.Service/LogMiner.Service.csproj` a `<ProjectReference>` to 
   times and counts that move.
 - *Tested*: a real sink of its own project, the Postgres sink, plugged in by one line in `Program.cs` and a project reference, nothing else in the
   service, `LogMiner.Core` or `LogMiner.SqlServer` changed: the real service delivers to it (`PostgresServiceTests`) and the engine's receipts and audit
-  work through it ([postgres.md](postgres.md)); so does the newest change it holds (`NewestChangesAsync`, added later to the sink and to `ISink`).
+  work through it ([postgres.md](postgres.md)); so does what it holds of a stream (`NewestChangesAsync`, added later to the sink and to `ISink`).
 - *Not done*: there is no second real source. The seam is exercised by a synthetic one, so what a real one needs beyond it (its own envelope, its
   own checkpoint and release) is not proven here.

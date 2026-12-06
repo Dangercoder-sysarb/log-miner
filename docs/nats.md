@@ -339,6 +339,13 @@ for each message, in stream order (one database's messages in order):
 
 This is what `logminer-verify` does (`src/LogMiner.Verify/StreamVerifier.cs`).
 
+A heartbeat's claim holds for the history it was read in. When the whole server is put back to an earlier state and nothing captured was published
+after the backup (only other tables were written, and heartbeats went out), the database keeps its incarnation (nothing it published is reused by the
+history that follows), and changes written after the restore come behind a heartbeat whose `source.lsn` is beyond their commit positions: a consumer
+that took the heartbeat as a mark that nothing below it can come any more would drop them. Keep the position from changes only, as above (found by a
+review, *measured*: 30 changes after such a restore behind a heartbeat that said the log was read through a later position; the consumer above lost
+none of them).
+
 - **One position per incarnation.** A restored database starts a new incarnation; positions of the old one mean nothing for it, and a load
   follows by default. So does a database after a whole-server restore: what it publishes afterwards would take positions (and message ids) that
   were published for other changes, so it goes on under a new incarnation, and what was published under the old one after the backup is another
