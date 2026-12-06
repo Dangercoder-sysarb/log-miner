@@ -172,10 +172,10 @@ public sealed class CaptureWorker(IOptions<LogMinerSettings> settings, IConfigur
         if (sink is not null) sinkEnded = await EndsAsync(Task.Run(async () => await sink.DisposeAsync()), TimeSpan.FromSeconds(10), "the sink", last: true);
         if (!capture.IsCompleted) ended = await EndsAsync(capture, TimeSpan.FromSeconds(5), "the capture engine", last: true);
         ended &= sinkEnded;
+        metrics.EndRun(); // what the run counted stays counted; the next one starts from zero
         // what the run holds besides, the lease last
         if (source is not null) ended &= await EndsAsync(Task.Run(async () => await source.DisposeAsync()), TimeSpan.FromSeconds(5), "the state store", last: true);
         (_source, _sink) = (null, null);
-        metrics.Observe(null, null);
         return ended;
     }
 

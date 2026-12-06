@@ -78,10 +78,10 @@ public sealed class MetricsTests
         # HELP logminer_databases_with_untracked_tables captured databases with tables that are not CDC-enabled
         # TYPE logminer_databases_with_untracked_tables gauge
         logminer_databases_with_untracked_tables 1
-        # HELP logminer_events_published_total events acknowledged by the destination since this run began
+        # HELP logminer_events_published_total events acknowledged by the destination since the process started
         # TYPE logminer_events_published_total counter
         logminer_events_published_total 10
-        # HELP logminer_gaps_total gaps recorded since this run began (see logminer.dbo.gaps)
+        # HELP logminer_gaps_total gaps recorded since the process started (see logminer.dbo.gaps)
         # TYPE logminer_gaps_total counter
         logminer_gaps_total 1
         # HELP logminer_open_transactions transactions read and not yet committed
@@ -96,10 +96,10 @@ public sealed class MetricsTests
         # HELP logminer_last_published_timestamp_seconds when the newest event was acknowledged
         # TYPE logminer_last_published_timestamp_seconds gauge
         logminer_last_published_timestamp_seconds 1796552100.25
-        # HELP logminer_heartbeats_total heartbeats the destination acknowledged since this run began (none of them is an event)
+        # HELP logminer_heartbeats_total heartbeats the destination acknowledged since the process started (none of them is an event)
         # TYPE logminer_heartbeats_total counter
         logminer_heartbeats_total 7
-        # HELP logminer_heartbeat_failures_total heartbeats that failed since this run began (the data is not affected)
+        # HELP logminer_heartbeat_failures_total heartbeats that failed since the process started (the data is not affected)
         # TYPE logminer_heartbeat_failures_total counter
         logminer_heartbeat_failures_total 1
         # HELP logminer_heartbeat_last_success_timestamp_seconds when the newest heartbeat was acknowledged (0: none yet)
@@ -108,7 +108,7 @@ public sealed class MetricsTests
         # HELP logminer_heartbeat_stale_databases databases without a heartbeat for three intervals: stuck, faulted or not caught up
         # TYPE logminer_heartbeat_stale_databases gauge
         logminer_heartbeat_stale_databases 1
-        # HELP logminer_heartbeat_action_failures_total runs of the heartbeat action query that failed since this run began
+        # HELP logminer_heartbeat_action_failures_total runs of the heartbeat action query that failed since the process started
         # TYPE logminer_heartbeat_action_failures_total counter
         logminer_heartbeat_action_failures_total 2
         # HELP logminer_sink_healthy 1 while the destination is connected
@@ -151,16 +151,16 @@ public sealed class MetricsTests
         # HELP logminer_databases_faulted captured databases whose stream has failed and is tried again
         # TYPE logminer_databases_faulted gauge
         logminer_databases_faulted 0
-        # HELP logminer_events_published_total events acknowledged by the destination since this run began
+        # HELP logminer_events_published_total events acknowledged by the destination since the process started
         # TYPE logminer_events_published_total counter
         logminer_events_published_total 0
-        # HELP logminer_gaps_total gaps recorded since this run began (see logminer.dbo.gaps)
+        # HELP logminer_gaps_total gaps recorded since the process started (see logminer.dbo.gaps)
         # TYPE logminer_gaps_total counter
         logminer_gaps_total 0
         # HELP logminer_open_transactions transactions read and not yet committed
         # TYPE logminer_open_transactions gauge
         logminer_open_transactions 0
-        # HELP logminer_heartbeat_action_failures_total runs of the heartbeat action query that failed since this run began
+        # HELP logminer_heartbeat_action_failures_total runs of the heartbeat action query that failed since the process started
         # TYPE logminer_heartbeat_action_failures_total counter
         logminer_heartbeat_action_failures_total 0
         # HELP logminer_sink_healthy 1 while the destination is connected
@@ -188,6 +188,12 @@ public sealed class MetricsTests
         # HELP logminer_standby 1 while this instance waits for the lease
         # TYPE logminer_standby gauge
         logminer_standby 1
+        # HELP logminer_events_published_total events acknowledged by the destination since the process started
+        # TYPE logminer_events_published_total counter
+        logminer_events_published_total 0
+        # HELP logminer_gaps_total gaps recorded since the process started (see logminer.dbo.gaps)
+        # TYPE logminer_gaps_total counter
+        logminer_gaps_total 0
 
         """;
 
@@ -196,6 +202,59 @@ public sealed class MetricsTests
     {
         Assert.Equal(Lf(Standby), Render(Phase.Standby, new FixedSource(new SourceStatus([], [])), new FixedSink(new SinkHealth("nats-jetstream", false))));
     }
+
+    /// <summary>A database that published nothing yet: the time of the newest event is 0, as for heartbeats (it used to be 0001-01-01, -62135596800).</summary>
+    [Fact]
+    public void Nothing_published_yet_is_time_zero()
+    {
+        var status = new SourceStatus([new StreamStatus("tenant_c", StreamState.Idle)], []);
+        var text = Render(Phase.Active, new FixedSource(status), new FixedSink(new SinkHealth("nats-jetstream", true)));
+        Assert.Contains("\nlogminer_last_published_timestamp_seconds 0\n", text, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A source counts from zero in every run, and a stream that ends takes its numbers with it; the counters count for the life of the process. Between
+    /// runs they stay, as do the times of the newest event and heartbeat.
+    /// </summary>
+    [Fact]
+    public void Counters_count_for_the_life_of_the_process()
+    {
+        var (services, metrics) = NewMetrics();
+        using var _ = services;
+        var beats = new HeartbeatStatus(TimeSpan.FromSeconds(60), 4, 1);
+        var first = new FixedSource(new SourceStatus([new StreamStatus("tenant_a", StreamState.Idle, EventsPublished: 6, LastPublishedAt: T, LastHeartbeatAt: T)],
+            [new("doorbell_flushes_total", MetricType.Counter, "pushed log flushes", 42)], beats, new StreamTotals(10, 1, 5, 1)));
+        metrics.Phase = WorkerPhase.Active;
+        metrics.Observe(first, new FixedSink(new SinkHealth("nats-jetstream", true)));
+        var text = metrics.Prometheus();
+        Assert.Equal((10.0, 1.0, 5.0, 1.0, 1.0, 42.0), Six(text));
+
+        // the run ends: what it counted stays, also while no source runs; what only a run has to say is gone
+        metrics.EndRun();
+        metrics.Phase = WorkerPhase.Retrying;
+        text = metrics.Prometheus();
+        Assert.Equal((10.0, 1.0, 5.0, 1.0, 1.0, -1.0), Six(text));
+        Assert.DoesNotContain("logminer_databases ", text, StringComparison.Ordinal);
+
+        // the next run counts from zero; a stream that ends within it (no totals) does not take the count back
+        var second = new FixedSource(new SourceStatus([new StreamStatus("tenant_a", StreamState.Idle, EventsPublished: 2), new StreamStatus("tenant_b", StreamState.Idle, EventsPublished: 1)],
+            [new("doorbell_flushes_total", MetricType.Counter, "pushed log flushes", 5)], new HeartbeatStatus(TimeSpan.FromSeconds(60), 1, 0)));
+        metrics.Observe(second, new FixedSink(new SinkHealth("nats-jetstream", true)));
+        metrics.Phase = WorkerPhase.Active;
+        Assert.Equal((13.0, 1.0, 5.0, 1.0, 1.0, 47.0), Six(metrics.Prometheus()));
+        second.Status = second.Status with { Streams = [new StreamStatus("tenant_a", StreamState.Idle, EventsPublished: 2)] };
+        text = metrics.Prometheus();
+        Assert.Equal(13.0, MonitoringTests.Metric(text, "logminer_events_published_total"));
+        // nothing published in this run yet: the newest event and heartbeat are still the first run's
+        Assert.Equal(1796552100.25, MonitoringTests.Metric(text, "logminer_last_published_timestamp_seconds"));
+        Assert.Equal(1796552100.25, MonitoringTests.Metric(text, "logminer_heartbeat_last_success_timestamp_seconds"));
+    }
+
+    /// <summary>Events, gaps, heartbeats, heartbeat failures, action failures, doorbell flushes (-1: not there).</summary>
+    private static (double, double, double, double, double, double) Six(string text) =>
+        (MonitoringTests.Metric(text, "logminer_events_published_total") ?? -1, MonitoringTests.Metric(text, "logminer_gaps_total") ?? -1, MonitoringTests.Metric(text, "logminer_heartbeats_total") ?? -1,
+         MonitoringTests.Metric(text, "logminer_heartbeat_failures_total") ?? -1, MonitoringTests.Metric(text, "logminer_heartbeat_action_failures_total") ?? -1,
+         MonitoringTests.Metric(text, "logminer_doorbell_flushes_total") ?? -1);
 
     /// <summary>Raw string literals take the file's line endings; /metrics has '\n'.</summary>
     private static string Lf(string text) => text.Replace("\r\n", "\n", StringComparison.Ordinal);

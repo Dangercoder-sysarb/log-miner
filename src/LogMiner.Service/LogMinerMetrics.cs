@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Reflection;
@@ -16,6 +17,8 @@ internal enum WorkerPhase { Starting, Standby, Active, Retrying, Stopped }
 /// is counted on the way of a change. /metrics is these instruments as Prometheus text (<see cref="Prometheus"/>), through a listener of its own; OpenTelemetry
 /// exports the same instruments over OTLP when an endpoint is configured. The instruments are named as /metrics names them, so that one set of alert
 /// rules serves both. The worker says where the run is and which source and sink it has; the source's status is read once per collection.
+/// <para>A source counts from zero in every run. The counters here count for the life of the process: what the runs that ended counted is added to the
+/// current run's, and within a run a reading never goes back (a stream that ends takes its numbers with it, unless the source gives totals).</para>
 /// </summary>
 public sealed class LogMinerMetrics : IDisposable
 {
@@ -33,6 +36,12 @@ public sealed class LogMinerMetrics : IDisposable
     private volatile WorkerPhase _phase;
     private ISource? _source;
     private ISink? _sink;
+    /// <summary>What the runs that ended counted, and the highest readings of the current one.</summary>
+    private Counts _ended = Counts.None, _run = Counts.None;
+    /// <summary>A source sent heartbeats (ran an action query) in this process: their counters stay.</summary>
+    private bool _beating, _acting;
+    /// <summary>The newest times seen in this process (Unix seconds; 0: none yet).</summary>
+    private double _lastPublished, _lastHeartbeat;
     private Snapshot? _snapshot;
     private long _snapshotAt;
 
@@ -45,24 +54,23 @@ public sealed class LogMinerMetrics : IDisposable
         Gauge("logminer_databases", "{database}", "captured databases", s => s.Active ? [s.Streams.Count] : []);
         Gauge("logminer_databases_faulted", "{database}", "captured databases whose stream has failed and is tried again", s => s.Active ? [s.Streams.Count(x => x.State == StreamState.Faulted)] : []);
         Place(MetricPlace.Streams);
-        Counter("logminer_events_published_total", "{event}", "events acknowledged by the destination since this run began", s => s.Active ? [s.Totals.EventsPublished] : []);
-        Counter("logminer_gaps_total", "{gap}", "gaps recorded since this run began (see logminer.dbo.gaps)", s => s.Active ? [s.Totals.Gaps] : []);
+        // counters of the process: there from its start, in every phase, so that a first gap is an increase
+        Counter("logminer_events_published_total", "{event}", "events acknowledged by the destination since the process started", s => [s.Counted.Events]);
+        Counter("logminer_gaps_total", "{gap}", "gaps recorded since the process started (see logminer.dbo.gaps)", s => [s.Counted.Gaps]);
         Gauge("logminer_open_transactions", "{transaction}", "transactions read and not yet committed", s => s.Active ? [s.Streams.Sum(x => x.OpenTransactions)] : []);
         Place(MetricPlace.Publishing);
-        // with nothing published yet the time is 0001-01-01, as it always was; without a stream there is no time
-        Gauge("logminer_last_published_timestamp_seconds", "s", "when the newest event was acknowledged",
-            s => s.Active && s.Streams.Count > 0 ? [(s.Streams.Max(x => x.LastPublishedAt) ?? default).ToUnixTimeMilliseconds() / 1000.0] : []);
-        // only when the source sends them: with heartbeats off, /metrics is what it was (zero interval: only the action query runs, with spooled acknowledgements)
-        Counter("logminer_heartbeats_total", "{heartbeat}", "heartbeats the destination acknowledged since this run began (none of them is an event)",
-            s => s.Beating ? [s.Totals.HeartbeatsSent] : []);
-        Counter("logminer_heartbeat_failures_total", "{heartbeat}", "heartbeats that failed since this run began (the data is not affected)",
-            s => s.Beating ? [s.Totals.HeartbeatFailures] : []);
-        Gauge("logminer_heartbeat_last_success_timestamp_seconds", "s", "when the newest heartbeat was acknowledged (0: none yet)",
-            s => s.Beating ? [(s.Streams.Max(x => x.LastHeartbeatAt) is { } last ? last.ToUnixTimeMilliseconds() : 0) / 1000.0] : []);
+        // without a stream there is no time; 0: nothing published yet (it used to print 0001-01-01, -62135596800)
+        Gauge("logminer_last_published_timestamp_seconds", "s", "when the newest event was acknowledged", s => s.Active && s.Streams.Count > 0 ? [s.LastPublished] : []);
+        // only once a source sends them: with heartbeats off, /metrics is what it was (zero interval: only the action query runs, with spooled acknowledgements)
+        Counter("logminer_heartbeats_total", "{heartbeat}", "heartbeats the destination acknowledged since the process started (none of them is an event)",
+            s => s.Beating ? [s.Counted.Heartbeats] : []);
+        Counter("logminer_heartbeat_failures_total", "{heartbeat}", "heartbeats that failed since the process started (the data is not affected)",
+            s => s.Beating ? [s.Counted.HeartbeatFailures] : []);
+        Gauge("logminer_heartbeat_last_success_timestamp_seconds", "s", "when the newest heartbeat was acknowledged (0: none yet)", s => s.Beats ? [s.LastHeartbeat] : []);
         Gauge("logminer_heartbeat_stale_databases", "{database}", "databases without a heartbeat for three intervals: stuck, faulted or not caught up",
-            s => s.Beating ? [s.Streams.Count(x => x.HeartbeatStale)] : []);
-        Counter("logminer_heartbeat_action_failures_total", "{run}", "runs of the heartbeat action query that failed since this run began",
-            s => s.Active && s.Status!.Heartbeats is { } beats ? [beats.ActionFailures] : []);
+            s => s.Beats ? [s.Streams.Count(x => x.HeartbeatStale)] : []);
+        Counter("logminer_heartbeat_action_failures_total", "{run}", "runs of the heartbeat action query that failed since the process started",
+            s => s.Acting ? [s.Counted.ActionFailures] : []);
         Gauge("logminer_sink_healthy", null, "1 while the destination is connected", s => s.Active && s.Sink is { } h ? [h.Healthy ? 1 : 0] : []);
         Gauge("logminer_sink_pending_messages", "{message}", "messages sent and not acknowledged", s => s.Active && s.Sink is { } h ? [h.PendingMessages] : []);
         Place(MetricPlace.End);
@@ -80,14 +88,35 @@ public sealed class LogMinerMetrics : IDisposable
         set => _phase = value;
     }
 
-    /// <summary>The source and sink of the run that is starting (null and null: none any more).</summary>
-    internal void Observe(ISource? source, ISink? sink)
+    /// <summary>The source and sink of the run that is starting.</summary>
+    internal void Observe(ISource source, ISink sink)
     {
         lock (_gate)
         {
+            if (_source is not null) Fold();
             (_source, _sink) = (source, sink);
             _snapshot = null;
         }
+    }
+
+    /// <summary>The run has ended (its source has stopped, or will not): what it counted is added to what the runs before it counted, and it is not
+    /// read again. The next run counts from zero.</summary>
+    internal void EndRun()
+    {
+        lock (_gate)
+        {
+            Fold();
+            (_source, _sink) = (null, null);
+            _snapshot = null;
+        }
+    }
+
+    /// <summary>The last reading of the run's source, added to what ended. Caller holds the gate.</summary>
+    private void Fold()
+    {
+        if (_source?.Status is { } status) Remember(status);
+        _ended += _run;
+        _run = Counts.None;
     }
 
     /// <summary>/metrics: every instrument that has something to say, in the order the service has always printed them.</summary>
@@ -119,14 +148,16 @@ public sealed class LogMinerMetrics : IDisposable
 
     private Measurement<double>[] Measure(Func<Snapshot, IEnumerable<double>> values) => values(Current()).Select(v => new Measurement<double>(v)).ToArray();
 
-    /// <summary>The source's own number as an instrument of its own, made when it is first seen.</summary>
+    /// <summary>The source's own number as an instrument of its own, made when it is first seen. A counter's value is what this process counted.</summary>
     private Instrument SourceInstrument(SourceMetric m)
     {
         var name = "logminer_" + m.Name;
-        IEnumerable<Measurement<double>> Values()
+        Measurement<double>[] Values()
         {
             var s = Current();
-            return s.Active ? s.Status!.Metrics.Where(x => x.Name == m.Name).Select(x => new Measurement<double>(x.Value)).ToArray() : [];
+            if (!s.Active) return [];
+            return s.Status!.Metrics.Where(x => x.Name == m.Name)
+                .Select(x => new Measurement<double>(x.Type == MetricType.Counter ? s.Counted.Source.GetValueOrDefault(Key(x)) : x.Value)).ToArray();
         }
         return m.Type == MetricType.Counter ? _meter.CreateObservableCounter(name, Values, null, m.Help) : _meter.CreateObservableGauge(name, Values, null, m.Help);
     }
@@ -147,8 +178,10 @@ public sealed class LogMinerMetrics : IDisposable
         lock (_gate)
         {
             var (source, sink) = (_source, _sink);
-            var snapshot = new Snapshot(_phase, source?.Status, sink?.Health);
-            foreach (var m in snapshot.Status?.Metrics ?? [])
+            var status = source?.Status;
+            if (status is not null) Remember(status);
+            var snapshot = new Snapshot(_phase, status, sink?.Health, _ended + _run, _beating, _acting, _lastPublished, _lastHeartbeat);
+            foreach (var m in status?.Metrics ?? [])
             {
                 if (_sourceInstruments.ContainsKey(m.Name)) continue;
                 var lazy = _sourceInstruments.GetOrAdd(m.Name, _ => new Lazy<Instrument>(() => SourceInstrument(m)));
@@ -161,18 +194,60 @@ public sealed class LogMinerMetrics : IDisposable
         }
     }
 
+    /// <summary>What a reading of the source adds to what is counted. Caller holds the gate.</summary>
+    private void Remember(SourceStatus status)
+    {
+        var streams = status.Streams;
+        var totals = status.Totals ?? new StreamTotals(streams.Sum(x => x.EventsPublished), streams.Sum(x => x.Gaps), streams.Sum(x => x.HeartbeatsSent), streams.Sum(x => x.HeartbeatFailures));
+        var source = ImmutableDictionary.CreateBuilder<string, double>(StringComparer.Ordinal);
+        foreach (var m in status.Metrics.Where(m => m.Type == MetricType.Counter)) source[Key(m)] = source.GetValueOrDefault(Key(m)) + m.Value;
+        _run = Counts.Max(_run, new Counts(totals.EventsPublished, totals.Gaps, totals.HeartbeatsSent, totals.HeartbeatFailures, status.Heartbeats?.ActionFailures ?? 0, source.ToImmutable()));
+        _beating |= status.Heartbeats is { Interval.Ticks: > 0 };
+        _acting |= status.Heartbeats is not null;
+        if (streams.Max(x => x.LastPublishedAt) is { } published) _lastPublished = Math.Max(_lastPublished, Seconds(published));
+        if (streams.Max(x => x.LastHeartbeatAt) is { } beat) _lastHeartbeat = Math.Max(_lastHeartbeat, Seconds(beat));
+    }
+
+    private static string Key(SourceMetric m) => m.Name;
+
+    private static double Seconds(DateTimeOffset at) => at.ToUnixTimeMilliseconds() / 1000.0;
+
     public void Dispose() => _text.Dispose();
 
+    /// <summary>What the counters count: the host's, and the source's own (by name).</summary>
+    private sealed record Counts(long Events, long Gaps, long Heartbeats, long HeartbeatFailures, long ActionFailures, ImmutableDictionary<string, double> Source)
+    {
+        public static Counts None { get; } = new(0, 0, 0, 0, 0, ImmutableDictionary<string, double>.Empty.WithComparers(StringComparer.Ordinal));
+
+        public static Counts Max(Counts a, Counts b) => new(Math.Max(a.Events, b.Events), Math.Max(a.Gaps, b.Gaps), Math.Max(a.Heartbeats, b.Heartbeats),
+            Math.Max(a.HeartbeatFailures, b.HeartbeatFailures), Math.Max(a.ActionFailures, b.ActionFailures), Merge(a.Source, b.Source, Math.Max));
+
+        public static Counts operator +(Counts a, Counts b) => new(a.Events + b.Events, a.Gaps + b.Gaps, a.Heartbeats + b.Heartbeats, a.HeartbeatFailures + b.HeartbeatFailures,
+            a.ActionFailures + b.ActionFailures, Merge(a.Source, b.Source, (x, y) => x + y));
+
+        private static ImmutableDictionary<string, double> Merge(ImmutableDictionary<string, double> a, ImmutableDictionary<string, double> b, Func<double, double, double> how)
+        {
+            var merged = a.ToBuilder();
+            foreach (var (key, value) in b) merged[key] = merged.TryGetValue(key, out var mine) ? how(mine, value) : value;
+            return merged.ToImmutable();
+        }
+    }
+
     /// <summary>One reading of the state.</summary>
-    private sealed record Snapshot(WorkerPhase Phase, SourceStatus? Status, SinkHealth? Sink)
+    /// <param name="Phase">Where the worker is.</param>
+    /// <param name="Status">The source's (null: no run).</param>
+    /// <param name="Sink">The sink's health (null: no run).</param>
+    /// <param name="Counted">What the process counted.</param>
+    /// <param name="Beating">Heartbeats were sent in this process.</param>
+    /// <param name="Acting">The heartbeat action query ran in this process.</param>
+    /// <param name="LastPublished">When the newest event was acknowledged (Unix seconds; 0: none yet).</param>
+    /// <param name="LastHeartbeat">When the newest heartbeat was acknowledged (Unix seconds; 0: none yet).</param>
+    private sealed record Snapshot(WorkerPhase Phase, SourceStatus? Status, SinkHealth? Sink, Counts Counted, bool Beating, bool Acting, double LastPublished, double LastHeartbeat)
     {
         /// <summary>Capturing, with a source to say what.</summary>
         public bool Active => Phase == WorkerPhase.Active && Status is not null;
         public IReadOnlyList<StreamStatus> Streams => Status?.Streams ?? [];
-        /// <summary>The run's totals: the source's, or the sums of its streams.</summary>
-        public StreamTotals Totals => Status?.Totals ?? new StreamTotals(Streams.Sum(x => x.EventsPublished), Streams.Sum(x => x.Gaps), Streams.Sum(x => x.HeartbeatsSent),
-                                                                         Streams.Sum(x => x.HeartbeatFailures));
-        /// <summary>The source sends heartbeats (a zero interval: it sends none, only the action query runs).</summary>
-        public bool Beating => Active && Status!.Heartbeats is { Interval.Ticks: > 0 };
+        /// <summary>This run sends heartbeats (a zero interval: it sends none, only the action query runs).</summary>
+        public bool Beats => Active && Status!.Heartbeats is { Interval.Ticks: > 0 };
     }
 }
