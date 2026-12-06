@@ -1,0 +1,447 @@
+Changed database context to 'master'.
+Warning: The certificate used for encrypting the database encryption key has not been backed up. You should immediately back up the certificate and the private key associated with the certificate. If the certificate ever becomes unavailable or if you must restore or attach the database on another server, you must have backups of both the certificate and the private key or you will not be able to open the database.
+Update mask evaluation will be disabled in net_changes_function because the CLR configuration option is disabled.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+Processed 600 pages for database 'lm_full_a', file 'lm_full_a' on file 1.
+Processed 148 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+BACKUP DATABASE successfully processed 748 pages in 0.092 seconds (63.476 MB/sec).
+Processed 151 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+BACKUP LOG successfully processed 151 pages in 0.003 seconds (393.229 MB/sec).
+Processed 14 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+BACKUP LOG successfully processed 14 pages in 0.009 seconds (11.718 MB/sec).
+Processed 14 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+BACKUP LOG successfully processed 14 pages in 0.009 seconds (11.718 MB/sec).
+Processed 14 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+BACKUP LOG successfully processed 14 pages in 0.009 seconds (11.718 MB/sec).
+Processed 14 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.009 seconds (12.152 MB/sec).
+Processed 14 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.009 seconds (12.152 MB/sec).
+Processed 14 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.009 seconds (12.152 MB/sec).
+Processed 14 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.009 seconds (12.152 MB/sec).
+Processed 14 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.009 seconds (12.152 MB/sec).
+Processed 14 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.009 seconds (12.152 MB/sec).
+Processed 14 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.009 seconds (12.152 MB/sec).
+Processed 14 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.009 seconds (12.152 MB/sec).
+Processed 14 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.009 seconds (12.152 MB/sec).
+Processed 14 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.009 seconds (12.152 MB/sec).
+Processed 14 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 15 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 15 pages in 0.009 seconds (12.586 MB/sec).
+Processed 14 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.183 MB/sec).
+Processed 14 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 7 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 7 pages in 0.008 seconds (6.835 MB/sec).
+db|rows_inserted|error|message
+--|-------------|-----|-------
+lm_full_a|686|9002|The transaction log for database 'lm_full_a' is full due to 'REPLICATION' and the holdup lsn is (44:1512:1).
+
+what|wait|active_mb|total_mb|log_min_lsn|log_end_lsn
+----|----|---------|--------|-----------|-----------
+A: full|REPLICATION|3.07|3.99|0000002C:000005E8:0001|0000002F:00000590:0001
+
+tried|error|message
+-----|-----|-------
+read the log (fn_full_dblog)|0|ok
+
+tried|error|message
+-----|-----|-------
+an insert|9002|The transaction log for database 'lm_full_a' is full due to 'REPLICATION' and the holdup lsn is (44:1512:1).
+
+Could not write a checkpoint record in database lm_full_a because the log is out of space. Contact the database administrator to truncate the log or allocate more space to the database log files.
+tried|error|message
+-----|-----|-------
+CHECKPOINT|5901|One or more recovery units belonging to database 'lm_full_a' failed to generate a checkpoint. This is typically caused by lack of system resources such as disk or memory, or in some cases due to database corruption. Examine previous entries in the error log for more detailed information on this fail
+
+tried|error|message
+-----|-----|-------
+sp_repldone up to the second newest transaction|0|ok
+
+what|wait|active_mb|total_mb|log_min_lsn|log_end_lsn
+----|----|---------|--------|-----------|-----------
+A: released, before a log backup|REPLICATION|3.07|3.99|0000002C:000005E8:0001|0000002F:00000590:0001
+
+tried|error|message
+-----|-----|-------
+an insert after the release (no log backup yet)|9002|The transaction log for database 'lm_full_a' is full due to 'REPLICATION' and the holdup lsn is (44:1512:1).
+
+Processed 2 pages for database 'lm_full_a', file 'lm_full_a_log' on file 1.
+BACKUP LOG successfully processed 2 pages in 0.002 seconds (5.859 MB/sec).
+tried|error|message
+-----|-----|-------
+BACKUP LOG TO NUL|0|ok
+
+what|wait|active_mb|total_mb|log_min_lsn|log_end_lsn
+----|----|---------|--------|-----------|-----------
+A: released and backed up|REPLICATION|0.08|3.99|0000002F:00000588:0001|0000002F:000005B8:0001
+
+tried|error|message
+-----|-----|-------
+an insert after the release and a log backup|0|ok
+
+tried|error|message
+-----|-----|-------
+CHECKPOINT after that|0|ok
+
+Warning: The certificate used for encrypting the database encryption key has not been backed up. You should immediately back up the certificate and the private key associated with the certificate. If the certificate ever becomes unavailable or if you must restore or attach the database on another server, you must have backups of both the certificate and the private key or you will not be able to open the database.
+Update mask evaluation will be disabled in net_changes_function because the CLR configuration option is disabled.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+Processed 600 pages for database 'lm_full_b', file 'lm_full_b' on file 1.
+Processed 148 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+BACKUP DATABASE successfully processed 748 pages in 0.088 seconds (66.361 MB/sec).
+Processed 151 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+BACKUP LOG successfully processed 151 pages in 0.003 seconds (393.229 MB/sec).
+Processed 14 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+BACKUP LOG successfully processed 14 pages in 0.009 seconds (12.152 MB/sec).
+Processed 14 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.009 seconds (12.152 MB/sec).
+Processed 14 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.183 MB/sec).
+Processed 14 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 15 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 15 pages in 0.008 seconds (14.160 MB/sec).
+Processed 14 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.013 seconds (8.413 MB/sec).
+Processed 14 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.009 seconds (12.152 MB/sec).
+Processed 14 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.009 seconds (12.152 MB/sec).
+Processed 14 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 6 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 6 pages in 0.008 seconds (5.371 MB/sec).
+db|rows_inserted|error|message
+--|-------------|-----|-------
+lm_full_b|683|9002|The transaction log for database 'lm_full_b' is full due to 'REPLICATION' and the holdup lsn is (44:1512:1).
+
+what|wait|active_mb|total_mb|log_min_lsn|log_end_lsn
+----|----|---------|--------|-----------|-----------
+B: full|REPLICATION|3.07|3.99|0000002C:000005E8:0001|0000002F:00000590:0001
+
+tried|error|message
+-----|-----|-------
+MODIFY FILE (MAXSIZE, FILEGROWTH)|9002|The transaction log for database 'lm_full_b' is full due to 'REPLICATION' and the holdup lsn is (44:1512:1).
+
+tried|error|message
+-----|-----|-------
+MODIFY FILE (SIZE)|0|ok
+
+tried|error|message
+-----|-----|-------
+ADD LOG FILE|0|ok
+
+what|wait|active_mb|total_mb|log_min_lsn|log_end_lsn
+----|----|---------|--------|-----------|-----------
+B: after adding room|REPLICATION|3.11|15.98|0000002C:000005E8:0001|0000002F:000005E0:0001
+
+tried|error|message
+-----|-----|-------
+an insert after adding room|0|ok
+
+tried|error|message
+-----|-----|-------
+sp_repldone up to the second newest transaction|0|ok
+
+Processed 9 pages for database 'lm_full_b', file 'lm_full_b_log' on file 1.
+Processed 0 pages for database 'lm_full_b', file 'lm_full_b_log2' on file 1.
+BACKUP LOG successfully processed 9 pages in 0.003 seconds (22.135 MB/sec).
+tried|error|message
+-----|-----|-------
+BACKUP LOG TO NUL|0|ok
+
+what|wait|active_mb|total_mb|log_min_lsn|log_end_lsn
+----|----|---------|--------|-----------|-----------
+B: released and backed up|REPLICATION|0.09|15.98|0000002F:000005E0:0001|0000002F:00000628:0001
+
+Warning: The certificate used for encrypting the database encryption key has not been backed up. You should immediately back up the certificate and the private key associated with the certificate. If the certificate ever becomes unavailable or if you must restore or attach the database on another server, you must have backups of both the certificate and the private key or you will not be able to open the database.
+Update mask evaluation will be disabled in net_changes_function because the CLR configuration option is disabled.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+Processed 600 pages for database 'lm_full_c', file 'lm_full_c' on file 1.
+Processed 148 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+BACKUP DATABASE successfully processed 748 pages in 0.084 seconds (69.521 MB/sec).
+Processed 151 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+BACKUP LOG successfully processed 151 pages in 0.003 seconds (393.229 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.009 seconds (12.152 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.009 seconds (12.152 MB/sec).
+Processed 14 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 14 pages in 0.008 seconds (13.671 MB/sec).
+Processed 6 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+The log was not truncated because records at the beginning of the log are pending replication or Change Data Capture. Ensure the Log Reader Agent or capture job is running or use sp_repldone to mark transactions as distributed or captured.
+BACKUP LOG successfully processed 6 pages in 0.008 seconds (5.371 MB/sec).
+db|rows_inserted|error|message
+--|-------------|-----|-------
+lm_full_c|683|9002|The transaction log for database 'lm_full_c' is full due to 'REPLICATION' and the holdup lsn is (44:1512:1).
+
+tried|error|message
+-----|-----|-------
+sp_repldone @reset = 1|0|ok
+
+Processed 0 pages for database 'lm_full_c', file 'lm_full_c_log' on file 1.
+BACKUP LOG successfully processed 0 pages in 0.002 seconds (0.000 MB/sec).
+tried|error|message
+-----|-----|-------
+BACKUP LOG TO NUL|0|ok
+
+what|wait|active_mb|total_mb|log_min_lsn|log_end_lsn
+----|----|---------|--------|-----------|-----------
+C: after sp_repldone @reset = 1 and a log backup|LOG_BACKUP|0.21|3.99|0000002F:00000460:0003|0000002F:000005A0:0001
+
+Warning: The certificate used for encrypting the database encryption key has not been backed up. You should immediately back up the certificate and the private key associated with the certificate. If the certificate ever becomes unavailable or if you must restore or attach the database on another server, you must have backups of both the certificate and the private key or you will not be able to open the database.
+Update mask evaluation will be disabled in net_changes_function because the CLR configuration option is disabled.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+Processed 600 pages for database 'lm_full_d', file 'lm_full_d' on file 1.
+Processed 147 pages for database 'lm_full_d', file 'lm_full_d_log' on file 1.
+BACKUP DATABASE successfully processed 747 pages in 0.069 seconds (84.522 MB/sec).
+db|rows_inserted|error|message
+--|-------------|-----|-------
+lm_full_d|687|9002|The transaction log for database 'lm_full_d' is full due to 'REPLICATION' and the holdup lsn is (44:1488:1).
+
+what|wait|active_mb|total_mb|log_min_lsn|log_end_lsn
+----|----|---------|--------|-----------|-----------
+D (SIMPLE): full|REPLICATION|3.08|3.99|0000002C:000005D0:0001|0000002F:00000590:0001
+
+tried|error|message
+-----|-----|-------
+sp_repldone up to the second newest transaction|0|ok
+
+tried|error|message
+-----|-----|-------
+CHECKPOINT after the release|0|ok
+
+what|wait|active_mb|total_mb|log_min_lsn|log_end_lsn
+----|----|---------|--------|-----------|-----------
+D (SIMPLE): released, checkpoint tried|REPLICATION|0.07|3.99|0000002F:00000588:0001|0000002F:000005A8:0001
+
+tried|error|message
+-----|-----|-------
+an insert after the release|0|ok
+
+tried|error|message
+-----|-----|-------
+MODIFY FILE (SIZE)|0|ok
+
+tried|error|message
+-----|-----|-------
+CHECKPOINT after adding room|0|ok
+
+what|wait|active_mb|total_mb|log_min_lsn|log_end_lsn
+----|----|---------|--------|-----------|-----------
+D (SIMPLE): room added, checkpoint|REPLICATION|0.11|7.99|0000002F:00000588:0001|0000002F:000005F0:0001
+
+tried|error|message
+-----|-----|-------
+an insert after adding room|0|ok
+
+Changed database context to 'master'.

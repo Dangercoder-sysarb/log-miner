@@ -102,7 +102,17 @@ affected tables are loaded again (`OnGap`: `Resync` | `Continue`):
 SELECT * FROM logminer.dbo.gaps WHERE acknowledged = 0;
 ```
 
-Never free a full log with `sp_repldone` while the miner is down: start the miner instead.
+**Except after a whole-server restore** (a VM restore, Instant Recovery, a snapshot of the disks put back). SQL Server then comes back from older disks
+without a RESTORE, so its databases keep their incarnation, and what is written afterwards is published under positions and message ids that were
+already published for other changes: JetStream drops those inside its duplicate window, consumers pass over the rest. This is **not noticed yet**
+(*measured*; [docs/design.md](docs/design.md#backups-and-restores-veeam-and-others)). After such a restore, have the consumers forget their positions for that
+server's databases, and request a load of every database (`'*'`, see [Historical loads](#historical-loads)) once JetStream's duplicate window
+(10 minutes) has passed since the restore: a load requested earlier is followed by changes that JetStream still drops.
+
+Backups do not take log the miner has not released: log backups (Veeam's "truncate logs" too), full backups, SIMPLE and back, BULK_LOGGED (*measured*).
+A log that is full (9002) because the miner or NATS is down is freed once they are back: the miner reads and releases on a full log, and the next log
+backup frees it. If it cannot wait, give the log room (`ALTER DATABASE ... MODIFY FILE (NAME = ..., SIZE = ...)` or `ADD LOG FILE`). Never free it with
+`sp_repldone`: that gives up what the miner has not read.
 
 If the log says `NO LOG IS RELEASED`, the stream does not hold what it acknowledged (purged, recreated, or the NATS host lost power). What the stream
 *lost* is published again by itself at the next start or reconnect. What was *purged or deleted* on purpose is not: SQL Server keeps everything
@@ -141,3 +151,7 @@ $env:LOGMINER_SOAK = 10                          # ten times as many random hist
 dotnet test tests/LogMiner.IntegrationTests      # needs the local SQL Server with the LogMinerTdeCert certificate, and nats-server (LOGMINER_NATS_SERVER)
 dotnet run --project tools/LogMiner.Lab -c Release -- e2e --dbs 1200 --tps 200 --seconds 40   # latency benchmark (NATS on :4222)
 ```
+
+The backup and restore scenarios restore, freeze and fill databases: they refuse to run unless `LOGMINER_IT_CS` points to a throwaway lab instance.
+The whole-server restores also roll that instance's docker container back (`LOGMINER_IT_CONTAINER`, and `LOGMINER_IT_DOCKER` when docker is not
+on the path); leave them out with `--filter "Category!=Docker"`.

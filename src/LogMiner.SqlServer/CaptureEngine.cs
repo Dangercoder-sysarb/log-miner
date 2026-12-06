@@ -296,19 +296,26 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
     {
         await using var conn = new SqlConnection(options.ConnectionString);
         await conn.OpenAsync(ct);
-        var large = new List<int>();
+        var large = new List<(int Id, Lsn Min)>();
         await using (var cmd = new SqlCommand("""
-            SELECT d.database_id FROM sys.databases d CROSS APPLY sys.dm_db_log_stats(d.database_id) s
-            WHERE d.log_reuse_wait = 6 AND d.state = 0 AND s.active_log_size_mb > @mb
+            SELECT d.database_id, s.log_min_lsn FROM sys.databases d CROSS APPLY sys.dm_db_log_stats(d.database_id) s
+            WHERE d.log_reuse_wait = 6 AND d.state = 0 AND s.active_log_size_mb > @mb AND s.log_min_lsn IS NOT NULL
             """, conn) { CommandTimeout = 60 })
         {
             cmd.Parameters.AddWithValue("@mb", options.MaxHeldLogMb);
             await using var r = await cmd.ExecuteReaderAsync(ct);
-            while (await r.ReadAsync(ct)) large.Add(r.GetInt32(0));
+            while (await r.ReadAsync(ct)) large.Add((r.GetInt32(0), Lsn.Parse(r.GetString(1))));
         }
-        foreach (var id in large)
-            if (options.ReleaseLog && _captures.TryGetValue(id, out var c) && c.RequestFullRelease())
+        foreach (var (id, min) in large)
+        {
+            if (!options.ReleaseLog || !_captures.TryGetValue(id, out var c)) continue;
+            // SQL Server names one reason only: while log backups fail it may still say REPLICATION (measured). Unless the log begins at the bookmark
+            // (in its VLF: truncation goes by VLF), something older holds it, and releasing the bookmark would free nothing - it would only leave a later
+            // truncation unverifiable.
+            if (c.Durable is { Held: true } held && min.Vlf < held.LastBeginLsn.Vlf) continue;
+            if (c.RequestFullRelease())
                 _log.LogInformation("{Database}: releasing the held-back transaction too (its log exceeds {Mb} MB and no captured change follows)", c.Name, options.MaxHeldLogMb);
+        }
 
         var foreign = new List<string>();
         foreach (var c in _captures.Values)
