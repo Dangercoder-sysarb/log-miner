@@ -43,9 +43,6 @@ public sealed class PostgresSinkTests(ITestOutputHelper output) : IAsyncLifetime
         return true;
     }
 
-    /// <summary>The standby name the unknown-commit test sets for a moment; never one of a real standby.</summary>
-    private const string NoStandby = "lm_nobody";
-
     public async Task InitializeAsync()
     {
         if (ConnectionString is null) return;

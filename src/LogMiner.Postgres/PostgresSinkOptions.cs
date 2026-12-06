@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Globalization;
 using System.Text.RegularExpressions;
 using Npgsql;
@@ -14,8 +15,12 @@ public sealed partial class PostgresSinkOptions
     /// <summary>Prefix of the environment variables (and the configuration section's path, with ':' for '__').</summary>
     public const string EnvironmentPrefix = "LogMiner__Sink__Postgres__";
 
-    /// <summary>The Npgsql connection string the sink uses (built from the parts, or as it was given, with an application name and the pool's size).</summary>
+    /// <summary>The Npgsql connection string the sink uses (built from the parts, or as it was given, with an application name, the pool's size and
+    /// the defaults that keep a call from hanging or reading a standby, unless it says otherwise).</summary>
     public required string ConnectionString { get; init; }
+    /// <summary>The miner the schema belongs to (its <c>LogMiner:ServerName</c>, unless set): receipts go by the name of a stream, which two miners
+    /// may both have, so one schema holds the streams of one miner. Recorded in the destination's row when it is made; a schema of another is refused.</summary>
+    public required string Owner { get; init; }
     /// <summary>The schema of the tables (lower case letters, digits and '_', as Postgres folds names that are not quoted).</summary>
     public string Schema { get; init; } = "logminer";
     /// <summary>Create the schema and the tables when they are missing. What exists is never changed.</summary>
@@ -38,8 +43,9 @@ public sealed partial class PostgresSinkOptions
     /// <summary>
     /// Reads and checks the settings by name ("Host", "Schema", ...). Throws an <see cref="ArgumentException"/> that names the environment variable
     /// when something is wrong, never with a secret; a file is checked to be there, so a missing Secret shows at start, not at the first connection.
+    /// <paramref name="owner"/> is the miner's name when the settings name no <c>Owner</c> (the service's <c>LogMiner:ServerName</c>).
     /// </summary>
-    public static PostgresSinkOptions Read(Func<string, string?> setting)
+    public static PostgresSinkOptions Read(Func<string, string?> setting, string? owner = null)
     {
         ArgumentNullException.ThrowIfNull(setting);
         string? Get(string key) => setting(key) is { } v && !string.IsNullOrWhiteSpace(v) ? v : null;
@@ -57,7 +63,7 @@ public sealed partial class PostgresSinkOptions
         }
         bool? Flag(string key) => Text(key) is not { } v ? null : bool.TryParse(v, out var b) ? b : throw new ArgumentException($"{P}{key}: '{v}' is neither true nor false");
 
-        var defaults = new PostgresSinkOptions { ConnectionString = "" };
+        var defaults = new PostgresSinkOptions { ConnectionString = "", Owner = "" };
         var schema = Text("Schema") ?? defaults.Schema;
         if (!SchemaName().IsMatch(schema))
             throw new ArgumentException($"{P}Schema: '{schema}' is not a plain lower-case name (letters a-z, digits and '_', at most 63, not beginning with a digit)");
@@ -67,6 +73,8 @@ public sealed partial class PostgresSinkOptions
         var maxConnections = Number("MaxConnections", 1, 1000) ?? defaults.MaxConnections;
 
         NpgsqlConnectionStringBuilder b;
+        string given; // the keywords the connection string (or Options) sets itself: the defaults below leave them as they are
+        string what;
         var parts = Parts.Where(k => Get(k) is not null).ToList();
         if (Get("ConnectionString") is { } whole)
         {
@@ -79,6 +87,9 @@ public sealed partial class PostgresSinkOptions
                 throw new ArgumentException($"{P}ConnectionString is not a valid Npgsql connection string (Keyword=value pairs separated by ';'; a value with ';', '=' or quotes in it is quoted)");
             }
             if (string.IsNullOrWhiteSpace(b.Host)) throw new ArgumentException($"{P}ConnectionString names no Host");
+            (given, what) = (whole, $"{P}ConnectionString");
+            // as the parts: encrypted, and the server's certificate checked, unless it says otherwise
+            if (!Says(given, "sslmode")) b.SslMode = SslMode.VerifyFull;
         }
         else
         {
@@ -92,6 +103,7 @@ public sealed partial class PostgresSinkOptions
             {
                 throw new ArgumentException($"{P}Options is not a valid Npgsql connection string: {ex.Message}", ex);
             }
+            (given, what) = (Get("Options") ?? "", $"{P}Options");
             var fresh = new NpgsqlConnectionStringBuilder();
             var owned = new (bool Set, string Keyword, string Setting)[]
             {
@@ -120,6 +132,19 @@ public sealed partial class PostgresSinkOptions
                 throw new ArgumentException($"{P}SslMode is Disable, but a certificate is set");
             b.Timeout = Number("ConnectTimeoutSeconds", 1, 1024) ?? 15;
         }
+        // every statement but COMMIT is bounded by the command timeout (COMMIT is never cancelled: PostgresSink.CommitAsync): without one, a call on a
+        // connection that went silent, and the audit, would wait for ever
+        if (b.CommandTimeout == 0)
+            throw new ArgumentException($"{what} sets Command Timeout=0 (no limit): a call or the audit on a connection that went silent would never end; give it a number of seconds (Npgsql's default: 30)");
+        // with several hosts, the primary: the audit and the verification must not read a standby that lags (and writes fail on one). With one host
+        // Npgsql takes no Target Session Attributes; the sink's start writes, which a standby refuses.
+        if (!Says(given, "targetsessionattributes") && b.Host!.Contains(',', StringComparison.Ordinal)) b.TargetSessionAttributes = "read-write";
+        // COMMIT waits without a timeout: a network that went away without a word is noticed by TCP (after 30 s of silence, probes 10 s apart, as
+        // many as the system sends: 9 on Linux, 10 on Windows)
+        if (!Says(given, "tcpkeepalive") && !Says(given, "tcpkeepalivetime") && !Says(given, "tcpkeepaliveinterval"))
+            (b.TcpKeepAlive, b.TcpKeepAliveTime, b.TcpKeepAliveInterval) = (true, 30, 10);
+        var miner = Text("Owner") ?? (string.IsNullOrWhiteSpace(owner) ? null : owner.Trim())
+            ?? throw new ArgumentException($"the miner the schema belongs to is not known: set LogMiner__ServerName (the miner's name), or {P}Owner");
         if (string.IsNullOrEmpty(b.ApplicationName)) b.ApplicationName = "logminer";
         // one connection per transaction at a time, and calls wait in the sink, never for the pool; two more for the audit and the start
         b.MaxPoolSize = maxConnections + 2;
@@ -127,6 +152,7 @@ public sealed partial class PostgresSinkOptions
         return new PostgresSinkOptions
         {
             ConnectionString = b.ConnectionString,
+            Owner = miner,
             Schema = schema,
             ManageSchema = Flag("ManageSchema") ?? defaults.ManageSchema,
             MaxPayloadBytes = maxPayload,
@@ -137,6 +163,12 @@ public sealed partial class PostgresSinkOptions
 
     /// <summary>A bytea holds up to 1 GB and a call's payloads travel in parameters of at most <see cref="PostgresSink.ChunkBytes"/>: far below both.</summary>
     public const long MaxPayloadLimit = 256L * 1024 * 1024;
+
+    /// <summary>Does the connection string name the keyword (in any of its spellings: "SSL Mode", "SslMode", "sslmode")? Npgsql's builder cannot tell a
+    /// value given from its default; the plain builder keeps the keywords as given.</summary>
+    private static bool Says(string connectionString, string keyword) =>
+        new DbConnectionStringBuilder { ConnectionString = connectionString }.Keys.Cast<string>()
+            .Any(k => string.Equals(k.Replace(" ", "", StringComparison.Ordinal), keyword, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>For the log: where, as whom, how it is encrypted and the schema, without the password.</summary>
     public string Describe()
@@ -154,6 +186,6 @@ public sealed partial class PostgresSinkOptions
         if (!string.IsNullOrEmpty(b.RootCertificate)) tls += $", CA {b.RootCertificate}";
         if (!string.IsNullOrEmpty(b.SslCertificate)) tls += $", client certificate {b.SslCertificate}";
         var database = string.IsNullOrEmpty(b.Database) ? "(the user's database)" : b.Database;
-        return $"{b.Host}:{b.Port.ToString(CultureInfo.InvariantCulture)}/{database} {who}, {tls}; schema {Schema}{(ManageSchema ? "" : " (not managed)")}{(AllowUndurableCommits ? "; commits that are not durable are accepted" : "")}";
+        return $"{b.Host}:{b.Port.ToString(CultureInfo.InvariantCulture)}/{database} {who}, {tls}; schema {Schema} of {Owner}{(ManageSchema ? "" : " (not managed)")}{(AllowUndurableCommits ? "; commits that are not durable are accepted" : "")}";
     }
 }

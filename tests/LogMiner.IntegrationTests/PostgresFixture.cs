@@ -17,18 +17,71 @@ internal static class TestPostgres
     public static string? RestartCommand { get; } = Environment.GetEnvironmentVariable("LOGMINER_PG_RESTART") is { Length: > 0 } c ? c : null;
     public const string Unset = "LOGMINER_PG_CS is not set: nothing was tested";
 
+    /// <summary>A real streaming standby of the lab Postgres (LOGMINER_PG_STANDBY_CS, its connection string; LOGMINER_PG_STANDBY_NAME, its
+    /// application_name; LOGMINER_PG_STANDBY_STOP and _START, commands that stop and start it). Unset: the tests that need it pass trivially.</summary>
+    public static (string ConnectionString, string Name, string Stop, string Start)? Standby { get; } =
+        Environment.GetEnvironmentVariable("LOGMINER_PG_STANDBY_CS") is { Length: > 0 } cs && Environment.GetEnvironmentVariable("LOGMINER_PG_STANDBY_NAME") is { Length: > 0 } name
+        && Environment.GetEnvironmentVariable("LOGMINER_PG_STANDBY_STOP") is { Length: > 0 } stop && Environment.GetEnvironmentVariable("LOGMINER_PG_STANDBY_START") is { Length: > 0 } start
+            ? (cs, name, stop, start) : null;
+
+    /// <summary>Runs a command of the environment (a restart, a standby stopped or started) and waits for it.</summary>
+    public static async Task RunAsync(string command)
+    {
+        var parts = command.Split(' ', 2);
+        using var p = Process.Start(new ProcessStartInfo(parts[0], parts.Length > 1 ? parts[1] : "") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true })!;
+        await p.WaitForExitAsync();
+        if (p.ExitCode != 0) throw new InvalidOperationException($"{command}: exit code {p.ExitCode}: {await p.StandardError.ReadToEndAsync()}");
+    }
+
     public static string NewSchema() => "lm_t_" + Guid.NewGuid().ToString("N")[..12];
 
     /// <summary>The connection string the tests' own sessions use (never the sink's application name, so they are not taken for it).</summary>
     private static string Admin => new NpgsqlConnectionStringBuilder(ConnectionString) { ApplicationName = "logminer-tests", Pooling = false }.ConnectionString;
 
-    /// <summary>A sink as the service makes one (through the settings), in <paramref name="schema"/>, under an application name that finds its sessions.</summary>
+    /// <summary>A sink as the service makes one (through the settings), in <paramref name="schema"/>, under an application name that finds its sessions,
+    /// owned by the miner "it" (the tests' EventEncoder's server) unless <paramref name="more"/> says otherwise.</summary>
     public static PostgresSink Sink(string schema, string application, params (string Key, string Value)[] more)
     {
         var cs = new NpgsqlConnectionStringBuilder(ConnectionString) { ApplicationName = application }.ConnectionString;
-        var settings = new Dictionary<string, string>(StringComparer.Ordinal) { ["ConnectionString"] = cs, ["Schema"] = schema };
+        var settings = new Dictionary<string, string>(StringComparer.Ordinal) { ["ConnectionString"] = cs, ["Schema"] = schema, ["Owner"] = "it" };
         foreach (var (k, v) in more) settings[k] = v;
         return new PostgresSink(PostgresSinkOptions.Read(k => settings.GetValueOrDefault(k)));
+    }
+
+    /// <summary>The standby name the tests set for a moment in synchronous_standby_names: never one of a real standby, so every commit waits.</summary>
+    public const string NoStandby = "lm_nobody";
+
+    /// <summary>Whether the tests may change synchronous_standby_names of the whole server (a superuser, and no synchronous standby of its own).</summary>
+    public static async Task<bool> CanSetStandbyAsync() =>
+        await ScalarAsync<string>("SELECT current_setting('synchronous_standby_names')") is "" or NoStandby
+        && await ScalarAsync<bool>("SELECT rolsuper FROM pg_roles WHERE rolname = current_user");
+
+    /// <summary>Every commit of the server waits for a synchronous standby that is not there (<paramref name="on"/>), or not any more: then the waiting
+    /// ones are let go, as Postgres does when synchronous_standby_names is emptied.</summary>
+    public static async Task StandbyAwayAsync(bool on)
+    {
+        await ExecAsync(on ? $"ALTER SYSTEM SET synchronous_standby_names = '{NoStandby}'" : "ALTER SYSTEM RESET synchronous_standby_names");
+        await ExecAsync("SELECT pg_reload_conf()");
+        for (var i = 0; i < 200 && await ScalarAsync<string>("SELECT current_setting('synchronous_standby_names')") != (on ? NoStandby : ""); i++) await Task.Delay(10);
+    }
+
+    /// <summary>Until a session of the application waits for <paramref name="waitEvent"/> (e.g. SyncRep: a COMMIT waiting for a synchronous standby).</summary>
+    public static async Task<bool> WaitingAsync(string application, string waitEvent)
+    {
+        for (var i = 0; i < 400; i++)
+        {
+            if (await ScalarAsync<long>("SELECT count(*) FROM pg_stat_activity WHERE application_name = $1 AND wait_event = $2", application, waitEvent) > 0) return true;
+            await Task.Delay(25);
+        }
+        return false;
+    }
+
+    /// <summary>A session of the tests' own, open (a consumer's, an operator's).</summary>
+    public static async Task<NpgsqlConnection> OpenAsync()
+    {
+        var conn = new NpgsqlConnection(Admin);
+        await conn.OpenAsync();
+        return conn;
     }
 
     public static async Task ExecAsync(string sql, params object[] parameters)
@@ -136,10 +189,7 @@ internal static class TestPostgres
     /// <summary>Restarts the server (<see cref="RestartCommand"/>) and waits until it takes connections.</summary>
     public static async Task RestartAsync()
     {
-        var parts = RestartCommand!.Split(' ', 2);
-        using var p = Process.Start(new ProcessStartInfo(parts[0], parts.Length > 1 ? parts[1] : "") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true })!;
-        await p.WaitForExitAsync();
-        if (p.ExitCode != 0) throw new InvalidOperationException($"{RestartCommand}: exit code {p.ExitCode}: {await p.StandardError.ReadToEndAsync()}");
+        await RunAsync(RestartCommand!);
         for (var i = 0; ; i++)
         {
             try { await ScalarAsync<int>("SELECT 1"); return; }

@@ -1,5 +1,7 @@
+using LogMiner.Hosting;
 using LogMiner.Postgres;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Xunit;
 
@@ -15,8 +17,13 @@ public sealed class PostgresSettingsTests : IDisposable
         try { Directory.Delete(_dir, recursive: true); } catch (IOException) { }
     }
 
+    /// <summary>The settings read as the provider reads them, with a miner's name ("it") unless they set Owner.</summary>
     private static PostgresSinkOptions Read(params (string Key, string Value)[] settings) =>
-        PostgresSinkOptions.Read(k => settings.Where(s => s.Key == k).Select(s => s.Value).FirstOrDefault());
+        PostgresSinkOptions.Read(k => settings.Where(s => s.Key == k).Select(s => s.Value).FirstOrDefault() ?? (k == "Owner" ? "it" : null));
+
+    /// <summary>The provider as the service makes it (registered by its type: the service's configuration comes in through DI).</summary>
+    private static ISinkProvider Provider(IConfiguration config) =>
+        new ServiceCollection().AddSingleton(config).AddSingleton<ISinkProvider, PostgresSinkProvider>().BuildServiceProvider().GetRequiredService<ISinkProvider>();
 
     private static string Problem(params (string Key, string Value)[] settings) => Assert.Throws<ArgumentException>(() => Read(settings)).Message;
 
@@ -41,10 +48,72 @@ public sealed class PostgresSettingsTests : IDisposable
     [Fact]
     public void A_connection_string_is_taken_as_it_is()
     {
-        var o = Read(("ConnectionString", "Host=a,b;Username=u;Password=pw;Database=d;Application Name=mine;Keepalive=30"), ("Host", " "), ("MaxConnections", "4"), ("Schema", "cdc_1"));
+        var o = Read(("ConnectionString", "Host=a,b;Username=u;Password=pw;Database=d;Application Name=mine;Keepalive=30;SSL Mode=Prefer"), ("Host", " "), ("MaxConnections", "4"), ("Schema", "cdc_1"));
         var b = new NpgsqlConnectionStringBuilder(o.ConnectionString);
         Assert.Equal(("a,b", "mine", 30, 6, SslMode.Prefer), (b.Host, b.ApplicationName, b.KeepAlive, b.MaxPoolSize, b.SslMode));
         Assert.Equal("cdc_1", o.Schema);
+    }
+
+    /// <summary>A whole connection string that does not say how to encrypt gets what the parts get: encrypted, the certificate and its name checked
+    /// (Npgsql's own default, Prefer, checks no certificate and falls back to no encryption).</summary>
+    [Fact]
+    public void A_connection_string_without_SslMode_is_encrypted_and_checked()
+    {
+        SslMode Mode(string cs) => new NpgsqlConnectionStringBuilder(Read(("ConnectionString", cs)).ConnectionString).SslMode;
+        Assert.Equal(SslMode.VerifyFull, Mode("Host=h;Username=u;Password=p"));
+        Assert.Equal(SslMode.Prefer, Mode("Host=h;Username=u;Password=p;SSL Mode=Prefer"));
+        Assert.Equal(SslMode.Disable, Mode("Host=h;sslmode=disable"));
+        Assert.Equal(SslMode.Require, Mode("Host=h;SslMode=Require"));
+        Assert.Contains("certificate and name checked", Read(("ConnectionString", "Host=h")).Describe(), StringComparison.Ordinal);
+    }
+
+    /// <summary>With several hosts the sink connects to the primary, unless it says otherwise: the audit and the verification must not read a standby
+    /// that lags (it would take the lag for a destination that went back).</summary>
+    [Fact]
+    public async Task Several_hosts_mean_the_primary()
+    {
+        string? Target(params (string Key, string Value)[] settings) => new NpgsqlConnectionStringBuilder(Read(settings).ConnectionString).TargetSessionAttributes;
+        Assert.Equal("read-write", Target(("ConnectionString", "Host=pg1,pg2;Username=u")));
+        Assert.Equal("read-write", Target(("Host", "pg1,pg2")));
+        Assert.Equal("primary", Target(("ConnectionString", "Host=pg1,pg2;Target Session Attributes=primary")));
+        Assert.Equal("prefer-standby", Target(("Host", "pg1,pg2"), ("Options", "Target Session Attributes=prefer-standby")));
+        Assert.Null(Target(("Host", "pg1"))); // Npgsql takes none with one host (and a standby refuses the start's write)
+        await using (new PostgresSink(Read(("ConnectionString", "Host=pg1;Username=u")))) { } // and the data source is made without complaint
+        await using (new PostgresSink(Read(("Host", "pg1,pg2")))) { }
+    }
+
+    /// <summary>Every statement but COMMIT is bounded by the command timeout: 0 (no limit) would let a call on a connection that went silent, or the audit,
+    /// wait for ever. COMMIT waits without one; a network that went away is noticed by TCP keepalive, on unless it is set.</summary>
+    [Fact]
+    public void No_limit_on_a_statement_is_refused_and_TCP_keepalive_is_on()
+    {
+        Assert.Contains("Command Timeout=0", Problem(("ConnectionString", "Host=h;Command Timeout=0")), StringComparison.Ordinal);
+        Assert.Contains("LogMiner__Sink__Postgres__Options sets Command Timeout=0", Problem(("Host", "h"), ("Options", "CommandTimeout=0")), StringComparison.Ordinal);
+        Assert.Equal(60, new NpgsqlConnectionStringBuilder(Read(("ConnectionString", "Host=h;Command Timeout=60")).ConnectionString).CommandTimeout);
+        var b = new NpgsqlConnectionStringBuilder(Read(("Host", "h")).ConnectionString);
+        Assert.Equal((true, 30, 10, 30), (b.TcpKeepAlive, b.TcpKeepAliveTime, b.TcpKeepAliveInterval, b.CommandTimeout));
+        b = new NpgsqlConnectionStringBuilder(Read(("ConnectionString", "Host=h;Tcp Keepalive=false")).ConnectionString);
+        Assert.Equal((false, 0), (b.TcpKeepAlive, b.TcpKeepAliveTime));
+        b = new NpgsqlConnectionStringBuilder(Read(("Host", "h"), ("Options", "Tcp Keepalive Time=5;Tcp Keepalive Interval=1")).ConnectionString);
+        Assert.Equal((5, 1), (b.TcpKeepAliveTime, b.TcpKeepAliveInterval));
+    }
+
+    /// <summary>The schema belongs to the miner the service names (LogMiner:ServerName), unless Owner says otherwise; the log line says whose it is.</summary>
+    [Fact]
+    public void The_schema_belongs_to_the_miner_the_service_names()
+    {
+        IConfiguration Config(params (string Key, string Value)[] settings) =>
+            new ConfigurationBuilder().AddInMemoryCollection(settings.Select(s => new KeyValuePair<string, string?>(s.Key, s.Value))).Build();
+        var section = "LogMiner:Sink:Postgres";
+        var named = Config(("LogMiner:ServerName", "sql-a"), ("LogMiner:Sink:Postgres:Host", "h"));
+        Assert.EndsWith("schema logminer of sql-a", Provider(named).Describe(named.GetSection(section)), StringComparison.Ordinal);
+        var owner = Config(("LogMiner:ServerName", "sql-a"), ("LogMiner:Sink:Postgres:Host", "h"), ("LogMiner:Sink:Postgres:Owner", "cdc-a"));
+        Assert.EndsWith("schema logminer of cdc-a", Provider(owner).Describe(owner.GetSection(section)), StringComparison.Ordinal);
+        var nameless = Config(("LogMiner:Sink:Postgres:Host", "h"));
+        if (OperatingSystem.IsWindows()) // as the SQL Server source: the machine's name when none is set
+            Assert.EndsWith($"schema logminer of {Environment.MachineName}", Provider(nameless).Describe(nameless.GetSection(section)), StringComparison.Ordinal);
+        else Assert.Contains("LogMiner__ServerName", Provider(nameless).Problem(nameless.GetSection(section)), StringComparison.Ordinal);
+        Assert.Contains("LogMiner__Sink__Postgres__Owner", Assert.Throws<ArgumentException>(() => PostgresSinkOptions.Read(k => k == "Host" ? "h" : null)).Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -107,13 +176,14 @@ public sealed class PostgresSettingsTests : IDisposable
     {
         var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
+            ["LogMiner:ServerName"] = "sql-a",
             ["LogMiner:Sink:Postgres:Host"] = "127.0.0.1", ["LogMiner:Sink:Postgres:Port"] = "1", ["LogMiner:Sink:Postgres:User"] = "u", ["LogMiner:Sink:Postgres:Password"] = "Pa55",
             ["LogMiner:Sink:Postgres:SslMode"] = "Disable", ["LogMiner:Sink:Bad:Port"] = "x",
         }).Build();
-        var provider = new PostgresSinkProvider();
+        var provider = Provider(config);
         Assert.Equal("postgres", provider.Type);
         Assert.Null(provider.Problem(config.GetSection("LogMiner:Sink:Postgres"))); // nothing listens on port 1: it is not asked
-        Assert.Equal("127.0.0.1:1/(the user's database) as user 'u', NOT encrypted; schema logminer", provider.Describe(config.GetSection("LogMiner:Sink:Postgres")));
+        Assert.Equal("127.0.0.1:1/(the user's database) as user 'u', NOT encrypted; schema logminer of sql-a", provider.Describe(config.GetSection("LogMiner:Sink:Postgres")));
         Assert.Contains("no Postgres is configured", provider.Problem(config.GetSection("LogMiner:Sink:Missing")), StringComparison.Ordinal);
     }
 }
