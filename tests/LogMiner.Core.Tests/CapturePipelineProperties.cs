@@ -49,7 +49,7 @@ public class CapturePipelineProperties
             "foreign-release", "gap", "resumed-after-truncation", "engine-forgets",
             "checkpoint-while-preparing", "fault-while-preparing", "crash-while-preparing", "nothing-left-of-it", "power-failure-with-loss", "rewound-to-safe",
             "settled-in-block", "refused-in-block", "load-arrived-whole",
-            "heartbeat", "heartbeat(spool)", "heartbeats-fail", "heartbeat-failed, stream on", "latest-silent-catch-up",
+            "heartbeat", "heartbeat(spool)", "heartbeats-fail", "heartbeat-failed, stream on", "latest-silent-catch-up", "pump-while-a-heartbeat-is-unanswered",
         ];
         var report = string.Join(" | ", Coverage.OrderBy(k => k.Key).Select(k => $"{k.Key}={k.Value}"));
         var missing = required.Where(r => !Coverage.ContainsKey(r)).ToList();
@@ -1023,7 +1023,8 @@ public class CapturePipelineProperties
         /// When a heartbeat is handed over: the read before it reached the end of the log and ended at the record it names; a "Latest" start had its start
         /// point durable; it does not go through a spool that acknowledges on its own disk; every committed change up to that record that is to be published
         /// at all (not in a recorded gap, not before the stream began) was acknowledged before it; its last commit is that of a change acknowledged before it;
-        /// once per interval at most.
+        /// once per interval at most. It is on a key no change has, and the one before it is answered: the pump does not wait for it, so a sink that orders by
+        /// key alone would otherwise fail the changes behind one that fails.
         /// </summary>
         private void CheckHeartbeat(SinkMessage m)
         {
@@ -1035,6 +1036,8 @@ public class CapturePipelineProperties
             string? Lie()
             {
                 if (root.GetProperty("op").GetString() != "h") return "a heartbeat whose op is not h";
+                if (m.Key == "db") return "a heartbeat on its database's changes' key: one that fails would fail the changes sent after it";
+                if (_remote.UnansweredHeartbeats(m.Key) > 0) return "a heartbeat while the one before it is unanswered";
                 if (_useSpool && !_spoolDelivered) return "a heartbeat through a spool that acknowledges what is on its own disk";
                 if (!_db.LastReadReachedEnd || _db.LastReadThrough != through)
                     return $"a heartbeat says the log was read through {through}, but the read before it {(_db.LastReadReachedEnd ? $"ended at {_db.LastReadThrough}" : "did not reach the end of the log")}";
@@ -1066,7 +1069,7 @@ public class CapturePipelineProperties
         {
             if (_heartbeats == 0) return;
             for (var n = tc.Draw(Generators.Integers().Min(1).Max(3), "heartbeatFailures"); n > 0; n--)
-                _remote.ScriptHeartbeats([tc.Draw(Generators.SampledFrom(new[] { SinkOutcome.FailWithoutStore, SinkOutcome.FailAfterStore, SinkOutcome.Throw }), "heartbeatOutcome")]);
+                _remote.ScriptHeartbeats([tc.Draw(Generators.SampledFrom(new[] { SinkOutcome.FailWithoutStore, SinkOutcome.FailAfterStore, SinkOutcome.Throw, SinkOutcome.Unanswered }), "heartbeatOutcome")]);
             Cover("heartbeats-fail");
         }
 
@@ -1248,15 +1251,24 @@ public class CapturePipelineProperties
         [Rule(Weight = 4)]
         public void Pump(TestCase tc) => PumpOnce();
 
+        private (DatabaseCapture? Capture, long Failures) _heartbeatFailuresSeen;
+
         private bool PumpOnce()
         {
             Cover("pump");
-            var heartbeatFailures = _capture.HeartbeatFailures;
+            // what became of a heartbeat is counted when it comes, after the pump that sent it
+            var failures = _capture.HeartbeatFailures;
+            if (failures > (ReferenceEquals(_heartbeatFailuresSeen.Capture, _capture) ? _heartbeatFailuresSeen.Failures : 0)) Cover("heartbeat-failed, stream on");
+            _heartbeatFailuresSeen = (_capture, failures);
+            if (_remote.UnansweredHeartbeats("db/_heartbeat") > 0) Cover("pump-while-a-heartbeat-is-unanswered");
             try
             {
-                var more = Sync(() => _capture.PumpAsync(_db, _encoder, Sink, _settings, CancellationToken.None, _db, new GapRecorder(this)));
-                if (_capture.HeartbeatFailures > heartbeatFailures) Cover("heartbeat-failed, stream on");
-                return more;
+                var capture = _capture;
+                var pump = Task.Run(() => capture.PumpAsync(_db, _encoder, Sink, _settings, CancellationToken.None, _db, new GapRecorder(this)));
+                // nothing a pump waits for may be something nobody answers: a heartbeat that never gets an answer must not hold up the database's changes
+                if (!Sync(async () => await Task.WhenAny(pump, Task.Delay(TimeSpan.FromSeconds(20))) == pump))
+                    throw new Xunit.Sdk.XunitException("a pump has waited 20 s for something nobody answers (a heartbeat?)");
+                return Sync(() => pump);
             }
             catch (Exception ex) when (ex is not Xunit.Sdk.XunitException)
             {

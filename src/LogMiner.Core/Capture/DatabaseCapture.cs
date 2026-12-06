@@ -188,14 +188,20 @@ public sealed class DatabaseCapture
     /// <summary>When this capture began (a database that has not sent a heartbeat for a while since is stale).</summary>
     public DateTimeOffset Started { get; } = DateTimeOffset.UtcNow;
     /// <summary>Heartbeats the destination acknowledged (none of them is an event).</summary>
-    public long HeartbeatsSent { get; private set; }
+    public long HeartbeatsSent { get { lock (_gate) return _heartbeatsSent; } }
     /// <summary>Heartbeats that failed. The stream does not fault for them: the data before each was acknowledged already.</summary>
-    public long HeartbeatFailures { get; private set; }
+    public long HeartbeatFailures { get { lock (_gate) return _heartbeatFailures; } }
     /// <summary>When the newest heartbeat was acknowledged.</summary>
-    public DateTimeOffset? LastHeartbeatAt { get; private set; }
+    public DateTimeOffset? LastHeartbeatAt { get { lock (_gate) return _lastHeartbeatAt; } }
     /// <summary>Why the newest heartbeat that failed failed, and when.</summary>
-    public string? HeartbeatError { get; private set; }
-    public DateTimeOffset? HeartbeatErrorAt { get; private set; }
+    public string? HeartbeatError { get { lock (_gate) return _heartbeatError; } }
+    public DateTimeOffset? HeartbeatErrorAt { get { lock (_gate) return _heartbeatErrorAt; } }
+    // what became of the heartbeats: counted when the outcome comes, which is after the pump that sent one (it does not wait for it)
+    private long _heartbeatsSent, _heartbeatFailures;
+    private DateTimeOffset? _lastHeartbeatAt, _heartbeatErrorAt;
+    private string? _heartbeatError;
+    /// <summary>The heartbeat that was handed to the sink and is not answered yet: at most one per database.</summary>
+    private Task? _heartbeat;
     private long? _heartbeatTried; // timestamp of the clock of heartbeats
     private long _heartbeatSentAt;
     /// <summary>The commit of the newest change the destination acknowledged (zero: none since the capture began).</summary>
@@ -209,12 +215,13 @@ public sealed class DatabaseCapture
     /// <summary>A "Latest" start caught up and holds publishing until its start point is durable (the next checkpoint).</summary>
     public bool HoldingForBaseline { get { lock (_gate) return _durable is null && _baseline is not null; } }
 
-    /// <summary>A pump would send a heartbeat now, if it caught up: the engine pumps such a database whether its log was written or not.</summary>
+    /// <summary>A pump would send a heartbeat now, if it caught up: the engine pumps such a database whether its log was written or not. Not while the one
+    /// before is unanswered (it would be pumped at every tick of the engine for nothing).</summary>
     public bool HeartbeatDue(CaptureSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
         if (settings.HeartbeatInterval <= TimeSpan.Zero) return false;
-        lock (_gate) return !Superseded && State != CaptureState.Faulted && !(_durable is null && _baseline is not null) && IntervalPassed(settings);
+        lock (_gate) return !Superseded && State != CaptureState.Faulted && !(_durable is null && _baseline is not null) && _heartbeat is not { IsCompleted: false } && IntervalPassed(settings);
     }
 
     /// <summary>Since the last heartbeat that was tried, so that a destination that refuses them is not asked at every pump. Caller holds _gate.</summary>
@@ -621,7 +628,7 @@ public sealed class DatabaseCapture
             _caughtUp = caughtUp;
             State = CaptureState.Idle; ConsecutiveFaults = 0; Fault = null;
         }
-        if (caughtUp && HeartbeatWanted(settings)) await SendHeartbeatAsync(encoder, sink, settings, readAt, ct);
+        if (caughtUp && HeartbeatWanted(settings)) SendHeartbeat(encoder, sink, settings, readAt, ct);
         return !caughtUp || snapshotWork;
     }
 
@@ -629,21 +636,23 @@ public sealed class DatabaseCapture
     /// After a pump that reached the end of the log: whether a heartbeat says the truth now, and one is due. Its claim: the log was read through the last
     /// record this read returned, and every change committed up to there that is published at all was acknowledged before it. Not while a "Latest" start
     /// decides where it begins (nothing is promised before its start point is durable), not with anything read and not acknowledged (ready, or being
-    /// prepared), not before anything was read, and not more often than the interval.
+    /// prepared), not before anything was read, not while the one before is unanswered, and not more often than the interval.
     /// </summary>
     private bool HeartbeatWanted(CaptureSettings settings)
     {
         if (settings.HeartbeatInterval <= TimeSpan.Zero) return false;
         lock (_gate)
-            return !Superseded && !_silent && !(_durable is null && _baseline is not null) && _ready.Count == 0 && _preparing.Count == 0 && !_lastLsn.IsZero && IntervalPassed(settings);
+            return !Superseded && !_silent && !(_durable is null && _baseline is not null) && _ready.Count == 0 && _preparing.Count == 0 && !_lastLsn.IsZero
+                && _heartbeat is not { IsCompleted: false } && IntervalPassed(settings);
     }
 
     /// <summary>
-    /// On the database's own key, after everything before it was acknowledged (so no other call of the key is unacknowledged), awaited like data. Whatever
-    /// happens to it says nothing about the data, which is acknowledged already: a failure is counted, and the stream goes on. A stream that is stuck or
-    /// faulted sends none: their absence is the alarm.
+    /// Hands a heartbeat to the sink, on a key of its own (<see cref="EventEncoder.HeartbeatKey"/>), and does not wait for its acknowledgement: what it
+    /// speaks of was acknowledged before it was made, so nothing that happens to it (a destination that refuses it, or never answers) may hold up or fail
+    /// the database's changes. At most one is unanswered at a time; what became of it is counted when that comes. A stream that is stuck or faulted sends
+    /// none: their absence is the alarm.
     /// </summary>
-    private async Task SendHeartbeatAsync(EventEncoder encoder, ISink sink, CaptureSettings settings, DateTimeOffset readAt, CancellationToken ct)
+    private void SendHeartbeat(EventEncoder encoder, ISink sink, CaptureSettings settings, DateTimeOffset readAt, CancellationToken ct)
     {
         Lsn through, commit;
         lock (_gate)
@@ -655,18 +664,31 @@ public sealed class DatabaseCapture
         var sentAt = Math.Max(settings.Time.GetUtcNow().ToUnixTimeMilliseconds(), _heartbeatSentAt + 1);
         _heartbeatSentAt = sentAt;
         var message = encoder.EncodeHeartbeat(Name, Incarnation, through, readAt, commit, settings.HeartbeatInterval, sentAt);
+        Task outcome;
+        try { outcome = HeartbeatOutcomeAsync(sink.SendAsync([message], ct), settings, ct); } // handed over here, on the pump's thread
+        catch (Exception ex)
+        {
+            HeartbeatFailed(ex, settings, ct);
+            return;
+        }
+        lock (_gate) _heartbeat = outcome;
+    }
+
+    private async Task HeartbeatOutcomeAsync(ValueTask<Task> handedOver, CaptureSettings settings, CancellationToken ct)
+    {
         try
         {
-            var ack = await sink.SendAsync([message], ct).AsTask().WaitAsync(ct);
-            await ack.WaitAsync(ct);
-            HeartbeatsSent++;
-            LastHeartbeatAt = settings.Time.GetUtcNow();
+            var acknowledged = await handedOver.AsTask().WaitAsync(ct);
+            await acknowledged.WaitAsync(ct);
+            lock (_gate) (_heartbeatsSent, _lastHeartbeatAt) = (_heartbeatsSent + 1, settings.Time.GetUtcNow());
         }
-        catch (Exception ex) when (!ct.IsCancellationRequested)
-        {
-            HeartbeatFailures++;
-            (HeartbeatError, HeartbeatErrorAt) = ($"{ex.GetType().Name}: {ex.Message}", settings.Time.GetUtcNow());
-        }
+        catch (Exception ex) { HeartbeatFailed(ex, settings, ct); }
+    }
+
+    private void HeartbeatFailed(Exception ex, CaptureSettings settings, CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested) return; // stopping: that is not the heartbeat's failure
+        lock (_gate) (_heartbeatFailures, _heartbeatError, _heartbeatErrorAt) = (_heartbeatFailures + 1, $"{ex.GetType().Name}: {ex.Message}", settings.Time.GetUtcNow());
     }
 
     /// <summary>DDL that committed before the layouts were read is already in them, and records from before it are decoded with the

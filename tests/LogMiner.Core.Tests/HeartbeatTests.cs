@@ -21,7 +21,8 @@ public class HeartbeatTests
     {
         var m = Beat();
         Assert.Equal(SinkMessageKind.Heartbeat, m.Kind);
-        Assert.Equal(("tenant_0042", (string?)null, false, "cdc.sql01.tenant_0042._heartbeat", "tenant_0042", "application/json"),
+        // a key of its own: no change of the database has it, whatever PartitionKey is (a heartbeat that fails fails no change)
+        Assert.Equal(("tenant_0042", (string?)null, false, "cdc.sql01.tenant_0042._heartbeat", "tenant_0042/_heartbeat", "application/json"),
             (m.Database, m.Stream, m.Position.HasValue, m.Destination, m.Key, m.ContentType));
         Assert.Equal("sql01:tenant_0042:942A93C48466:hb:1796551200250", m.MessageId);
         Assert.Equal([new("lm-db", "tenant_0042"), new KeyValuePair<string, string>("lm-op", "h")], m.Headers);
@@ -38,6 +39,23 @@ public class HeartbeatTests
         // one id per beat: the destination's de-duplication never drops one
         Assert.NotEqual(Beat(sentAt: 1).MessageId, Beat(sentAt: 2).MessageId);
         Assert.NotEqual(Beat("a").MessageId, Beat("b").MessageId);
+    }
+
+    /// <summary>The pump does not wait for a heartbeat, so it must not share an order with the changes: a sink that fails what follows a failed message
+    /// of its key would fail them.</summary>
+    [Theory]
+    [InlineData(PartitionKeyMode.Database)]
+    [InlineData(PartitionKeyMode.Table)]
+    [InlineData(PartitionKeyMode.RowKey)]
+    public void A_heartbeat_has_a_key_no_change_has(PartitionKeyMode mode)
+    {
+        var e = new EventEncoder(new EncoderOptions { ServerName = "s", PartitionKey = mode });
+        foreach (var (db, schema, table) in new[] { ("tenant_0042", "dbo", "t"), ("tenant_0042", "dbo", "_heartbeat"), ("t.x", "dbo", "_heartbeat") })
+        {
+            var layout = new LogMiner.Schema.TableLayout(5, db, 1, schema, table, 1, LogMiner.Schema.DataCompression.None, []);
+            var change = e.Encode(new LogMiner.Events.ChangeEvent { Table = layout, Op = LogMiner.Events.ChangeOp.Create, Lsn = new Lsn(1, 1, 1), CommitLsn = new Lsn(1, 1, 1), Sequence = 0 });
+            Assert.NotEqual(change.Key, e.EncodeHeartbeat(db, "", new Lsn(1, 1, 1), DateTimeOffset.UnixEpoch, default, TimeSpan.FromSeconds(1), 1).Key);
+        }
     }
 
     [Fact]

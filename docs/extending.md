@@ -58,12 +58,15 @@ Implement `ISink` (in `LogMiner.Core/Sinks`) and an `ISinkProvider`. What the pi
   holds, and publishes it again; another destination is a recorded gap. Before the source lets go of its log for good, it asks `AuditAsync` whether
   the destination still holds what it acknowledged; while it does not, nothing is released (`NO LOG IS RELEASED`). A sink without them is
   trusted. `JetStreamSink` has all three (stream, its creation time, sequence and message id).
-- **Heartbeats.** A message of kind `Heartbeat` says a stream is alive and carries no data. Order and acknowledge it like any other message of its
-  key, but never count it as a message of its stream: not as the newest acknowledged one (receipt, audit, the check of a new connection), not as an
-  event. It may be stored apart from the data (another subject or table) and only the newest of a destination kept (`JetStreamSink` sends a
-  roll-up), so its `Destination` is never one that data goes to. It comes alone in its call. After `StartAsync`, `HeartbeatRetention` says, for the
-  log, when the destination keeps every one instead (null: it keeps the newest, or cannot tell). `SpoolSink` passes heartbeats to its sink directly
-  with `AckOn=Delivered` and refuses them with `AckOn=Spooled`.
+- **Heartbeats.** A message of kind `Heartbeat` says a stream is alive and carries no data. It comes alone in its call, on a key of its own that no
+  change has (SQL Server's: `<db>/_heartbeat`); the source does not wait for its acknowledgement before it sends changes again, and keeps at most
+  one heartbeat of a stream unacknowledged. Let it fail alone: one that is refused or gets no answer must never fail or hold up a change
+  (`JetStreamSink` fails an unanswered heartbeat at its deadline and keeps the connection). Never count it as a message of its stream: not as the
+  newest acknowledged one (receipt, audit, the check of a new connection), not as an event; its acknowledgement never moves a position. It may be
+  stored apart from the data (another subject or table) and only the newest of a destination kept (`JetStreamSink` sends a roll-up where the stream
+  allows them), so its `Destination` is never one that data goes to. After `StartAsync`, `HeartbeatRetention` says, for the log, when the
+  destination keeps every one instead (null: it keeps the newest, or cannot tell). `SpoolSink` passes heartbeats to its sink directly with
+  `AckOn=Delivered` and refuses them with `AckOn=Spooled`.
 - **One sink per run.** The provider creates a new one for every run. The source calls `StartAsync` once it may publish (a standby never does); the
   host disposes it when the run ends. `Health.Failed` (it will not recover by itself) ends the run.
 - **The spool** stores messages as records whose position is SQL Server's (14 bytes): a message with a position of another length is refused with

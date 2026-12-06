@@ -12,6 +12,7 @@ using NATS.Client.Core;
 using NATS.Client.JetStream;
 using NATS.Client.JetStream.Models;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace LogMiner.IntegrationTests;
 
@@ -21,7 +22,7 @@ namespace LogMiner.IntegrationTests;
 /// (passes trivially) without a nats-server.
 /// </summary>
 #pragma warning disable CA1001
-public sealed class HeartbeatEngineTests : IAsyncLifetime
+public sealed class HeartbeatEngineTests(ITestOutputHelper output) : IAsyncLifetime
 {
     private static readonly string? Exe = Executables.NatsServer;
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "lm-hb-" + Guid.NewGuid().ToString("N"));
@@ -112,8 +113,9 @@ public sealed class HeartbeatEngineTests : IAsyncLifetime
 
     /// <summary>
     /// Two databases, one written to and one quiet, with no sweep: both send heartbeats every interval, on their own subjects. Every heartbeat of a
-    /// database comes after every change of it committed at or before its lsn, before every later one, and names the newest of those changes. The stream
-    /// keeps every heartbeat here (it does not allow roll-ups).
+    /// database comes after every change of it committed at or before its lsn and names the newest of those changes; whatever comes after it was committed
+    /// later. (A change committed later may also come before it: the pump does not wait for a heartbeat.) The stream keeps every heartbeat here (it does not
+    /// allow roll-ups).
     /// </summary>
     [Fact]
     public async Task Every_database_sends_heartbeats_and_what_they_say_is_true()
@@ -159,8 +161,8 @@ public sealed class HeartbeatEngineTests : IAsyncLifetime
                 Assert.DoesNotContain("lm-commit-lsn", h.Headers, StringComparison.Ordinal);
                 Assert.DoesNotContain("Nats-Rollup", h.Headers, StringComparison.Ordinal);
                 var through = h.Lsn;
-                var before = changes.Where(c => c.Seq < h.Seq).ToList();
-                Assert.All(changes.Where(c => c.Lsn <= through), c => Assert.True(c.Seq < h.Seq, $"{db}: the change at {c.Lsn} comes after the heartbeat that says the log was read through {through}"));
+                var before = changes.Where(c => c.Lsn <= through).ToList(); // what it speaks of
+                Assert.All(before, c => Assert.True(c.Seq < h.Seq, $"{db}: the change at {c.Lsn} comes after the heartbeat that says the log was read through {through}"));
                 Assert.All(changes.Where(c => c.Seq > h.Seq), c => Assert.True(c.Lsn > through, $"{db}: the change at {c.Lsn} comes after the heartbeat at {through}"));
                 var last = h.Body.GetProperty("heartbeat").GetProperty("last_commit_lsn");
                 if (before.Count == 0) Assert.Equal(JsonValueKind.Null, last.ValueKind);
@@ -208,6 +210,121 @@ public sealed class HeartbeatEngineTests : IAsyncLifetime
         await engine.DisposeAsync();
         var beats = (await StoredAsync()).Where(m => m.Op == "h").ToList();
         Assert.Equal(new[] { $"cdc.it.{fine}._heartbeat", $"cdc.it.{stuck}._heartbeat" }.Order(), beats.Select(b => b.Subject).Order()); // rolled up: the newest of each
+    }
+
+    /// <summary>
+    /// The account may not publish to the heartbeats' subject, so nobody answers them (the server tells only the connection), while six quiet databases
+    /// send one every second: the changes of the seventh reach the stream as fast as with heartbeats that are answered, over one connection, and the
+    /// heartbeats' failures are counted. Found by a review: each unanswered heartbeat held a worker for the acknowledgement timeout and then took the
+    /// connection with every database's changes in it (changes waited 9 to 12 s instead of 0.03 s).
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Changes_go_on_as_fast_while_heartbeats_get_no_answer(bool denied)
+    {
+        if (Exe is null) return;
+        var busy = await DatabaseAsync();
+        var all = new HashSet<string> { busy };
+        for (var i = 0; i < 6; i++) all.Add(await DatabaseAsync());
+        var (url, server) = await ServerWithUsersAsync(denied ? "\"cdc.it.*.dbo.*\"" : "\"cdc.>\"");
+        try
+        {
+            await using var sink = new JetStreamSink(new JetStreamSinkOptions { Url = url.Replace("admin:pw@", "lm:pw@", StringComparison.Ordinal), StreamName = "HB", AckTimeout = TimeSpan.FromSeconds(3) });
+            await using var admin = new NatsConnection(new NatsOpts { Url = url });
+            var engine = Engine(all, sink, new MemoryCheckpointStore(), TimeSpan.FromSeconds(1));
+            await engine.StartAsync(CancellationToken.None);
+            try
+            {
+                await Task.Delay(2000); // every database has caught up, and its heartbeat is due
+                var seconds = new List<double>();
+                for (var i = 1; i <= 8; i++)
+                {
+                    await TestServer.ExecAsync($"INSERT dbo.t VALUES ({i}, {i})", busy);
+                    var sw = Stopwatch.StartNew();
+                    while (await ChangesAsync(admin, busy) < i && sw.Elapsed < TimeSpan.FromSeconds(60)) await Task.Delay(10);
+                    seconds.Add(sw.Elapsed.TotalSeconds);
+                    await Task.Delay(700);
+                }
+                var (sent, failed) = (engine.Captures.Sum(c => c.HeartbeatsSent), engine.Captures.Sum(c => c.HeartbeatFailures));
+                output.WriteLine($"heartbeats {(denied ? "NOT permitted" : "permitted")}: seconds until each change of the busy database was in the stream: " +
+                                 $"{string.Join(", ", seconds.Select(s => s.ToString("F3", System.Globalization.CultureInfo.InvariantCulture)))}; connections opened {sink.Connections}; " +
+                                 $"heartbeats sent {sent}, failed {failed} ({engine.Captures.Select(c => c.HeartbeatError).FirstOrDefault(e => e is not null)})");
+                Assert.True(seconds.Max() < 2, $"a change waited {seconds.Max():F1} s");
+                Assert.Equal(1, sink.Connections);
+                Assert.All(engine.Captures, c => Assert.NotEqual(CaptureState.Faulted, c.State));
+                if (denied) Assert.True(sent == 0 && failed >= 6, $"{sent} heartbeats acknowledged, {failed} failed");
+                else Assert.True(sent >= 6 && failed == 0, $"{sent} heartbeats acknowledged, {failed} failed");
+            }
+            finally { await engine.StopAsync(); }
+        }
+        finally { server.Kill(); await server.WaitForExitAsync(); server.Dispose(); }
+    }
+
+    /// <summary>
+    /// A quiet database is read for its heartbeat about once per interval, also when nobody answers its heartbeats (a subject the stream does not capture,
+    /// while somebody listens on it): while one is unanswered (up to the acknowledgement timeout, longer than the interval here) the next is not due,
+    /// so the database is not queued again at every tick of the engine (250 ms).
+    /// </summary>
+    [Theory]
+    [InlineData("cdc.{server}.{db}._heartbeat")]
+    [InlineData("hb.{server}.{db}")]
+    public async Task A_quiet_database_is_read_once_per_interval(string template)
+    {
+        if (Exe is null) return;
+        var quiet = await DatabaseAsync();
+        await using var nats = new NatsConnection(new NatsOpts { Url = Url });
+        await using var listener = await nats.SubscribeCoreAsync<byte[]>("hb.>"); // a dead man's switch on plain NATS: no "no responders" then
+        await using var sink = new JetStreamSink(new JetStreamSinkOptions { Url = Url, StreamName = "HB", AckTimeout = TimeSpan.FromSeconds(3) });
+        var engine = new CaptureEngine(new CaptureOptions
+        {
+            ConnectionString = TestServer.ConnectionString(), DatabaseFilter = db => db == quiet, Workers = 2, CheckpointInterval = TimeSpan.FromMilliseconds(100),
+            SweepInterval = TimeSpan.FromHours(1), HoldCheckInterval = TimeSpan.FromHours(1), Settings = new CaptureSettings { StartPosition = StartPosition.Earliest, HeartbeatInterval = TimeSpan.FromSeconds(1) },
+        }, new DmvPollSignal(TestServer.ConnectionString(), TimeSpan.FromMilliseconds(5)), new EventEncoder(new EncoderOptions { ServerName = "it", HeartbeatDestinationTemplate = template }), sink, new MemoryCheckpointStore());
+        await engine.StartAsync(CancellationToken.None);
+        try
+        {
+            await Task.Delay(3000);
+            var before = engine.Samples.Count;
+            await Task.Delay(10000);
+            var (pumps, c) = (engine.Samples.Count - before, engine.Captures.Single());
+            output.WriteLine($"{template}: {pumps} reads in 10 s at an interval of 1 s; heartbeats sent {c.HeartbeatsSent}, failed {c.HeartbeatFailures} ({c.HeartbeatError})");
+            if (template.StartsWith("hb.", StringComparison.Ordinal)) Assert.InRange(pumps, 2, 6); // one per acknowledgement timeout (3 s), and a little
+            else Assert.InRange(pumps, 7, 14);
+        }
+        finally { await engine.StopAsync(); }
+    }
+
+    /// <summary>A server of its own with users: admin may do anything, lm may publish to <paramref name="publish"/> and the JetStream API. The URL is admin's.</summary>
+    private async Task<(string Url, Process Server)> ServerWithUsersAsync(string publish)
+    {
+        var port = FreePort();
+        var dir = Path.Combine(_dir, "users-" + port);
+        Directory.CreateDirectory(dir);
+        var conf = Path.Combine(dir, "nats.conf");
+        await File.WriteAllTextAsync(conf, $$"""
+            listen: "127.0.0.1:{{port}}"
+            jetstream { store_dir: "{{dir.Replace('\\', '/')}}" }
+            authorization { users: [
+              { user: admin, password: pw }
+              { user: lm, password: pw, permissions: { publish: { allow: [{{publish}}, "$JS.API.>"] }, subscribe: { allow: ["_INBOX.>"] } } }
+            ] }
+            """);
+        var server = Process.Start(new ProcessStartInfo(Exe!, $"-c \"{conf}\"") { UseShellExecute = false, RedirectStandardError = true, RedirectStandardOutput = true, CreateNoWindow = true })!;
+        server.BeginErrorReadLine(); server.BeginOutputReadLine();
+        for (var i = 0; i < 200; i++)
+        {
+            try { using var c = new TcpClient(); await c.ConnectAsync(IPAddress.Loopback, port); return ($"nats://admin:pw@127.0.0.1:{port}", server); }
+            catch (SocketException) { await Task.Delay(25); }
+        }
+        throw new TimeoutException("nats-server did not start");
+    }
+
+    /// <summary>The changes of a database the stream holds.</summary>
+    private static async Task<int> ChangesAsync(NatsConnection nats, string db)
+    {
+        var stream = await new NatsJSContext(nats).GetStreamAsync("HB", new StreamInfoRequest { SubjectsFilter = $"cdc.it.{db}.dbo.t" });
+        return stream.Info.State.Subjects is { } subjects && subjects.TryGetValue($"cdc.it.{db}.dbo.t", out var n) ? (int)n : 0;
     }
 
     /// <summary>The action query writes a CDC-enabled table in every captured database once per interval, so quiet ones have changes, too; where it fails

@@ -33,8 +33,9 @@ public sealed class JetStreamSinkOptions
 /// a key is published only after the previous one's PubAck. A lost message therefore can never be overtaken by a later one.
 /// When a message is rejected, it and every queued message of that key fail; other keys are unaffected and keep flowing.</para>
 /// <para><b>Nothing is sent late.</b> The client keeps what it could not send and sends it when it is connected again, by then possibly after
-/// newer messages and after the duplicate window. So a connection on which anything went unanswered (or that broke) is given up for good, with
-/// everything in it, and a new one is opened; meanwhile every send fails at once.</para>
+/// newer messages and after the duplicate window. So a connection on which a change went unanswered (or that broke) is given up for good, with
+/// everything in it, and a new one is opened; meanwhile every send fails at once. A heartbeat that goes unanswered fails alone: one sent late still
+/// says nothing untrue (what it names was acknowledged before it was made), and it is no custody.</para>
 /// <para><b>Acknowledgement.</b> Only a PubAck that names the configured stream and a sequence number counts (a subscriber that happens to answer
 /// does not, nor does another stream that captures the subject).</para>
 /// <para><b>What it had acknowledged may be gone.</b> A server acknowledges what is in memory and syncs later (sync_interval); after a power loss the end
@@ -43,9 +44,9 @@ public sealed class JetStreamSinkOptions
 /// Otherwise newer messages would take the sequence numbers of the lost ones, and lie before their repetition.</para>
 /// <para><b>Idempotency.</b> Nats-Msg-Id = <see cref="SinkMessage.MessageId"/>, so resends inside the duplicate window are
 /// dropped by the server.</para>
-/// <para><b>Heartbeats</b> are no messages of their stream: neither a receipt nor the newest message a new connection is checked against. When the
-/// stream allows roll-ups (read at every connect) they carry <c>Nats-Rollup: sub</c>, and the stream keeps the newest of each heartbeat subject. A
-/// stream it creates allows them.</para>
+/// <para><b>Heartbeats</b> are no messages of their stream: neither a receipt nor the newest message a new connection is checked against. Their lanes
+/// are their own, whatever their key, so a heartbeat that fails never fails a change. When the stream allows roll-ups (read at every connect) they carry
+/// <c>Nats-Rollup: sub</c>, and the stream keeps the newest of each heartbeat subject.</para>
 /// </summary>
 public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
 {
@@ -57,9 +58,10 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
         public long Deadline;
     }
 
-    private sealed class Lane(string key)
+    /// <summary>The messages of one key, and of one kind: a heartbeat never shares a lane with a change.</summary>
+    private sealed class Lane((SinkMessageKind Kind, string Key) id)
     {
-        public readonly string Key = key;
+        public readonly (SinkMessageKind Kind, string Key) Id = id;
         public readonly Queue<Item> Queue = new();
         public Item? InFlight;
     }
@@ -314,7 +316,7 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
         private readonly string _inbox;
         private readonly INatsSub<byte[]> _acks;
         private readonly Lock _gate = new();
-        private readonly Dictionary<string, Lane> _lanes = new(StringComparer.Ordinal);
+        private readonly Dictionary<(SinkMessageKind Kind, string Key), Lane> _lanes = [];
         private readonly ConcurrentDictionary<long, Item> _awaiting = new();
         private readonly CancellationTokenSource _end = new();
         private readonly Task _ackLoop, _timeoutLoop;
@@ -347,7 +349,7 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
                 for (var i = 0; i < messages.Count; i++)
                 {
                     var m = messages[i];
-                    if (!_lanes.TryGetValue(m.Key, out var lane)) _lanes[m.Key] = lane = new Lane(m.Key);
+                    if (!_lanes.TryGetValue((m.Kind, m.Key), out var lane)) _lanes[(m.Kind, m.Key)] = lane = new Lane((m.Kind, m.Key));
                     var item = new Item(m, lane);
                     acks[i] = item.Tcs.Task;
                     if (lane.InFlight is null) { lane.InFlight = item; start.Add(item); }
@@ -389,7 +391,7 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
                 var lane = item.Lane;
                 if (!ReferenceEquals(lane.InFlight, item)) return; // the lane was failed meanwhile
                 next = lane.InFlight = lane.Queue.Count > 0 ? lane.Queue.Dequeue() : null;
-                if (next is null) _lanes.Remove(lane.Key);
+                if (next is null) _lanes.Remove(lane.Id);
             }
             Interlocked.Decrement(ref _queued);
             item.Tcs.TrySetResult();
@@ -412,7 +414,7 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
             failed.AddRange(lane.Queue);
             lane.Queue.Clear();
             lane.InFlight = null;
-            if (_lanes.TryGetValue(lane.Key, out var current) && ReferenceEquals(current, lane)) _lanes.Remove(lane.Key);
+            if (_lanes.TryGetValue(lane.Id, out var current) && ReferenceEquals(current, lane)) _lanes.Remove(lane.Id);
             return failed;
         }
 
@@ -494,7 +496,19 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
                 while (await timer.WaitForNextTickAsync(_end.Token))
                 {
                     var now = Environment.TickCount64;
-                    if (_awaiting.Values.Any(i => now > i.Deadline)) Break(new TimeoutException($"no JetStream acknowledgement within {_options.AckTimeout}"));
+                    foreach (var (id, item) in _awaiting)
+                    {
+                        if (now <= item.Deadline) continue;
+                        // a heartbeat that nobody answers (a subject the account may not publish to, or one the stream does not capture while somebody
+                        // listens on it) fails alone: sent late, it would still say nothing untrue, and no change waits for it
+                        if (item.Message.Kind == SinkMessageKind.Heartbeat)
+                        {
+                            if (_awaiting.TryRemove(id, out _)) Fail(item.Lane, new TimeoutException($"no JetStream acknowledgement of the heartbeat within {_options.AckTimeout}"));
+                            continue;
+                        }
+                        Break(new TimeoutException($"no JetStream acknowledgement within {_options.AckTimeout}"));
+                        break;
+                    }
                 }
             }
             catch (OperationCanceledException) { }

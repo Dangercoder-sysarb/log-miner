@@ -14,13 +14,14 @@ using NATS.Client.Core;
 using NATS.Client.JetStream;
 using NATS.Client.JetStream.Models;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace LogMiner.IntegrationTests;
 
 /// <summary>The JetStream sink against a real server that is stopped, restarted, purged and lied about. Skipped (passes trivially) when no
 /// nats-server is found (LOGMINER_NATS_SERVER, or ~/tools/nats-server).</summary>
 #pragma warning disable CA1001
-public sealed class JetStreamSinkTests : IDisposable
+public sealed class JetStreamSinkTests(ITestOutputHelper output) : IDisposable
 {
     private static readonly string? Exe = Executables.NatsServer;
 
@@ -28,6 +29,7 @@ public sealed class JetStreamSinkTests : IDisposable
     private readonly int _port = FreePort();
     private readonly int _monitor = FreePort();
     private Process? _server;
+    private string _login = ""; // user:password@ of the test's own connections, when the server has users
 
     private static int FreePort()
     {
@@ -36,12 +38,20 @@ public sealed class JetStreamSinkTests : IDisposable
         return ((IPEndPoint)l.LocalEndpoint).Port;
     }
 
-    private string Url => $"nats://127.0.0.1:{_port}";
+    private string Url => $"nats://{_login}127.0.0.1:{_port}";
 
-    private async Task StartServerAsync()
+    /// <param name="settings">More of the server's configuration (users and their permissions), or null: none.</param>
+    private async Task StartServerAsync(string? settings = null)
     {
         Directory.CreateDirectory(_dir);
-        _server = Process.Start(new ProcessStartInfo(Exe!, $"-a 127.0.0.1 -p {_port} -m {_monitor} -js -sd \"{_dir}\"") { UseShellExecute = false, RedirectStandardError = true, RedirectStandardOutput = true, CreateNoWindow = true })!;
+        var arguments = $"-a 127.0.0.1 -p {_port} -m {_monitor} -js -sd \"{_dir}\"";
+        if (settings is not null)
+        {
+            var conf = Path.Combine(_dir, "nats.conf");
+            await File.WriteAllTextAsync(conf, $"listen: \"127.0.0.1:{_port}\"\nhttp: \"127.0.0.1:{_monitor}\"\njetstream {{ store_dir: \"{_dir.Replace('\\', '/')}\" }}\n{settings}\n");
+            arguments = $"-c \"{conf}\"";
+        }
+        _server = Process.Start(new ProcessStartInfo(Exe!, arguments) { UseShellExecute = false, RedirectStandardError = true, RedirectStandardOutput = true, CreateNoWindow = true })!;
         _server.BeginErrorReadLine(); _server.BeginOutputReadLine();
         for (var i = 0; i < 200; i++)
         {
@@ -352,6 +362,65 @@ public sealed class JetStreamSinkTests : IDisposable
         Assert.True(sink.Health.Healthy);
         Assert.Empty(await sink.AuditAsync(["db"], CancellationToken.None));
     }
+
+    /// <summary>
+    /// A heartbeat nobody answers fails alone, at its deadline: the connection stays, and another database's changes go on over it meanwhile, as fast as
+    /// before (a heartbeat sent late says nothing untrue, and it is no custody). Nobody answers when the account may not publish to its subject (the server
+    /// tells only the connection), or when the stream does not capture it while somebody listens on it (then there is no "no responders"). The same when
+    /// its key is that database's changes' key (two databases named so): a heartbeat's lane is never a change's. Found by a review: the connection was
+    /// given up with every database's changes in it, at every heartbeat.
+    /// </summary>
+    [Theory]
+    [InlineData("not permitted", "db1")]
+    [InlineData("not captured, listened to", "db1")]
+    [InlineData("not permitted", "db2")]
+    public async Task A_heartbeat_nobody_answers_fails_alone(string why, string key)
+    {
+        if (Exe is null) return;
+        const string subject = "cdc.s.db1._heartbeat";
+        var permitted = why != "not permitted";
+        await StartServerAsync(permitted ? null : """
+            authorization { users: [
+              { user: admin, password: pw }
+              { user: lm, password: pw, permissions: { publish: { allow: ["cdc.s.*", "$JS.API.>"] }, subscribe: { allow: ["_INBOX.>"] } } }
+            ] }
+            """);
+        var connection = $"nats://{(permitted ? "" : "lm:pw@")}127.0.0.1:{_port}";
+        if (!permitted) _login = "admin:pw@";
+        await using var admin = new NatsConnection(new NatsOpts { Url = Url });
+        if (permitted) await new NatsJSContext(admin).CreateStreamAsync(new StreamConfig("T", ["cdc.s.*"])); // the heartbeat's subject is not in it
+        await using var listener = await admin.SubscribeCoreAsync<byte[]>("cdc.s.*._heartbeat"); // a dead man's switch on plain NATS
+        await using var sink = new JetStreamSink(new JetStreamSinkOptions { Url = connection, StreamName = "T", AckTimeout = TimeSpan.FromSeconds(2) });
+        await sink.StartAsync(CancellationToken.None);
+        await SendAsync(sink, Msg("warm", "db2"));
+
+        var clock = Stopwatch.StartNew();
+        var beat = await sink.SendAsync([Beat("beat", key, subject)], CancellationToken.None); // handed over, not waited for
+        var times = new List<double>();
+        var (failed, first) = (0, (string?)null);
+        for (var i = 0; clock.Elapsed < TimeSpan.FromSeconds(4); i++)
+        {
+            var sent = Stopwatch.StartNew();
+            try { await SendAsync(sink, Msg($"d{i}", "db2")); times.Add(sent.Elapsed.TotalMilliseconds); await Task.Delay(5); }
+            catch (Exception ex) when (ex is not Xunit.Sdk.XunitException)
+            {
+                failed++;
+                first ??= $"at {clock.Elapsed.TotalSeconds:F2} s: {ex.GetType().Name}: {ex.Message}";
+                await Task.Delay(5);
+            }
+        }
+        var outcome = await Record.ExceptionAsync(() => beat.WaitAsync(TimeSpan.FromSeconds(20)));
+        output.WriteLine($"{why}, key {key}: {times.Count} changes of db2 acknowledged in 4 s, {failed} failed (first {first}); round trip ms: median {Median(times):F2}, max {(times.Count > 0 ? times.Max() : 0):F2}; " +
+                         $"connections opened {sink.Connections}; the heartbeat: {outcome?.GetType().Name}: {outcome?.Message}");
+        Assert.True(failed == 0 && sink.Connections == 1, $"{failed} change(s) of db2 failed ({first}), connections opened: {sink.Connections}");
+        Assert.True(times.Max() < 1000, $"a change of db2 took {times.Max():F0} ms");
+        Assert.Contains("no JetStream acknowledgement", outcome?.Message, StringComparison.Ordinal);
+        Assert.True(sink.Health.Healthy);
+        Assert.Equal(["warm", .. Enumerable.Range(0, times.Count).Select(i => $"d{i}")], (await StoredAsync()).Select(s => s.Id));
+        Assert.Empty(await sink.AuditAsync(["db1", "db2"], CancellationToken.None));
+    }
+
+    private static double Median(List<double> values) => values.Count == 0 ? 0 : values.Order().ElementAt(values.Count / 2);
 
     /// <summary>A stream that stops allowing roll-ups after the connect rejects the heartbeat's roll-up (10111): the heartbeat fails, alone; the data goes
     /// on over the same connection. The next connection reads the stream again, and sends heartbeats without a roll-up.</summary>

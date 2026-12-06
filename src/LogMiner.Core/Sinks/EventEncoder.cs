@@ -87,7 +87,8 @@ public sealed class EventEncoder(EncoderOptions options)
     /// <summary>
     /// A heartbeat of a database: its log was read through <paramref name="readThrough"/> by a read that began at <paramref name="readAt"/>, and every change
     /// committed at or before that which is published at all was acknowledged by the destination before this message (changes in a recorded gap are
-    /// not published). Not a change: no position, no receipt. On the database's own key, so it comes behind them.
+    /// not published). Not a change: no position, no receipt. On a key of its own (<see cref="HeartbeatKey"/>), so that nothing that happens to it
+    /// happens to the database's changes; it comes behind those it speaks of because it is made only once they are acknowledged.
     /// </summary>
     /// <param name="database">The database.</param>
     /// <param name="incarnation">Its incarnation.</param>
@@ -125,13 +126,17 @@ public sealed class EventEncoder(EncoderOptions options)
             Database = database,
             Kind = SinkMessageKind.Heartbeat,
             Destination = Options.HeartbeatDestinationTemplate.Replace("{server}", Token(Options.ServerName), StringComparison.Ordinal).Replace("{db}", Token(database), StringComparison.Ordinal),
-            Key = database,
+            Key = HeartbeatKey(database),
             MessageId = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{Uri.EscapeDataString(Options.ServerName)}:{Uri.EscapeDataString(database)}:{ChangeEvent.IncarnationId(incarnation)}:hb:{sentAt}"),
             Payload = buffer.WrittenMemory,
             ContentType = "application/json",
             Headers = [new("lm-db", HeaderValue(database)), new("lm-op", "h")],
         };
     }
+
+    /// <summary>The ordering key of a database's heartbeats: never one of its changes' (those are the database, or database/schema.table with a dot
+    /// after the slash), so a heartbeat that fails or goes unanswered fails no change.</summary>
+    public static string HeartbeatKey(string database) => database + "/_heartbeat";
 
     private static RowImage? Copy(RowImage? image) => image is null ? null : new RowImage(image.Layout, [.. image.Values]);
     private static long Size(object? v) => v switch { string s => 6L * s.Length, byte[] b => b.Length * 4L / 3, RawText t => t.Bytes.Length * 4L / 3, _ => 0 };

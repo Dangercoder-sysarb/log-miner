@@ -275,12 +275,14 @@ Nats-Rollup: sub
 - **Subject:** `LogMiner:Heartbeat:DestinationTemplate`, by default `cdc.{server}.{db}._heartbeat` (only `{server}` and `{db}`, and `{db}` must be in it).
   It has another number of parts than `Routing:DestinationTemplate` (the service does not start otherwise), so it is never a table's subject.
   `cdc.sql01.*._heartbeat` gets the heartbeats of a server, `cdc.sql01.tenant_0042._heartbeat` those of one database.
-- **Order:** on the database's own ordering, sent only after everything before it was acknowledged. A consumer that applies a database's messages in
-  stream order has seen every change up to `source.lsn` when it sees the heartbeat. A change behind it has a later commit, unless it is a repetition
-  (a fault or a restart publishes again from the last saved position, as for any message).
+- **Order:** made only after every change it speaks of was acknowledged, so a consumer that applies a database's messages in stream order has seen every
+  change up to `source.lsn` when it sees the heartbeat. A change behind it has a later commit, unless it is a repetition (a fault or a restart publishes
+  again from the last saved position, as for any message). A change committed after `source.lsn` may also come before it: logminer does not wait for a
+  heartbeat's acknowledgement before it publishes the next changes.
 - **When:** only at the end of a read that reached the end of the database's log, with nothing published and not acknowledged, and once per interval at
   most. A database whose stream is stuck, faulted, behind (a long catch-up) or not captured any more sends none: **their absence is the alarm**. A
-  `Latest` start sends none before its start point is saved. A heartbeat that fails is not repeated before the next interval, and changes nothing else.
+  `Latest` start sends none before its start point is saved. A heartbeat that fails, or that nobody answers (a subject the account may not publish to),
+  is not repeated before the next interval and changes nothing else: the changes go on as before. A database has at most one heartbeat unanswered.
 - **Kept:** the stream logminer creates allows roll-ups, and heartbeats then carry `Nats-Rollup: sub`: the stream keeps the newest of each subject.
   A stream that does not allow them keeps every heartbeat until its limits. logminer then says so at start, with an estimate (databases x heartbeats a day
   x ~400 bytes) and the fix: `nats stream edit LOGMINER --allow-rollup`. A stream with `deny_purge` cannot allow roll-ups (nats-server 2.15 refuses the

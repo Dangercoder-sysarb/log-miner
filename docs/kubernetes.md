@@ -127,8 +127,9 @@ Once per instance, as a sysadmin. SQL Server 2022, on Windows or Linux, with TCP
 
   Without `ManageStream`, `$JS.API.STREAM.CREATE.LOGMINER` is not needed. Heartbeats (off by default) go to `cdc.<server>.<db>._heartbeat`, which
   `cdc.>` covers; with another `Heartbeat__DestinationTemplate`, publishing to it must be permitted, too. A publish that is not permitted gets no
-  answer, only an error of the connection (nats-server 2.15.3, measured with natscli), and a publish that is not answered in time gives up the
-  connection with everything in it, for every database. **Nobody else may publish to the stream:** the stream logminer creates allows roll-ups (for
+  answer, only an error of the connection (nats-server 2.15.3, measured with natscli). A change that is not answered in time gives up the connection
+  with everything in it, for every database; a heartbeat that is not answered fails alone and the changes go on as before (*measured*, see
+  [design.md](design.md#heartbeats)), but no heartbeat arrives then. **Nobody else may publish to the stream:** the stream logminer creates allows roll-ups (for
   heartbeats), and one message with `Nats-Rollup: all` purges all of it (measured on nats-server 2.15.3).
 - **TLS.** With a `tls://` URL, `TlsMode=Require`, a CA or a client certificate, the connection is encrypted. The server's certificate is checked
   against `TlsCaFile` if you set it, otherwise against the image's CAs.

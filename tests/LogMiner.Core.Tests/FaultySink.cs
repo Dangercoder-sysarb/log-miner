@@ -13,13 +13,17 @@ public enum SinkOutcome
     FailHalfStored,
     /// <summary>SendAsync itself throws (connection down); nothing is handed over.</summary>
     Throw,
+    /// <summary>Nobody answers (a subject the account may not publish to): nothing is stored, and the call fails only at its deadline, a few calls
+    /// later, or when the destination is healed.</summary>
+    Unanswered,
 }
 
 /// <summary>
 /// A remote destination that follows the <see cref="ISink"/> contract, with asynchronous acknowledgements (a background
 /// "network" thread processes handed-over messages with small delays, so several batches are in flight at once) and scripted
 /// failures. Per key it never stores a message ahead of an earlier one: when a message is not stored, every already handed-over
-/// message with the same key fails too. <see cref="Stored"/> is what the destination durably holds, duplicates included.
+/// message with the same key fails too. It orders by the key alone, as a sink that knows nothing of heartbeats may: that a heartbeat which
+/// fails never fails a change rests on the key the caller gives it. <see cref="Stored"/> is what the destination durably holds, duplicates included.
 /// </summary>
 public sealed class FaultySink : ISink
 {
@@ -33,6 +37,8 @@ public sealed class FaultySink : ISink
         public bool Failed;
         public int Epoch;
         public (int Seq, string Id) Newest;
+        /// <summary>It failed because a message of its key handed over before it was not stored: that one.</summary>
+        public SinkMessage? Behind;
     }
 
     private sealed record Item(SinkMessage Message, Batch Batch, int Index);
@@ -68,6 +74,25 @@ public sealed class FaultySink : ISink
     /// <summary>What happens to the next heartbeats (the data's script is not touched by them).</summary>
     public void ScriptHeartbeats(IEnumerable<SinkOutcome> outcomes) { lock (_gate) foreach (var o in outcomes) _heartbeatScript.Enqueue(o); }
 
+    private readonly List<(Batch Batch, int Deadline)> _unanswered = [];
+    private readonly List<Batch> _heartbeats = [];
+
+    /// <summary>Heartbeats of the key that the producer of now handed over and that are not answered yet.</summary>
+    public int UnansweredHeartbeats(string key)
+    {
+        lock (_gate) return _heartbeats.Count(b => b.Epoch == _epoch && !b.Tcs.Task.IsCompleted && b.Messages[0].Key == key);
+    }
+
+    /// <summary>Those nobody answers fail at their deadline (counted in calls), or all of them now. Caller holds _gate.</summary>
+    private void Expire(bool all)
+    {
+        foreach (var (b, deadline) in _unanswered.Where(u => all || u.Deadline <= Sends).ToList())
+        {
+            _unanswered.Remove((b, deadline));
+            b.Tcs.TrySetException(new IOException($"{HeartbeatRefused}: no answer by its deadline"));
+        }
+    }
+
     // ---- receipts, and a destination that acknowledges what is in memory and syncs now and then
     private int _epoch, _synced;
     private (int Seq, string Id)? _receipt;
@@ -96,6 +121,7 @@ public sealed class FaultySink : ISink
         {
             foreach (var p in _pending) p.Batch.Tcs.TrySetException(new IOException("the power failed"));
             _pending.Clear();
+            Expire(all: true);
             var n = Math.Min(most, _stored.Count - _synced);
             _stored.RemoveRange(_stored.Count - n, n);
             return n;
@@ -103,7 +129,7 @@ public sealed class FaultySink : ISink
     }
 
     public void Script(IEnumerable<SinkOutcome> outcomes) { lock (_gate) foreach (var o in outcomes) _script.Enqueue(o); }
-    public void Heal() { lock (_gate) { _script.Clear(); _heartbeatScript.Clear(); } }
+    public void Heal() { lock (_gate) { _script.Clear(); _heartbeatScript.Clear(); Expire(all: true); } }
 
     public Task StartAsync(CancellationToken ct) => Task.CompletedTask;
 
@@ -116,9 +142,20 @@ public sealed class FaultySink : ISink
         lock (_gate)
         {
             Sends++;
+            Expire(all: false);
             var outcome = heartbeat ? (_heartbeatScript.Count > 0 ? _heartbeatScript.Dequeue() : SinkOutcome.Ack) : _script.Count > 0 ? _script.Dequeue() : SinkOutcome.Ack;
             if (outcome == SinkOutcome.Throw) return ValueTask.FromException<Task>(new IOException(heartbeat ? HeartbeatRefused : "connection refused (scripted)"));
             var batch = new Batch(outcome, messages) { Epoch = _epoch };
+            if (heartbeat)
+            {
+                _heartbeats.RemoveAll(b => b.Tcs.Task.IsCompleted);
+                _heartbeats.Add(batch);
+            }
+            if (outcome == SinkOutcome.Unanswered)
+            {
+                _unanswered.Add((batch, Sends + 3));
+                return ValueTask.FromResult(batch.Tcs.Task);
+            }
             if (messages.Count == 0) batch.Tcs.SetResult();
             for (var i = 0; i < messages.Count; i++) _pending.AddLast(new Item(messages[i], batch, i));
             Monitor.PulseAll(_gate);
@@ -171,6 +208,7 @@ public sealed class FaultySink : ISink
                             {
                                 _pending.Remove(n);
                                 n.Value.Batch.Failed = true;
+                                n.Value.Batch.Behind ??= m;
                                 Finish(n.Value.Batch, completions);
                             }
                             n = next;
@@ -179,7 +217,8 @@ public sealed class FaultySink : ISink
                 }
             }
             foreach (var (b, failed) in deferred)
-                if (failed) b.Tcs.TrySetException(new IOException(b.Messages.Any(m => m.Kind == SinkMessageKind.Heartbeat) ? HeartbeatRefused : $"scripted {b.Outcome}"));
+                if (failed) b.Tcs.TrySetException(new IOException(b.Messages.Any(m => m.Kind == SinkMessageKind.Heartbeat) ? HeartbeatRefused
+                    : b.Behind is { Kind: SinkMessageKind.Heartbeat } beat ? $"{HeartbeatRefused}, and with it a change behind it on its key ({beat.MessageId})" : $"scripted {b.Outcome}"));
                 else
                 {
                     lock (_gate)
@@ -204,6 +243,10 @@ public sealed class FaultySink : ISink
     public void Shutdown()
     {
         _stop = true;
-        lock (_gate) Monitor.PulseAll(_gate);
+        lock (_gate)
+        {
+            Expire(all: true);
+            Monitor.PulseAll(_gate);
+        }
     }
 }
