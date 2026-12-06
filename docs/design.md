@@ -667,6 +667,14 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
   ignores the receipts, durability checked at the start only, no de-duplication, no identity floor, heartbeats stored as data, the destination's row
   not checked. Survivors: the check that the identity follows the call's order (Postgres never numbered out of order: the check guards that) and the
   pool not cleared after a broken connection (Npgsql drops the broken connections of a restarted server itself).
+* **A server or a destination that went back (10 of 11 caught):** the comparison off, the new identity saved after publishing, going on from the
+  stored position, comparing beyond the position only, the generation not taken from the durable position, back to the safe position only, a
+  destination that holds no change of the stream taken as one that cannot tell, the receipt of the newest change not kept (it fails the exact
+  case the model had found), all by the models; a generation without its random tag, by a fixed test once the model let it live (it uses a
+  backup once); a position beyond the end of the log not taken as going back, in the model by the coverage check only (the destination's newest
+  change notices the same restores there), and by `WholeServerRestoreTests` with a destination that cannot tell (the restore was never noticed).
+  The survivor (a position without a safe one going back to where the log begins although the destination holds all of it) loses nothing: it
+  records a gap that was none and publishes again what was there.
 * Five of these survived the first run and were only caught after the tests were strengthened (a model that tolerated self-healing faults, no
   `DROP COLUMN` inside a transaction, no real mid-page split, no second capture instance created while down).
 
@@ -689,7 +697,9 @@ REPLICATION and the hold check released the bookmark (nothing lost; a later trun
 written was published under ids and positions used before, and lost without a gap, and a destination restored from a backup older than the safe
 position was published again from the safe position only, the rest neither published again nor recorded as a gap (both fixed: the destination is asked
 for its newest change, section 3); going on from a position that did not go back with the server passed over changes written after the restore (found
-with the model before the fix was done).
+with the model before the fix was done); a destination restored twice, the second time before anything new was acknowledged, lost what the second
+restore took, since the position written back after the first had no receipt (found with the model; the position now keeps the receipt of the
+destination's newest change).
 
 ## 7. Measured end-to-end (lab host, 1,200 databases, 200 transactions/s spread over all of them)
 
