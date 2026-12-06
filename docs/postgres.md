@@ -113,9 +113,10 @@ cancelled wait for a synchronous standby by committing without the standby, with
 might not have been replicated*). So every statement of a call but `COMMIT` has the command timeout (`Command Timeout=0`, no limit, is refused),
 and `COMMIT` waits as long as Postgres does: with a synchronous standby that does not answer, the call waits, unacknowledged, and SQL Server keeps
 its log (*tested*: `A_commit_waiting_for_a_synchronous_standby_is_not_acknowledged_by_the_command_timeout`,
-`A_disposal_does_not_acknowledge_a_commit_that_waits_for_the_standby`). A `COMMIT` that comes back with a warning (a cancel somebody else sent, or a
-`statement_timeout` of the role) is not acknowledged: the call faults (*tested* with `pg_cancel_backend`:
-`A_commit_whose_wait_for_the_standby_was_cancelled_is_not_acknowledged`). A network that goes away while `COMMIT` waits is noticed by TCP keepalive,
+`A_disposal_does_not_acknowledge_a_commit_that_waits_for_the_standby`). A `COMMIT` that comes back with a warning (a cancel somebody else sent,
+`pg_cancel_backend`) is not acknowledged: the call faults (*tested*: `A_commit_whose_wait_for_the_standby_was_cancelled_is_not_acknowledged`). A
+`statement_timeout` of the role does not end the wait: Postgres turns it off before it commits (*measured*:
+`A_statement_timeout_does_not_end_the_wait_for_the_standby`). A network that goes away while `COMMIT` waits is noticed by TCP keepalive,
 which the sink turns on unless the connection string sets it (`Tcp Keepalive Time=30`, `Tcp Keepalive Interval=10`: about two minutes; not tested).
 
 **Every transaction writes.** Postgres waits for a synchronous standby only at the commit of a transaction that wrote (*measured* on Postgres 17.12:
@@ -253,17 +254,19 @@ alone, so the sink refuses such a table at the start.
   the real engine, an older backup put back while the miner runs is noticed, nothing is released, and the next run publishes it again
   (`What_an_older_backup_lost_is_published_again`), and the service does it by itself.
 - *Tested* (`PostgresSinkCustodyTests`; a real standby with `LOGMINER_PG_STANDBY_CS`, `_NAME`, `_STOP` and `_START`): a synchronous standby that
-  never answers (a name no standby has): a `COMMIT` is not acknowledged by the command timeout, by a disposal, or when its wait is cancelled, and
-  messages sent again wait for it; a real streaming standby (Postgres 17.12, stopped and started again): what was acknowledged is on it, and with
+  never answers (a name no standby has): a `COMMIT` is not acknowledged by the command timeout, by a disposal, or when its wait is cancelled, a
+  `statement_timeout` does not end its wait, and messages sent again wait for it; a real streaming standby (Postgres 17.12, stopped and started again): what was acknowledged is on it, and with
   both hosts named, the standby first, the sink writes to and audits the primary; a call sent again behind a `COMMIT` still running gets the receipt
   after it; the audit beside calls of its streams, and on connections the server closed while idle; two keys of one stream; two miners in one
   schema; a receipt of the NATS sink; a message a trigger kept out; a message without a stream; `UNLOGGED` tables at the start and under a running
   sink; an identity moved forward; a start beside a consumer's open transaction; roles with exactly the rights listed above; a row key of 5,121
-  bytes. Each of these failed before its fix, except a role with those rights and `ManageSchema` = `false`, which worked already.
+  bytes. Each of these failed before its fix (*run* against the code before it), except a role with those rights and `ManageSchema` = `false`,
+  which worked already, and the `statement_timeout`, which is a measurement.
 - *Measured*: the identity after a crash (above); which transactions wait for a synchronous standby (above); after a restart of Postgres with eight
   idle pooled connections, one call failed, also when the sink does not clear the pool (Npgsql drops those connections itself; the sink clears it
   all the same, for connections a network loses without a word, which was not tested).
-- *Mutation-tested*: 12 planted bugs, 10 caught: acknowledging before the commit, acknowledging a failed `COMMIT`, an audit, a call or a
+- *Mutation-tested*: 12 planted bugs, 10 caught (planted again after the review's fixes rewrote the call and its `COMMIT`: the same 10 caught, the
+  same two survive): acknowledging before the commit, acknowledging a failed `COMMIT`, an audit, a call or a
   verification that ignores the receipts, durability checked at the start only, no de-duplication, no identity floor, heartbeats stored as data, the
   destination's row not checked. The two that survive: no check that the identity follows the call's order (Postgres numbered every row in order in
   every test: the check guards that it goes on doing so) and the pool not cleared (above). The fixes of a review, each old behaviour put back on its

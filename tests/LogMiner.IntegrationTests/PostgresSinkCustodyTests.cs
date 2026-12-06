@@ -121,7 +121,7 @@ public sealed class PostgresSinkCustodyTests(ITestOutputHelper output) : IAsyncL
     }
 
     /// <summary>
-    /// Somebody cancels the wait (pg_cancel_backend, or a statement_timeout of the role): Postgres commits without the standby and says so in a warning.
+    /// Somebody cancels the wait (pg_cancel_backend, or a client's cancel request): Postgres commits without the standby and says so in a warning.
     /// The call faults; sent again while the standby is still away, it waits too: its transaction writes the receipt, so its COMMIT waits for the standby
     /// behind the one before, although all its messages were stored already.
     /// </summary>
@@ -153,6 +153,29 @@ public sealed class PostgresSinkCustodyTests(ITestOutputHelper output) : IAsyncL
         Assert.EndsWith("|b", sink.ReceiptOf("db"), StringComparison.Ordinal);
         Assert.Equal(["before", "a", "b"], (await RowsAsync()).Select(r => r.Id));
         Assert.Empty(await sink.AuditAsync(["db"], CancellationToken.None));
+    }
+
+    /// <summary>A statement_timeout of the role (or the database) does not end the wait for the standby (measured: Postgres turns it off before it
+    /// commits), so it acknowledges nothing early either: the call waits past it, unacknowledged.</summary>
+    [Fact]
+    public async Task A_statement_timeout_does_not_end_the_wait_for_the_standby()
+    {
+        if (await SkipStandbyAsync()) return;
+        var sink = await StartedAsync(("ConnectionString", Cs(b => b.Options = "-c statement_timeout=1s")));
+        await SendAsync(sink, Msg("before"));
+        Task call;
+        try
+        {
+            await StandbyAwayAsync(true);
+            call = await sink.SendAsync([Msg("a"), Msg("b")], CancellationToken.None);
+            Assert.True(await WaitingAsync(_app, "SyncRep"), "the commit did not wait for the standby");
+            await Task.Delay(4000); // four times the statement timeout
+            Assert.False(call.IsCompleted, Outcome(call));
+            Assert.True(await WaitingAsync(_app, "SyncRep"), "the commit stopped waiting for the standby");
+        }
+        finally { await StandbyAwayAsync(false); }
+        await call.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.EndsWith("|b", sink.ReceiptOf("db"), StringComparison.Ordinal);
     }
 
     /// <summary>

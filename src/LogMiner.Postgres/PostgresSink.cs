@@ -531,8 +531,9 @@ public sealed partial class PostgresSink : ISink
     /// <summary>
     /// COMMIT, without a timeout and without a cancel. Postgres answers a cancel while it waits for a synchronous standby by committing without the standby,
     /// with a warning ("the transaction has already committed locally, but might not have been replicated"); a COMMIT that comes back with a warning (a
-    /// cancel somebody else sent, or a statement_timeout) is therefore not known to be durable: the call faults, is sent again, and that transaction waits
-    /// for the standby. A network that goes away meanwhile is noticed by TCP keepalive (<see cref="PostgresSinkOptions"/>).
+    /// cancel somebody else sent: pg_cancel_backend) is therefore not known to be durable: the call faults, is sent again, and that transaction waits for
+    /// the standby. (A statement_timeout does not end that wait: Postgres turns it off before it commits, measured.) A network that goes away meanwhile is
+    /// noticed by TCP keepalive (<see cref="PostgresSinkOptions"/>).
     /// </summary>
     private static async Task CommitAsync(NpgsqlConnection conn, NpgsqlTransaction tx)
     {

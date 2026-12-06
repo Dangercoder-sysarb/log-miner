@@ -431,7 +431,7 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
 * **Doorbell (32 of 33 caught):** audit, decoder, forced dispatch, fallback, restart, session handling, retention mode, repeated reads. The
   survivor (an explicit "nothing is attached any more" check) duplicates the error of the stream itself.
 * **Position (5 of 5 caught):** moved back by re-reading or by a fault during a save; the cut marker not saved, not restored, not stored.
-* **Postgres sink (10 of 12 caught):** acknowledging before the commit, acknowledging a failed `COMMIT`, an audit, a call or a verification that
+* **Postgres sink (10 of 12 caught, again after the review's fixes rewrote the call):** acknowledging before the commit, acknowledging a failed `COMMIT`, an audit, a call or a verification that
   ignores the receipts, durability checked at the start only, no de-duplication, no identity floor, heartbeats stored as data, the destination's row
   not checked. Survivors: the check that the identity follows the call's order (Postgres never numbered out of order: the check guards that) and the
   pool not cleared after a broken connection (Npgsql drops the broken connections of a restarted server itself). **The fixes of a review (21 of 21
