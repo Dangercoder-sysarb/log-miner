@@ -45,6 +45,8 @@ GRANT ALTER ANY EVENT SESSION TO [domain\logminer];
 
 ## Run
 
+With the .NET 11 SDK (`global.json`):
+
 ```powershell
 dotnet build -c Release
 # edit src/LogMiner.Service/appsettings.json (databases, sink), then:

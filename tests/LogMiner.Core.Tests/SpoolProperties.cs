@@ -32,7 +32,7 @@ public class SpoolProperties
     private static T Sync<T>(Func<Task<T>> f) => LogMiner.Tests.Blocking.Run(f);
 
     /// <summary>Waits for a task to finish (successfully or not) without throwing.</summary>
-    private static void WaitQuietly(Task t, TimeSpan timeout) => Sync(() => Task.WhenAny(t, Task.Delay(timeout)));
+    private static void WaitQuietly(Task t, TimeSpan timeout) => Sync(() => LogMiner.Tests.Waits.EndsWithinAsync(t, timeout));
     private static void Sync(Func<Task> f) => LogMiner.Tests.Blocking.Run(f);
 
     private sealed class SpoolMachine : IDisposable

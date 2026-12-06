@@ -1384,7 +1384,7 @@ public class CapturePipelineProperties
                 var capture = _capture;
                 var pump = Task.Run(() => capture.PumpAsync(_db, _encoder, _recorder, _settings, CancellationToken.None, _db, new GapRecorder(this)));
                 // nothing a pump waits for may be something nobody answers: a heartbeat that never gets an answer must not hold up the database's changes
-                if (!Sync(async () => await Task.WhenAny(pump, Task.Delay(TimeSpan.FromSeconds(20))) == pump))
+                if (!Sync(() => LogMiner.Tests.Waits.EndsWithinAsync(pump, TimeSpan.FromSeconds(20))))
                     throw new Xunit.Sdk.XunitException("a pump has waited 20 s for something nobody answers (a heartbeat?)");
                 return Sync(() => pump);
             }

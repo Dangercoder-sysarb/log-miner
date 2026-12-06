@@ -732,9 +732,9 @@ public sealed class JetStreamSinkTests(ITestOutputHelper output) : IDisposable
                 for (var i = 0; i < 400 && engine.Captures.Any(c => !c.Live || c.HoldingForBaseline); i++) await Task.Delay(20);
                 return (engine, sink);
             }
-            async Task<List<int>> IdsAsync() => (await StoredAsync()).DistinctBy(m => m.Id).Select(m => System.Text.Json.JsonDocument.Parse(m.Data).RootElement)
+            async Task<List<int>> IdsAsync() => (await StoredAsync()).DistinctBy(m => m.Id).Select(m => System.Text.Json.JsonElement.Parse(m.Data))
                 .Where(m => m.GetProperty("op").GetString() != "h").Select(m => m.GetProperty("after").GetProperty("id").GetInt32()).ToList();
-            async Task<int> BeatsAsync() => (await StoredAsync()).Count(m => System.Text.Json.JsonDocument.Parse(m.Data).RootElement.GetProperty("op").GetString() == "h");
+            async Task<int> BeatsAsync() => (await StoredAsync()).Count(m => System.Text.Json.JsonElement.Parse(m.Data).GetProperty("op").GetString() == "h");
             async Task InsertAsync(int id)
             {
                 await TestServer.ExecAsync($"INSERT dbo.t VALUES ({id}, {id});", db);

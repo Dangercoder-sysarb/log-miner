@@ -604,7 +604,7 @@ public sealed class PostgresSinkCustodyTests(ITestOutputHelper output) : IAsyncL
         await using (var begin = new NpgsqlCommand($"BEGIN; DELETE FROM {_schema}.events WHERE message_id = 'a';", consumer)) await begin.ExecuteNonQueryAsync();
         var sw = Stopwatch.StartNew();
         var start = Sink().StartAsync(CancellationToken.None);
-        var ended = await Task.WhenAny(start, Task.Delay(TimeSpan.FromSeconds(10))) == start;
+        var ended = await LogMiner.Tests.Waits.EndsWithinAsync(start, TimeSpan.FromSeconds(10));
         output.WriteLine($"the start {(ended ? "ended" : "had not ended")} after {sw.Elapsed.TotalSeconds:F1} s");
         await using (var rollback = new NpgsqlCommand("ROLLBACK", consumer)) await rollback.ExecuteNonQueryAsync();
         Assert.True(ended, "the start waited behind the consumer's transaction");

@@ -59,6 +59,15 @@ internal static partial class Program
         return i >= 0 && i + 1 < args.Length ? args[i + 1] : null;
     }
 
+    /// <summary>Whether the task ends, in whatever state, within the limit; the delay's timer is cancelled as soon as either has ended (CA2027).</summary>
+    internal static async Task<bool> EndsWithinAsync(Task task, TimeSpan limit)
+    {
+        using var timer = new CancellationTokenSource();
+        var first = await Task.WhenAny(task, Task.Delay(limit, timer.Token));
+        await timer.CancelAsync();
+        return first == task;
+    }
+
     internal static async Task ExecAsync(string sql)
     {
         await using var conn = new SqlConnection(ConnectionString());

@@ -25,7 +25,9 @@ internal static class ServiceBench
         if (release == "true" && also != "none") { Console.WriteLine("--release true needs --also none: the log of databases this benchmark does not own is not its to release"); return 2; }
         var repo = AppContext.BaseDirectory;
         while (!File.Exists(Path.Combine(repo, "LogMiner.slnx"))) repo = Path.GetDirectoryName(repo.TrimEnd('\\')) ?? throw new DirectoryNotFoundException("LogMiner.slnx");
-        var exe = Path.Combine(repo, "src", "LogMiner.Service", "bin", "Release", "net10.0", "logminer.exe");
+        // the service is built for the framework this tool is built for (Directory.Build.props): ".NETCoreApp,Version=v11.0" is net11.0
+        var framework = "net" + new System.Runtime.Versioning.FrameworkName(AppContext.TargetFrameworkName!).Version.ToString(2);
+        var exe = Path.Combine(repo, "src", "LogMiner.Service", "bin", "Release", framework, "logminer.exe");
         if (exeArg.Length > 0) exe = exeArg;
         var work = Directory.CreateTempSubdirectory("logminer-bench-").FullName;
         await using var nats = new NatsConnection(new NatsOpts { Url = "nats://127.0.0.1:4222", Name = "lab-service-consumer" });
@@ -60,7 +62,7 @@ internal static class ServiceBench
                 }
             });
             Read(service);
-            if (await Task.WhenAny(capturing.Task, Task.Delay(60_000)) != capturing.Task) { Console.WriteLine("service did not start:\n" + string.Join('\n', output)); return 1; }
+            if (!await Program.EndsWithinAsync(capturing.Task, TimeSpan.FromSeconds(60))) { Console.WriteLine("service did not start:\n" + string.Join('\n', output)); return 1; }
             await Task.Delay(TimeSpan.FromSeconds(int.Parse(Arg("--warm-s", "45"), CultureInfo.InvariantCulture))); // the Latest catch-up
             loader = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, [.. Environment.ProcessPath!.EndsWith("dotnet.exe", StringComparison.OrdinalIgnoreCase) ? new[] { typeof(ServiceBench).Assembly.Location } : [],
                 "load", "--prefix", prefix, "--dbs", dbs, "--tps", tps, "--seconds", seconds, "--out", sentFile]) { RedirectStandardInput = true, RedirectStandardOutput = true, UseShellExecute = false })!;

@@ -181,7 +181,8 @@ public static class ChangeEventJson
     /// <summary>
     /// The shortest text that reads back to the very same bits. The runtime's shortest form is not always that: on .NET 10.0.1, 2^-25 and 2^-958
     /// (doubles whose lower neighbour is closer than the upper one) come out with 16 digits that read back as the lower neighbour (*measured*, every
-    /// power of two; .NET 11 is right). The form is checked, and 17 significant digits, which always read back exactly, are written instead.
+    /// power of two; 11.0.0 is right, measured the same way). The form is checked, and 17 significant digits, which always read back exactly, are
+    /// written instead: a guard that costs one parse of a double's text.
     /// </summary>
     private static void WriteExact(Utf8JsonWriter w, double d)
     {
