@@ -122,6 +122,18 @@ public class CapturePipelineProperties
         Assert.Equal(1, m.Gaps);
     }
 
+    /// <summary>Found by the model: a load's markers are acknowledged before any log was read, so the position that is saved has no safe position to go
+    /// back to, and the destination loses them in a power failure. What the engine does then (CaptureEngine.CheckReceiptsAsync): a gap of unknown
+    /// extent is recorded, everything SQL Server still holds is published again, and the load is requested again.</summary>
+    [Fact]
+    public void What_is_lost_before_there_is_a_safe_position_is_published_again()
+    {
+        using var m = new PipelineMachine(useSpool: false, preexistingRows: 0, delayed: true);
+        m.LostBeforeThereIsASafePosition();
+        m.Settle();
+        Assert.Equal(1, m.Gaps);
+    }
+
     /// <summary>Found by the model: after a restart the log is re-read from the oldest transaction that was open; what was published before is
     /// passed over again, which must not take the position back with it when a checkpoint is written meanwhile.</summary>
     [Theory]
@@ -926,18 +938,35 @@ public class CapturePipelineProperties
         private DatabaseCapture NewCapture()
         {
             var position = Sync(() => _store.LoadAsync("db", CancellationToken.None));
-            // what the engine does before anything is sent
+            var loadAgain = false;
+            // what the engine does before anything is sent (CaptureEngine.CheckReceiptsAsync)
             if (position?.Receipt is { } receipt && Sync(() => _remote.VerifyAsync(new Dictionary<string, string> { ["db"] = receipt }, CancellationToken.None).AsTask())["db"] == ReceiptState.Lost)
             {
-                Cover("rewound-to-safe");
-                position = position.Rewound() ?? throw new Xunit.Sdk.XunitException($"there is no position to go back to: {position}");
-                // what it goes back to is still held by SQL Server, unless somebody else released it
-                Assert.True(!position.Held || _db.ForeignReleases > 0 || _db.ReleasedThrough < position.LastCommitLsn, $"going back to {position.LastCommitLsn}, but {_db.ReleasedThrough} is released");
+                if (position.Rewound() is { } earlier)
+                {
+                    Cover("rewound-to-safe");
+                    // what it goes back to is still held by SQL Server, unless somebody else released it
+                    Assert.True(!earlier.Held || _db.ForeignReleases > 0 || _db.ReleasedThrough < earlier.LastCommitLsn, $"going back to {earlier.LastCommitLsn}, but {_db.ReleasedThrough} is released");
+                    position = earlier;
+                }
+                else
+                {
+                    // Nothing was looked at yet (a load's markers were acknowledged before any log was read, say): everything SQL Server still holds is
+                    // published again from its oldest record, and what somebody else may have released of it meanwhile is a gap of unknown extent.
+                    Cover("lost-before-safe");
+                    Assert.True(_powerFailures > 0, "a receipt is lost although the destination lost nothing"); // no gap invented
+                    Sync(() => new GapRecorder(this).RecordAsync(new CaptureGap("db", position.Incarnation, default, position.LastCommitLsn, LogContinuity.Unknown,
+                        "the destination lost what it had acknowledged before there was a position to go back to", DateTimeOffset.UtcNow), true, CancellationToken.None));
+                    position = position with { RestartLsn = default, LastCommitLsn = default, LastBeginLsn = default, Held = false, Settled = false, Receipt = null };
+                }
+                loadAgain = _snapshotCount > 0; // the loads that had ended shortly before are requested again (SnapshotRequests.RequestAgainAsync)
                 _store.Rewinding = true;
                 Sync(() => _store.SaveAsync([position], CancellationToken.None));
                 _store.Rewinding = false;
             }
-            return new(5, "db", "inc1", position, _start, _start == StartPosition.Latest ? _db.LogEnd : default);
+            var capture = new DatabaseCapture(5, "db", "inc1", position, _start, _start == StartPosition.Latest ? _db.LogEnd : default);
+            if (loadAgain) capture.RequestSnapshot(NewSnapshot($"again{++_snapshotCount}", 3));
+            return capture;
         }
 
         /// <summary>Time passes: longer than the destination takes to have everything on disk.</summary>
@@ -1282,6 +1311,22 @@ public class CapturePipelineProperties
             _db.ForeignRelease();
             _db.UntrackedTransaction();
             _db.Truncate();
+            Assert.True(_remote.LoseTail(12) > 0);
+            _powerFailures++;
+            _capture = NewCapture();
+        }
+
+        /// <summary>A load of an empty table in an empty log: its markers are acknowledged before anything was read, and changes after them, before the
+        /// first look; then the power fails.</summary>
+        public void LostBeforeThereIsASafePosition()
+        {
+            _capture.RequestSnapshot(NewSnapshot($"s{++_snapshotCount}", 3));
+            while (PumpOnce()) { }
+            Flush();
+            for (var i = 0; i < 3; i++) _db.CommitNewInsert();
+            while (PumpOnce()) { }
+            Flush();
+            Assert.Null(_capture.Durable!.Safe); // the premise
             Assert.True(_remote.LoseTail(12) > 0);
             _powerFailures++;
             _capture = NewCapture();
