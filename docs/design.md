@@ -336,8 +336,12 @@ That is progress, not completeness: what is inside a recorded gap is not publish
   it notices such a loss only when one of those is among it (`NO LOG IS RELEASED`): nobody but logminer may publish there.
 * **The action query** (`Heartbeat:ActionQuery`, Debezium's `heartbeat.action.query`) runs a statement in every captured database once per interval, on
   a connection of its own, in the database's context with its identity checked as for every other statement there, with a command timeout. Failures
-  are counted and logged once a minute at most, never fatal. With a CDC-enabled table it makes quiet databases publish changes, which also keeps their
-  bookmarks fresh (*Bounded*, above). It writes to every captured database.
+  are counted and logged once a minute at most, never fatal. It never leaves a transaction open for the next database (found by a review: one that
+  failed or timed out inside its transaction left it open on the reused connection, and every later database's statement ran inside it, committed
+  nothing and held its locks): it runs with `XACT_ABORT`, a transaction it leaves open without an error is rolled back and counted as a failure, and
+  after any failure its connection, which is not pooled, is closed, which ends whatever a timeout left (*tested*: `HeartbeatActionQueryTests`). With a
+  CDC-enabled table it makes quiet databases publish changes, which also keeps their bookmarks fresh (*Bounded*, above). It writes to every captured
+  database.
 
 ## 4. Historical loads (snapshots)
 

@@ -308,7 +308,9 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
     /// Debezium's heartbeat.action.query: a statement in every captured database once per interval, so that quiet databases have changes, too (it has to
     /// change a CDC-enabled table for that), which also keeps their bookmarks fresh. On a connection of its own, never a reader's; in the database's
     /// context with its identity checked as for every statement there, with a command timeout. A failure is counted and logged once a minute at most,
-    /// and ends nothing.
+    /// and ends nothing. The statement never leaves a transaction open for the next database: an error ends it (XACT_ABORT), one it leaves open without an
+    /// error is rolled back and counted as a failure, and after any failure the connection is given up (it is not pooled, so its session ends, and with it
+    /// whatever a timeout left open).
     /// </summary>
     private async Task HeartbeatActionLoopAsync(CancellationToken ct)
     {
@@ -318,7 +320,16 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
             return;
         }
         using var timer = new PeriodicTimer(options.HeartbeatActionInterval);
+        var connectionString = new SqlConnectionStringBuilder(options.ConnectionString) { Pooling = false }.ConnectionString;
         SqlConnection? conn = null;
+        async Task GiveUpAsync()
+        {
+            var broken = conn;
+            conn = null;
+            if (broken is null) return;
+            try { await broken.DisposeAsync(); }
+            catch (Exception e) when (e is SqlException or InvalidOperationException) { _log.LogDebug(e, "closing the heartbeat action query's connection"); }
+        }
         var (reported, unreported) = (DateTimeOffset.MinValue, 0);
         try
         {
@@ -332,11 +343,13 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
                     {
                         if (conn is not { State: System.Data.ConnectionState.Open })
                         {
-                            if (conn is not null) await conn.DisposeAsync();
-                            conn = new SqlConnection(options.ConnectionString);
+                            await GiveUpAsync();
+                            conn = new SqlConnection(connectionString);
                             await conn.OpenAsync(ct);
                         }
                         await using var cmd = DatabaseIdentity.Inside(conn, c.Database, query);
+                        cmd.CommandText = "SET XACT_ABORT ON; " + cmd.CommandText +
+                                          " IF @@TRANCOUNT > 0 BEGIN ROLLBACK; THROW 50006, N'the heartbeat action query left a transaction open: it was rolled back', 1; END";
                         cmd.CommandTimeout = Math.Max(1, (int)Math.Ceiling(options.HeartbeatActionTimeout.TotalSeconds));
                         await cmd.ExecuteNonQueryAsync(ct);
                         HeartbeatActionRuns++;
@@ -344,9 +357,11 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
                     catch (SqlException ex) when (!ct.IsCancellationRequested && ex.Number is DatabaseIdentity.ChangedError or DatabaseIdentity.BusyError)
                     {
                         // another database by now, or one in single-user mode that the miner stays out of: not run, and its capture says so
+                        await GiveUpAsync();
                     }
                     catch (Exception ex) when (!ct.IsCancellationRequested)
                     {
+                        await GiveUpAsync();
                         HeartbeatActionRuns++;
                         HeartbeatActionFailures++;
                         var now = DateTimeOffset.UtcNow;
@@ -359,7 +374,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
             } while (await timer.WaitForNextTickAsync(ct));
         }
         catch (Exception) when (ct.IsCancellationRequested) { }
-        finally { if (conn is not null) await conn.DisposeAsync(); }
+        finally { await GiveUpAsync(); }
     }
 
     public async Task CheckHoldsAsync(CancellationToken ct)
