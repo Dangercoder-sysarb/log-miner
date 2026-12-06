@@ -126,12 +126,15 @@ public sealed class HeartbeatEngineTests : IAsyncLifetime
         await using var sink = Sink();
         var engine = Engine(new HashSet<string> { busy, quiet }, sink, new MemoryCheckpointStore(), TimeSpan.FromMilliseconds(400));
         await engine.StartAsync(CancellationToken.None);
+        var completed = new List<DateTimeOffset>(); // when each transaction's commit had returned (the engine's clock: the same process)
         for (var i = 1; i <= 12; i++)
         {
             await TestServer.ExecAsync(i % 4 == 0 ? $"UPDATE dbo.t SET v = -v WHERE id = {i - 1}" : $"INSERT dbo.t VALUES ({i}, {i})", busy);
+            completed.Add(DateTimeOffset.UtcNow);
             await Task.Delay(150);
         }
         await TestServer.ExecAsync("BEGIN TRAN; INSERT dbo.t VALUES (100, 1); INSERT dbo.t VALUES (101, 1); DELETE dbo.t WHERE id = 1; COMMIT;", busy);
+        completed.Add(DateTimeOffset.UtcNow);
         // the last commit may stay the last record that is read: the heartbeat's lsn is then that commit's
         await UntilAsync(async () => (await StoredAsync()).Count(m => m.Op != "h" && m.Db == busy) == 15
             && (await StoredAsync()).Any(m => m.Op == "h" && m.Db == busy && m.Lsn >= engine.Captures.Single(c => c.Name == busy).AcknowledgedCommit), "a heartbeat after the last change");
@@ -165,6 +168,14 @@ public sealed class HeartbeatEngineTests : IAsyncLifetime
                 Assert.Equal(400, h.Body.GetProperty("heartbeat").GetProperty("interval_ms").GetInt64());
                 var readAt = DateTimeOffset.Parse(h.Body.GetProperty("heartbeat").GetProperty("read_at").GetString()!, System.Globalization.CultureInfo.InvariantCulture);
                 Assert.InRange(readAt, started.AddSeconds(-1), DateTimeOffset.UtcNow);
+                // a transaction whose commit had completed before read_at (truncated to the millisecond: earlier, if anything) is at or before the lsn
+                if (db != busy) continue;
+                for (var t = 0; t < completed.Count; t++)
+                {
+                    var commit = changes[Math.Min(t, 12)].Lsn; // twelve transactions of one change, then one of three
+                    Assert.True(completed[t] >= readAt || through >= commit,
+                        $"the commit {commit} had completed at {completed[t]:O}, before the read that began at {readAt:O}, but the heartbeat says it read through {through} only");
+                }
             }
             // in order, one id each, and one per interval at most (measured by the stopwatch, stamped by the wall clock: a little of its resolution)
             var times = beats.Select(h => h.Body.GetProperty("ts_ms").GetInt64()).ToList();

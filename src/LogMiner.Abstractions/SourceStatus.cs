@@ -29,7 +29,7 @@ public sealed record StreamStatus(string Name, StreamState State, string? Fault 
 
 /// <summary>A source's heartbeats: every stream says how far its log was read, also when nothing of it changes, and its silence is the alarm. /metrics
 /// prints them as <c>logminer_heartbeat*</c>, and the health line says what is wrong.</summary>
-/// <param name="Interval">How often a stream sends one.</param>
+/// <param name="Interval">How often a stream sends one (zero: it sends none, and only the action below runs).</param>
 /// <param name="ActionRuns">Runs of the statement that makes every stream change (Debezium's heartbeat.action.query) since this run began.</param>
 /// <param name="ActionFailures">Of them, those that failed.</param>
 /// <param name="ActionError">The newest failure.</param>

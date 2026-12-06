@@ -128,7 +128,8 @@ Once per instance, as a sysadmin. SQL Server 2022, on Windows or Linux, with TCP
   Without `ManageStream`, `$JS.API.STREAM.CREATE.LOGMINER` is not needed. Heartbeats (off by default) go to `cdc.<server>.<db>._heartbeat`, which
   `cdc.>` covers; with another `Heartbeat__DestinationTemplate`, publishing to it must be permitted, too. A publish that is not permitted gets no
   answer, only an error of the connection (nats-server 2.15.3, measured with natscli), and a publish that is not answered in time gives up the
-  connection with everything in it, for every database.
+  connection with everything in it, for every database. **Nobody else may publish to the stream:** the stream logminer creates allows roll-ups (for
+  heartbeats), and one message with `Nats-Rollup: all` purges all of it (measured on nats-server 2.15.3).
 - **TLS.** With a `tls://` URL, `TlsMode=Require`, a CA or a client certificate, the connection is encrypted. The server's certificate is checked
   against `TlsCaFile` if you set it, otherwise against the image's CAs.
 
@@ -302,8 +303,9 @@ silent ([nats.md](nats.md#heartbeats)). Off by default.
 | `LogMiner__Heartbeat__ActionQueryTimeoutSeconds` | 10 | how long it may take in one database |
 
 /metrics then has `logminer_heartbeats_total`, `logminer_heartbeat_failures_total`, `logminer_heartbeat_last_success_timestamp_seconds`,
-`logminer_heartbeat_stale_databases` (no heartbeat for three intervals) and `logminer_heartbeat_action_failures_total`. A stream that does not allow
-roll-ups keeps every heartbeat: see the table below.
+`logminer_heartbeat_stale_databases` (no heartbeat for three intervals) and `logminer_heartbeat_action_failures_total` (with a spool that acknowledges
+on its own disk there are no heartbeats, and only the last of these, when the action query is set). A stream that does not allow roll-ups keeps every
+heartbeat: see the table below.
 
 ### Push of log flushes (the doorbell)
 

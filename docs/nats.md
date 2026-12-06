@@ -284,7 +284,12 @@ Nats-Rollup: sub
 - **Kept:** the stream logminer creates allows roll-ups, and heartbeats then carry `Nats-Rollup: sub`: the stream keeps the newest of each subject.
   A stream that does not allow them keeps every heartbeat until its limits. logminer then says so at start, with an estimate (databases x heartbeats a day
   x ~400 bytes) and the fix: `nats stream edit LOGMINER --allow-rollup`. A stream with `deny_purge` cannot allow roll-ups (nats-server 2.15 refuses the
-  two together, and an edit cannot cancel `deny_purge`).
+  two together, and an edit cannot cancel `deny_purge`). A stream that allows roll-ups lets anybody who may publish to it purge a subject with one
+  message (`Nats-Rollup: sub`), a table's too, or the whole stream (`Nats-Rollup: all`; measured on nats-server 2.15.3): only logminer should be allowed
+  to publish to it.
+- **A subject is not an identity here either:** databases whose names become the same token (`tenant.1` and `tenant_1`) share a heartbeat subject, and a
+  roll-up keeps only the newer of their heartbeats, so the one that went silent would not show there. Tell them apart by `source.db` (or `lm-db`);
+  logminer's own `logminer_heartbeat_stale_databases` counts each database.
 - **Not a change:** no `commit_lsn`, no `seq`, no `lm-commit-lsn`, no row. It neither moves a consumer's position nor is compared with it. Consumers ignore
   operations they do not know; `logminer-verify` passes over heartbeats.
 - **As a dead man's switch:** per database, alert when its subject has had no message for a few intervals (by the message's time or `read_at`); per

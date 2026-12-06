@@ -186,9 +186,10 @@ public sealed class ServiceTests : IAsyncLifetime, IDisposable
         await ArrivedAsync(3);
         string Subject(string db) => $"cdc.svc-{_tag}.{db}._heartbeat";
         await UntilHeartbeatsAsync(beats => _databases.All(db => beats.Any(b => b.Subject == Subject(db))), "a heartbeat of every database");
-        // each database's newest heartbeat is behind its newest change
-        await UntilHeartbeatsAsync(beats => _databases.All(db => beats.Single(b => b.Subject == Subject(db)) is var b && b.Body.GetProperty("heartbeat").GetProperty("last_commit_lsn").GetString() is { } last
-            && string.CompareOrdinal(b.Body.GetProperty("source").GetProperty("lsn").GetString(), last) >= 0), "heartbeats after the changes");
+        // each database's newest heartbeat is behind its newest change (a walk of the stream may miss one that a roll-up just replaced: then again)
+        await UntilHeartbeatsAsync(beats => _databases.All(db => beats.LastOrDefault(b => b.Subject == Subject(db)) is { Subject: not null } b
+            && b.Body.GetProperty("heartbeat").GetProperty("last_commit_lsn").GetString() is { } last && string.CompareOrdinal(b.Body.GetProperty("source").GetProperty("lsn").GetString(), last) >= 0),
+            "heartbeats after the changes");
         var metrics = await UntilAsync(port, "/metrics", 200, "heartbeats in /metrics", "logminer_heartbeats_total");
         Assert.True(Metric(metrics, "logminer_heartbeats_total") >= 3, metrics);
         Assert.Equal((0.0, 0.0, 0.0), (Metric(metrics, "logminer_heartbeat_failures_total"), Metric(metrics, "logminer_heartbeat_stale_databases"), Metric(metrics, "logminer_heartbeat_action_failures_total")));
@@ -200,7 +201,7 @@ public sealed class ServiceTests : IAsyncLifetime, IDisposable
         await UntilAsync(port, "/metrics", 200, "the faulted database is stale", "logminer_heartbeat_stale_databases 1\n");
         var total = Metric((await GetAsync(port, "/metrics")).Body, "logminer_heartbeats_total");
         await UntilAsync(port, "/metrics", 200, "the stream is faulted", "logminer_databases_faulted 1\n"); // (a retry may be running at any moment)
-        await Task.Delay(3000);
+        await Task.Delay(5000); // two databases, one heartbeat a second each (plus the 250 ms at which a due one is noticed)
         metrics = (await GetAsync(port, "/metrics")).Body;
         Assert.True(Metric(metrics, "logminer_heartbeats_total") >= total + 4, $"the other two go on: {total} -> {Metric(metrics, "logminer_heartbeats_total")}");
         Assert.Equal(1, Metric(metrics, "logminer_heartbeat_stale_databases"));
@@ -215,12 +216,14 @@ public sealed class ServiceTests : IAsyncLifetime, IDisposable
     {
         if (Nats is null) return;
         foreach (var db in _databases)
-            await TestServer.RetryOnDeadlockAsync(() => TestServer.ExecAsync("""
-                CREATE TABLE dbo.lm_heartbeat (id int NOT NULL PRIMARY KEY, beat datetime2 NULL); INSERT dbo.lm_heartbeat VALUES (1, NULL);
-                EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'lm_heartbeat', @role_name = NULL;
-                IF EXISTS (SELECT 1 FROM msdb.dbo.cdc_jobs WHERE database_id = DB_ID() AND job_type = N'capture') EXEC sys.sp_cdc_drop_job @job_type = N'capture';
-                IF EXISTS (SELECT 1 FROM msdb.dbo.cdc_jobs WHERE database_id = DB_ID() AND job_type = N'cleanup') EXEC sys.sp_cdc_drop_job @job_type = N'cleanup';
-                """, db));
+        {
+            await TestServer.ExecAsync("CREATE TABLE dbo.lm_heartbeat (id int NOT NULL PRIMARY KEY, beat datetime2 NULL); INSERT dbo.lm_heartbeat VALUES (1, NULL);", db);
+            // msdb's job metadata deadlocks when databases are set up concurrently (TestServer): what is retried has to be repeatable
+            await TestServer.RetryOnDeadlockAsync(() => TestServer.ExecAsync(
+                "IF NOT EXISTS (SELECT 1 FROM cdc.change_tables WHERE source_object_id = OBJECT_ID(N'dbo.lm_heartbeat')) EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'lm_heartbeat', @role_name = NULL;", db));
+            await TestServer.RetryOnDeadlockAsync(() => TestServer.ExecAsync("IF EXISTS (SELECT 1 FROM msdb.dbo.cdc_jobs WHERE database_id = DB_ID() AND job_type = N'capture') EXEC sys.sp_cdc_drop_job @job_type = N'capture';", db));
+            await TestServer.RetryOnDeadlockAsync(() => TestServer.ExecAsync("IF EXISTS (SELECT 1 FROM msdb.dbo.cdc_jobs WHERE database_id = DB_ID() AND job_type = N'cleanup') EXEC sys.sp_cdc_drop_job @job_type = N'cleanup';", db));
+        }
         var port = FreePort();
         StartNats();
         StartService(("HealthPort", port.ToString(System.Globalization.CultureInfo.InvariantCulture)), ("Heartbeat__IntervalSeconds", "1"),

@@ -249,9 +249,9 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
                 metrics.Add(new("doorbell_found_by_audit_total", MetricType.Counter, "log writes the audit found before the push", signal.FoundByAudit));
             }
             metrics.Add(new("early_reads_total", MetricType.Counter, "reads repeated because a pushed block was not on disk yet", engine.BellRetries));
-            // the action query runs with spooled acknowledgements, too, when heartbeat messages do not
-            var interval = TimeSpan.FromSeconds(Math.Max(0, settings.Heartbeat.IntervalSeconds));
-            var heartbeats = interval <= TimeSpan.Zero ? null
+            // with spooled acknowledgements there are no heartbeat messages, but the action query runs all the same
+            var actions = settings.Heartbeat.IntervalSeconds > 0 && !string.IsNullOrWhiteSpace(settings.Heartbeat.ActionQuery);
+            var heartbeats = beats <= TimeSpan.Zero && !actions ? null
                 : new HeartbeatStatus(beats, engine.HeartbeatActionRuns, engine.HeartbeatActionFailures, engine.HeartbeatActionError, engine.HeartbeatActionErrorAt);
             return new SourceStatus(streams, metrics, heartbeats);
         }

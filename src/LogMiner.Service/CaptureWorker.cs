@@ -56,10 +56,13 @@ public sealed class CaptureWorker(IOptions<LogMinerSettings> settings, IConfigur
         if (streams.Count > 0) Metric("last_published_timestamp_seconds", "gauge", "when the newest event was acknowledged", (streams.Max(s => s.LastPublishedAt) ?? default).ToUnixTimeMilliseconds() / 1000.0);
         if (status.Heartbeats is { } beats) // only when the source sends them: with heartbeats off, /metrics is what it was
         {
-            Metric("heartbeats_total", "counter", "heartbeats the destination acknowledged since this run began (none of them is an event)", streams.Sum(s => s.HeartbeatsSent));
-            Metric("heartbeat_failures_total", "counter", "heartbeats that failed since this run began (the data is not affected)", streams.Sum(s => s.HeartbeatFailures));
-            Metric("heartbeat_last_success_timestamp_seconds", "gauge", "when the newest heartbeat was acknowledged (0: none yet)", (streams.Max(s => s.LastHeartbeatAt) is { } last ? last.ToUnixTimeMilliseconds() : 0) / 1000.0);
-            Metric("heartbeat_stale_databases", "gauge", "databases without a heartbeat for three intervals: stuck, faulted or not caught up", streams.Count(s => s.HeartbeatStale));
+            if (beats.Interval > TimeSpan.Zero) // (zero: only the action query runs, with spooled acknowledgements)
+            {
+                Metric("heartbeats_total", "counter", "heartbeats the destination acknowledged since this run began (none of them is an event)", streams.Sum(s => s.HeartbeatsSent));
+                Metric("heartbeat_failures_total", "counter", "heartbeats that failed since this run began (the data is not affected)", streams.Sum(s => s.HeartbeatFailures));
+                Metric("heartbeat_last_success_timestamp_seconds", "gauge", "when the newest heartbeat was acknowledged (0: none yet)", (streams.Max(s => s.LastHeartbeatAt) is { } last ? last.ToUnixTimeMilliseconds() : 0) / 1000.0);
+                Metric("heartbeat_stale_databases", "gauge", "databases without a heartbeat for three intervals: stuck, faulted or not caught up", streams.Count(s => s.HeartbeatStale));
+            }
             Metric("heartbeat_action_failures_total", "counter", "runs of the heartbeat action query that failed since this run began", beats.ActionFailures);
         }
         if (sink is not null)

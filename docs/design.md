@@ -305,8 +305,9 @@ That is progress, not completeness: what is inside a recorded gap is not publish
   stuck or faulted then goes silent by itself, which is the alarm. A heartbeat goes out after a read that reached the end of the log on disk, with
   nothing ready or being prepared, not during a `Latest` catch-up and not while that holds for its start point (nothing is promised before it is
   durable), and at most once per interval. The interval is counted from the last try, not the last success, so a destination that refuses heartbeats is
-  not asked at every pump (that differs from Debezium, which retries with the next poll). The engine reads a database whose heartbeat is due even if its
-  log was not written (the sweep comes every 30 s; an incremental read costs 0.09 ms).
+  not asked at every pump. The engine reads a database whose heartbeat is due even if its log was not written (the sweep comes every 30 s; an
+  incremental read costs 0.09 ms). A transaction whose commit had completed before a heartbeat's read began is at or before its LSN (*tested* on the lab,
+  `HeartbeatEngineTests`).
 * **On the database's key, after its data was acknowledged.** No other call of the key is then unacknowledged, so the sink's ordering rule holds, and the
   heartbeat is stored behind every change it speaks of. It is awaited like data; a failure is counted (`logminer_heartbeat_failures_total`) and **never
   faults the stream**: the data before it is acknowledged already. It is never a receipt, never the newest message a new connection is checked against,
@@ -317,7 +318,10 @@ That is progress, not completeness: what is inside a recorded gap is not publish
   the spool refuses them).
 * **JetStream** keeps the newest of each database: heartbeats carry `Nats-Rollup: sub` when the stream allows roll-ups (read at every connect; a
   stream logminer creates allows them), on a subject that can never be a table's (it has another number of parts, or the service does not start: a
-  roll-up purges the rest of its subject). A subject the stream does not capture, or a roll-up it rejects, fails that heartbeat alone (*tested*).
+  roll-up purges the rest of its subject). A subject the stream does not capture, or a roll-up it rejects, fails that heartbeat alone (*tested*). What a
+  stream that allows roll-ups allows everybody who may publish to it (*measured*, nats-server 2.15.3): one message with `Nats-Rollup: sub` purges its
+  subject, a table's too, and one with `Nats-Rollup: all` the whole stream. The audit looks at the newest acknowledged message of each database only, so
+  it notices such a loss only when one of those is among it (`NO LOG IS RELEASED`): nobody but logminer may publish there.
 * **The action query** (`Heartbeat:ActionQuery`, Debezium's `heartbeat.action.query`) runs a statement in every captured database once per interval, on
   a connection of its own, in the database's context with its identity checked as for every other statement there, with a command timeout. Failures
   are counted and logged once a minute at most, never fatal. With a CDC-enabled table it makes quiet databases publish changes, which also keeps their
