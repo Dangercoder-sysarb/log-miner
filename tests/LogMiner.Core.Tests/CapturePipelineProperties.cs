@@ -134,6 +134,18 @@ public class CapturePipelineProperties
         Assert.Equal(1, m.Gaps);
     }
 
+    /// <summary>Found with the model: the same, and somebody else has released the log meanwhile, also beyond the position, and it was truncated. The gap
+    /// that was recorded reached up to the position only, and the stream went on from wherever the log began, so the changes behind the position that
+    /// were gone were missing outside any recorded gap. The gap reaches up to where reading starts again.</summary>
+    [Fact]
+    public void What_somebody_else_released_while_there_was_no_safe_position_is_inside_the_gap()
+    {
+        using var m = new PipelineMachine(useSpool: false, preexistingRows: 0, delayed: true);
+        m.LostBeforeThereIsASafePosition(releasedByOthers: true);
+        m.Settle();
+        Assert.Equal(1, m.Gaps);
+    }
+
     /// <summary>Found by the model: after a restart the log is re-read from the oldest transaction that was open; what was published before is
     /// passed over again, which must not take the position back with it when a checkpoint is written meanwhile.</summary>
     [Theory]
@@ -823,6 +835,8 @@ public class CapturePipelineProperties
         public bool ForgetsLongTransactions { get; set; }
 
         public Lsn LastLsn => _log.Count == 0 ? default : _log[^1].Lsn;
+        /// <summary>log_min_lsn: the record the log begins with (empty: the one it will begin with).</summary>
+        public Lsn Oldest => _log.Count == 0 ? End() : _log[0].Lsn;
         public IReadOnlyList<Lsn> Records => _log.Select(r => r.Lsn).ToList();
         public Lsn LastReplicatedCommitNot(Func<Lsn, bool> excluded) => _replicatedCommits.LastOrDefault(c => !excluded(c.Commit)).Commit;
 
@@ -952,12 +966,13 @@ public class CapturePipelineProperties
                 else
                 {
                     // Nothing was looked at yet (a load's markers were acknowledged before any log was read, say): everything SQL Server still holds is
-                    // published again from its oldest record, and what somebody else may have released of it meanwhile is a gap of unknown extent.
+                    // published again from its oldest record, and what began before that record is a gap of unknown extent.
                     Cover("lost-before-safe");
                     Assert.True(_powerFailures > 0, "a receipt is lost although the destination lost nothing"); // no gap invented
-                    Sync(() => new GapRecorder(this).RecordAsync(new CaptureGap("db", position.Incarnation, default, position.LastCommitLsn, LogContinuity.Unknown,
+                    var oldest = _db.Oldest;
+                    Sync(() => new GapRecorder(this).RecordAsync(new CaptureGap("db", position.Incarnation, default, oldest, LogContinuity.Unknown,
                         "the destination lost what it had acknowledged before there was a position to go back to", DateTimeOffset.UtcNow), true, CancellationToken.None));
-                    position = position with { RestartLsn = default, LastCommitLsn = default, LastBeginLsn = default, Held = false, Settled = false, Receipt = null };
+                    position = position.StartingOver(oldest);
                 }
                 loadAgain = _snapshotCount > 0; // the loads that had ended shortly before are requested again (SnapshotRequests.RequestAgainAsync)
                 _store.Rewinding = true;
@@ -1317,8 +1332,9 @@ public class CapturePipelineProperties
         }
 
         /// <summary>A load of an empty table in an empty log: its markers are acknowledged before anything was read, and changes after them, before the
-        /// first look; then the power fails.</summary>
-        public void LostBeforeThereIsASafePosition()
+        /// first look; then the power fails. <paramref name="releasedByOthers"/>: before that, somebody else released the log, also two changes behind the
+        /// position that were not read yet, and it was truncated.</summary>
+        public void LostBeforeThereIsASafePosition(bool releasedByOthers = false)
         {
             _capture.RequestSnapshot(NewSnapshot($"s{++_snapshotCount}", 3));
             while (PumpOnce()) { }
@@ -1327,6 +1343,13 @@ public class CapturePipelineProperties
             while (PumpOnce()) { }
             Flush();
             Assert.Null(_capture.Durable!.Safe); // the premise
+            if (releasedByOthers)
+            {
+                for (var i = 0; i < 2; i++) _db.CommitNewInsert();
+                _db.ForeignRelease();
+                _db.UntrackedTransaction();
+                _db.Truncate();
+            }
             Assert.True(_remote.LoseTail(12) > 0);
             _powerFailures++;
             _capture = NewCapture();

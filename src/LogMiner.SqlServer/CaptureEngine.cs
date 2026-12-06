@@ -574,11 +574,25 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
         return (start == StartPosition.Auto ? StartPosition.Latest : start, end is null ? default : Lsn.Parse(end));
     }
 
+    /// <summary>The record the database's log begins with now (log_min_lsn): where a read without a position starts.</summary>
+    private static async Task<Lsn> OldestAsync(SqlConnection conn, DatabaseRef database, CancellationToken ct)
+    {
+        await using var cmd = DatabaseIdentity.Held(conn, database, "SELECT log_min_lsn FROM sys.dm_db_log_stats(@dbid);");
+        string? oldest;
+        try { oldest = await cmd.ExecuteScalarAsync(ct) as string; }
+        catch (SqlException ex) when (DatabaseIdentity.IsChanged(ex)) { throw new DatabaseChangedException(database, ex); }
+        return oldest is null ? throw new InvalidOperationException($"{database}: where its log begins is not known (is it offline?)") : Lsn.Parse(oldest);
+    }
+
     /// <summary>
     /// Before anything is sent: does the destination still have what these positions stand for? It may have acknowledged messages it had in memory
     /// only and lost power (with or without this host). Then the stream goes back to its safe position, durably, and publishes from there again.
     /// </summary>
-    private async Task CheckReceiptsAsync(Dictionary<string, Checkpoint> positions, IReadOnlyDictionary<string, string> incarnations, CancellationToken ct)
+    /// <param name="positions">The stored positions of the databases that are taken over, by name; those that go back are replaced.</param>
+    /// <param name="incarnations">Their incarnations now.</param>
+    /// <param name="oldestOf">The record a database's log begins with now (log_min_lsn).</param>
+    /// <param name="ct">Cancels.</param>
+    private async Task CheckReceiptsAsync(Dictionary<string, Checkpoint> positions, IReadOnlyDictionary<string, string> incarnations, Func<string, Task<Lsn>> oldestOf, CancellationToken ct)
     {
         var receipts = positions.Where(p => p.Value.Receipt is not null && incarnations.GetValueOrDefault(p.Key) == p.Value.Incarnation).ToDictionary(p => p.Key, p => p.Value.Receipt!, StringComparer.Ordinal);
         if (receipts.Count == 0) return;
@@ -603,11 +617,14 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
             }
             else
             {
-                _log.LogCritical("{Database}: {Sink} does not have what it acknowledged, and there is no safe position yet; publishing everything again that SQL Server still holds", name, sink.Name);
-                if (options.Gaps is not null) // all of it, unless somebody else released some
-                    await options.Gaps.RecordAsync(new CaptureGap(name, cp.Incarnation, default, cp.LastCommitLsn, LogContinuity.Unknown, $"the destination ({sink.Name}) lost what it had acknowledged before there was a position to go back to", DateTimeOffset.UtcNow),
+                // what began before the record the log begins with now may be gone (released by somebody else, also behind the position): the gap reaches
+                // up to it, and reading starts there, so that a truncation before the first read is noticed, too
+                var oldest = await oldestOf(name);
+                _log.LogCritical("{Database}: {Sink} does not have what it acknowledged, and there is no safe position yet; publishing everything again that SQL Server still holds, from {Oldest}", name, sink.Name, oldest);
+                if (options.Gaps is not null)
+                    await options.Gaps.RecordAsync(new CaptureGap(name, cp.Incarnation, default, oldest, LogContinuity.Unknown, $"the destination ({sink.Name}) lost what it had acknowledged before there was a position to go back to", DateTimeOffset.UtcNow),
                         options.Settings.OnGap == GapPolicy.Resync, ct);
-                positions[name] = cp with { RestartLsn = default, LastCommitLsn = default, LastBeginLsn = default, Held = false, Settled = false, Receipt = null };
+                positions[name] = cp.StartingOver(oldest);
                 back.Add(positions[name]);
             }
         }
@@ -702,7 +719,8 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
         var positions = new Dictionary<string, Checkpoint>(StringComparer.Ordinal);
         foreach (var (id, (name, incarnation, _)) in found)
             if (!_captures.ContainsKey(id) && await checkpoints.LoadAsync(name, ct) is { } position) positions[name] = position;
-        await CheckReceiptsAsync(positions, found.Values.ToDictionary(f => f.Name, f => f.Incarnation, StringComparer.Ordinal), ct);
+        var refs = found.ToDictionary(f => f.Value.Name, f => new DatabaseRef(f.Key, f.Value.Name, f.Value.Incarnation), StringComparer.Ordinal);
+        await CheckReceiptsAsync(positions, found.Values.ToDictionary(f => f.Name, f => f.Incarnation, StringComparer.Ordinal), async name => await OldestAsync(await openAsync(), refs[name], ct), ct);
         foreach (var (id, (name, incarnation, published)) in found)
         {
             if (_captures.ContainsKey(id)) continue;
