@@ -205,12 +205,13 @@ public sealed class DatabaseCapture
     public long SkippedForeignRecords { get; private set; }
     public DateTime? LastCommitTime { get; private set; }
     public DateTimeOffset LastPublishedAt { get; private set; }
-    private PublishedBatch? _published; // one reference: read from other threads at any time
+    // the newest acknowledged batch's lag and when (UTC ticks), read from other threads: two numbers, nothing allocated on the way of a batch (a reading may
+    // pair one batch's lag with the next one's time, which a metric does not mind)
+    private long _publishLagTicks = -1, _publishedAtTicks;
     /// <summary>How long after its newest commit the newest acknowledged batch of changes was acknowledged (never below zero; null: none yet).</summary>
-    public TimeSpan? PublishLag => _published?.Lag;
+    public TimeSpan? PublishLag => Volatile.Read(ref _publishLagTicks) is var ticks and >= 0 ? TimeSpan.FromTicks(ticks) : null;
     /// <summary>When that batch was acknowledged.</summary>
-    public DateTimeOffset? PublishLagAt => _published?.At;
-    private sealed record PublishedBatch(TimeSpan Lag, DateTimeOffset At);
+    public DateTimeOffset? PublishLagAt => Volatile.Read(ref _publishLagTicks) < 0 ? null : new DateTimeOffset(Volatile.Read(ref _publishedAtTicks), TimeSpan.Zero);
     /// <summary>When this capture began (a database that has not sent a heartbeat for a while since is stale).</summary>
     public DateTimeOffset Started { get; } = DateTimeOffset.UtcNow;
     /// <summary>Heartbeats the destination acknowledged (none of them is an event).</summary>
@@ -942,8 +943,10 @@ public sealed class DatabaseCapture
             {
                 // the server's clock against this host's: below zero is a clock that runs behind, not a change acknowledged before it was made
                 var lag = LastPublishedAt - new DateTimeOffset(committed);
-                _published = new PublishedBatch(lag < TimeSpan.Zero ? TimeSpan.Zero : lag, LastPublishedAt);
-                settings.OnPublished?.Invoke(_published.Lag);
+                if (lag < TimeSpan.Zero) lag = TimeSpan.Zero;
+                Volatile.Write(ref _publishedAtTicks, LastPublishedAt.UtcTicks);
+                Volatile.Write(ref _publishLagTicks, lag.Ticks);
+                settings.OnPublished?.Invoke(lag);
             }
         }
         TransactionsPublished += batch.Count(r => r.Events.Count > 0);
