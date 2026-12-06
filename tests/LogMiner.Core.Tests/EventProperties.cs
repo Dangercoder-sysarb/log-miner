@@ -220,6 +220,26 @@ public class EventProperties
         Assert.All(message.Destination, c => Assert.True(char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.'));
     }
 
+    /// <summary>Where a database's changes go, as a pattern (<see cref="EventEncoder.DestinationsOf"/>, for <see cref="ISink.NewestChangesAsync"/>): every change
+    /// of the database matches it part by part, each part is a whole wildcard or has none (a NATS filter), and its heartbeats, whose subject has another
+    /// number of parts, never match it.</summary>
+    [HegelTest(TestCases = 2000)]
+    public void A_databases_changes_match_where_its_changes_go(TestCase tc)
+    {
+        var parts = tc.Draw(Generators.Lists(Generators.SampledFrom(new[] { "cdc", "{server}", "{db}", "{schema}", "{table}", "{op}", "a-{db}_b", "{schema}_{table}" })).MinSize(1).MaxSize(6), "parts");
+        var template = string.Join('.', parts);
+        if (EventEncoder.TemplateProblem(template) is not null) return;
+        var (server, db) = (tc.Draw(Names, "server"), tc.Draw(Names, "db"));
+        var encoder = new EventEncoder(new EncoderOptions { ServerName = server, DestinationTemplate = template, HeartbeatDestinationTemplate = parts.Count == 3 ? "hb.{server}.{db}.x" : "hb.{server}.{db}" });
+        var pattern = encoder.DestinationsOf(db).Split('.');
+        Assert.All(pattern, p => Assert.True(p == "*" || !p.Contains('*', StringComparison.Ordinal), p));
+        bool Matches(string subject) => subject.Split('.') is var s && s.Length == pattern.Length && s.Zip(pattern).All(x => x.Second == "*" || x.First == x.Second);
+        var op = tc.Draw(Generators.SampledFrom(new[] { ChangeOp.Create, ChangeOp.Update, ChangeOp.Delete, ChangeOp.Read }), "op");
+        var change = encoder.Encode(new ChangeEvent { Table = Table(db, tc.Draw(Names, "schema"), tc.Draw(Names, "table")), Op = op, Lsn = new Lsn(1, 1, 1), CommitLsn = new Lsn(1, 1, 1), Sequence = 0 });
+        Assert.True(Matches(change.Destination), $"{change.Destination} does not match {string.Join('.', pattern)}");
+        Assert.False(Matches(encoder.EncodeHeartbeat(db, "inc", new Lsn(1, 1, 1), DateTimeOffset.UnixEpoch, default, TimeSpan.FromSeconds(1), 1).Destination));
+    }
+
     /// <summary>An event that is too large for the destination must not stop its database: its largest values are marked, the key never is,
     /// and everything else stays what it is.</summary>
     [HegelTest(TestCases = 500)]

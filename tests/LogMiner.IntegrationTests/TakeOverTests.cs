@@ -14,8 +14,9 @@ public sealed class TakeOverTests
     private const string Ddl = "CREATE TABLE dbo.t (id int NOT NULL PRIMARY KEY, v int NULL);";
 
     /// <summary>A destination that does not have what it acknowledged of any database. Before it says so the first time, something is done to the
-    /// server (it is asked after the databases were listed, before where their logs begin is read).</summary>
-    private sealed class LosingSink(Func<Task> beforeFirstAnswer) : ISink
+    /// server (it is asked after the databases were listed, before where their logs begin is read). Asked what it holds of a stream, it answers with what
+    /// it holds (its memory sink's: nothing of a database it has not been sent anything of since).</summary>
+    private sealed class LosingSink(Func<Task> beforeFirstAnswer, bool tells = true) : ISink
     {
         private readonly MemorySink _inner = new();
         private int _asked;
@@ -29,6 +30,9 @@ public sealed class TakeOverTests
             if (Interlocked.Increment(ref _asked) == 1) await beforeFirstAnswer();
             return receipts.ToDictionary(r => r.Key, _ => ReceiptState.Lost, StringComparer.Ordinal);
         }
+        // tells: false, as a sink without the member (ISink's default: it cannot tell)
+        public ValueTask<IReadOnlyDictionary<string, StreamHolding>> NewestChangesAsync(IReadOnlyDictionary<string, StreamQuery> streams, CancellationToken ct) =>
+            tells ? _inner.NewestChangesAsync(streams, ct) : ValueTask.FromResult<IReadOnlyDictionary<string, StreamHolding>>(new Dictionary<string, StreamHolding>());
         public ValueTask DisposeAsync() => _inner.DisposeAsync();
     }
 
@@ -75,8 +79,9 @@ public sealed class TakeOverTests
             var gaps = new Gaps();
             var sink = new LosingSink(() => TestServer.ExecAsync($"ALTER DATABASE [{b}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;"));
             var engine = Engine(a, b, sink, store, gaps);
-            // the gaps of the take-over (reading from where the log begins also finds the table captured from some point on: a gap of its own)
-            List<CaptureGap> Lost() => gaps.Recorded.Where(g => g.Reason.Contains("lost what it had acknowledged", StringComparison.Ordinal)).ToList();
+            // the gaps of the take-over (reading from where the log begins also finds the table captured from some point on: a gap of its own); it holds
+            // nothing of either: "lost every change of the stream that it had acknowledged"
+            List<CaptureGap> Lost() => gaps.Recorded.Where(g => g.Reason.StartsWith("the destination (losing) lost", StringComparison.Ordinal)).ToList();
             await engine.StartAsync(CancellationToken.None);
             try
             {
@@ -104,5 +109,44 @@ public sealed class TakeOverTests
             await TestServer.DropDatabaseAsync(a);
             await TestServer.DropDatabaseAsync(b);
         }
+    }
+    /// <summary>
+    /// The destination lost what it acknowledged of a database that has a safe position, and cannot tell how much (a sink without NewestChangesAsync): the
+    /// engine goes back to the safe position and records a gap of unknown extent, since what it lost before the safe position, if anything, is not
+    /// published again. Every gap recorded is counted in the process's totals (what logminer_gaps_total and the health line read), this one too. Written
+    /// when the reconciliation (which added this gap) and the metrics (whose review found that gaps the engine records itself were not counted) were
+    /// merged.
+    /// </summary>
+    [Fact]
+    public async Task A_destination_that_cannot_tell_how_much_it_lost_is_a_gap_counted_in_the_totals()
+    {
+        var a = await TestServer.CreateDatabaseAsync(Ddl, "t");
+        try
+        {
+            var first = Engine(a, a, new MemorySink(), new MemoryCheckpointStore());
+            await first.StartAsync(CancellationToken.None);
+            var incarnation = first.Captures.Single().Incarnation;
+            await first.DisposeAsync();
+
+            // a position with a receipt and a safe position (where the stream began: nothing acknowledged before it), lost
+            var store = new MemoryCheckpointStore();
+            await store.SaveAsync([new Checkpoint(a, incarnation, default, default, default, DateTimeOffset.UtcNow, Receipt: "lost|1", Safe: new SafePosition(default, default, default, false))],
+                CancellationToken.None);
+            var gaps = new Gaps();
+            var engine = Engine(a, a, new LosingSink(() => Task.CompletedTask, tells: false), store, gaps);
+            await engine.StartAsync(CancellationToken.None);
+            try
+            {
+                var gap = Assert.Single(gaps.Recorded, g => g.Reason.StartsWith("the destination (losing) lost", StringComparison.Ordinal));
+                Assert.Equal(LogContinuity.Unknown, gap.Continuity);
+                Assert.Contains("cannot tell how much it lost", gap.Reason, StringComparison.Ordinal);
+                // and every other gap recorded meanwhile (reading from where the log begins finds the table captured from some point on), each counted once
+                var sw = Stopwatch.StartNew();
+                while (engine.Totals.Gaps != gaps.Recorded.Count && sw.Elapsed < TimeSpan.FromSeconds(15)) await Task.Delay(100);
+                Assert.Equal(gaps.Recorded.Count, engine.Totals.Gaps);
+            }
+            finally { await engine.DisposeAsync(); }
+        }
+        finally { await TestServer.DropDatabaseAsync(a); }
     }
 }

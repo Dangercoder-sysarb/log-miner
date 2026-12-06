@@ -93,6 +93,51 @@ public sealed class NatsLoginTests : IDisposable
         catch (Exception ex) when (ex is not Xunit.Sdk.XunitException) { return false; }
     }
 
+    /// <summary>
+    /// The service's permissions of docs/kubernetes.md are enough to tell what the stream holds of a database whose newest message is a load's (the stream is
+    /// read back through a consumer); without the consumer's permissions (the list before) it is no answer, soon, which keeps that database from starting
+    /// and says why: not a start that does not return. Found by a review (the look-back waited for ever on a consumer it was not allowed to create:
+    /// measured, more than 5 minutes, the server logging a permissions violation every 10 s).
+    /// </summary>
+    [Fact]
+    public async Task The_service_s_permissions_are_enough_to_read_the_stream_back_past_a_load()
+    {
+        if (Nats is null) return;
+        await ServeAsync("""
+            authorization { users: [
+                { user: "lm", password: "pw", permissions: { publish: { allow: [ "cdc.>", "$JS.API.STREAM.INFO.LOGIN", "$JS.API.STREAM.CREATE.LOGIN", "$JS.API.STREAM.MSG.GET.LOGIN",
+                    "$JS.API.CONSUMER.CREATE.LOGIN.>", "$JS.API.CONSUMER.MSG.NEXT.LOGIN.>", "$JS.API.CONSUMER.DELETE.LOGIN.>" ] }, subscribe: { allow: [ "_INBOX.>" ] } } }
+                { user: "before", password: "pw", permissions: { publish: { allow: [ "cdc.>", "$JS.API.STREAM.INFO.LOGIN", "$JS.API.STREAM.CREATE.LOGIN", "$JS.API.STREAM.MSG.GET.LOGIN" ] },
+                    subscribe: { allow: [ "_INBOX.>" ] } } }
+            ] }
+            """);
+        JetStreamSink Sink(string user) => new(new JetStreamSinkOptions
+        {
+            Connection = NatsConnectionOptions.Read(k => k switch { "Url" => $"nats://127.0.0.1:{_port}", "User" => user, "Password" => "pw", _ => null }), StreamName = "LOGIN",
+            AckTimeout = TimeSpan.FromSeconds(3),
+        });
+        static LogMiner.Sinks.SinkMessage Message(string id, string op) => new()
+        {
+            Database = "a", Stream = op == "c" ? "a#1" : null, Position = op == "c" ? LogMiner.Sinks.StreamPosition.FromBytes(System.Text.Encoding.UTF8.GetBytes(id)) : null,
+            Destination = "cdc.s.a.dbo.t", Key = "a", MessageId = "a:1:" + id, Payload = System.Text.Encoding.UTF8.GetBytes(id),
+            Headers = [new("lm-db", "a"), new("lm-table", "dbo.t"), new("lm-op", op)],
+        };
+        var ask = new Dictionary<string, LogMiner.Sinks.StreamQuery> { ["a"] = new(new LogMiner.Sinks.EventEncoder(new LogMiner.Sinks.EncoderOptions { ServerName = "s" }).DestinationsOf("a"), "a#1", "a:1:") };
+        await using (var service = Sink("lm"))
+        {
+            await service.StartAsync(CancellationToken.None);
+            await (await service.SendAsync([Message("c1", "c"), Message("begin", "l"), Message("r1", "r"), Message("end", "l")], CancellationToken.None)).WaitAsync(TimeSpan.FromSeconds(20));
+            var held = (await service.NewestChangesAsync(ask, CancellationToken.None))["a"];
+            Assert.True(held is { Failure: null, Newest.MessageId: "a:1:c1" }, $"{held}");
+        }
+        await using var before = Sink("before");
+        await before.StartAsync(CancellationToken.None);
+        var sw = Stopwatch.StartNew();
+        var refused = (await before.NewestChangesAsync(ask, CancellationToken.None))["a"];
+        Assert.True(refused is { Failure: not null, Newest: null } && sw.Elapsed < TimeSpan.FromSeconds(70), $"{refused} after {sw.Elapsed.TotalSeconds:0.0} s");
+        Assert.Contains("CONSUMER.CREATE", refused.Failure, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task Token()
     {

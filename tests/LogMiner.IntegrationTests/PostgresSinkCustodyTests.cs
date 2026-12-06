@@ -633,7 +633,7 @@ public sealed class PostgresSinkCustodyTests(ITestOutputHelper output) : IAsyncL
             await ExecAsync($"""
                 GRANT USAGE ON SCHEMA {_schema} TO {role};
                 GRANT SELECT, INSERT ON {_schema}.events, {_schema}.destination TO {role};
-                GRANT SELECT, INSERT, UPDATE ON {_schema}.receipts, {_schema}.heartbeats TO {role};
+                GRANT SELECT, INSERT, UPDATE ON {_schema}.receipts, {_schema}.heartbeats, {_schema}.streams TO {role};
                 GRANT SELECT ON SEQUENCE {_schema}.events_seq_seq TO {role};
                 """);
         }

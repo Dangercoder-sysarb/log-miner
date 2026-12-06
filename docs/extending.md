@@ -55,10 +55,32 @@ Implement `ISink` (in `LogMiner.Core/Sinks`) and an `ISinkProvider`. What the pi
 - **Receipts, audit, verify** (optional, and what makes a destination's loss visible). `ReceiptOf(stream)` is a token for the newest message the
   destination acknowledged of a stream; it is saved with the stream's position. At every start the source shows the destination its receipts
   (`VerifyAsync`): one it no longer has means it lost what it acknowledged, and the stream goes back to its safe position, which SQL Server still
-  holds, and publishes it again; another destination is a recorded gap. Before the source lets go of its log for good, it asks `AuditAsync` whether
-  the destination still holds what it acknowledged; while it does not, the log of those streams is not released (`THE LOG OF <n> DATABASE(S) IS NOT
-  RELEASED`). A sink without them is
-  trusted. `JetStreamSink` has all three (stream, its creation time, sequence and message id).
+  holds (further, when the destination's newest change says that it lost more: below), and publishes it again; another destination is a recorded gap.
+  Before the source lets go of its log for good, it asks `AuditAsync` whether the destination still holds what it acknowledged; while it does not, the
+  log of those streams is not released (`THE LOG OF <n> DATABASE(S) IS NOT RELEASED`). A sink without them is trusted. `JetStreamSink` has all three
+  (stream, its creation time, sequence and message id).
+- **What it holds of a stream** (optional: `NewestChangesAsync`). For given streams, each with a `StreamQuery` (where its changes go, as a pattern
+  with the parts that vary as `*`; the stream's identity as its changes carry it, `SinkMessage.Stream`; what the ids of its messages begin with; and
+  the receipt stored with its position), a `StreamHolding`: the newest *change* of that identity the destination holds, as it holds it (message id,
+  headers, payload, and the position if it keeps one; never a heartbeat, never a row or marker of a load), and `Later`, a message of the same
+  database but another identity that it stored after everything of this one (the source made a new identity of the database from a durable
+  position; a state from before that came back). Left out: it cannot tell (the default, and the answer when it would be ambiguous). `Failure`: it
+  cannot be asked now (slow, a permission missing); the source does not start the stream until it can be. **Newest** is the newest change of the
+  identity it holds (the highest position): a destination that stores messages in the order they were sent and drops one it already holds has it last
+  (JetStream only inside its duplicate window: a change sent again after that is stored again, after newer ones, and the comparison of a start sees
+  the older one, design.md); what it holds after it went back must be a prefix of what it had stored (a tail lost, nothing in the middle);
+  with more than one key per database (`PartitionKey` `Table` or `RowKey`) a destination with a lane per key may store a later commit before an earlier
+  one, and the source records a gap when such a destination went back further than the safe position. Before anything is sent, the source compares the
+  answer with its own history: a source that went back without saying so (a whole-server restore, design.md) and a destination that went back further
+  than the safe position are found that way. Without it a whole-server restore is noticed only from the log (a position beyond its end, or not of it),
+  each start logs every database it could not compare, and a destination that lost what it acknowledged is taken back to the safe position with a gap.
+  `JetStreamSink` reads the newest message on the database's subjects (one request), and further back past loads and other identities through a
+  consumer; `PostgresSink` keeps the newest change of each stream in `streams`, with its row.
+  A sink that wraps another (a spool, a recorder, a test double around a real sink) forwards it: the interface has a default, so the build does not
+  notice one that does not, and the wrapped destination would then say nothing (`SpoolSink` forwards it and adds what an earlier run with
+  `AckOn=Spooled` left on its disk). A sink that cannot answer keeps the default: `FileSink`, and `CollectingSink` of `tests/LogMiner.TestPlugins`,
+  which shows that a sink with only the required members works (its databases are logged as not compared, and counted in
+  `logminer_databases_not_compared`).
 - **Heartbeats.** A message of kind `Heartbeat` says a stream is alive and carries no data. It comes alone in its call, on a key of its own that no
   change has (SQL Server's: `<db>/_heartbeat`); the source does not wait for its acknowledgement before it sends changes again, and keeps at most
   one heartbeat of a stream unacknowledged. Let it fail alone: one that is refused or gets no answer must never fail or hold up a change
@@ -114,8 +136,8 @@ Implement `ISource` and an `ISourceProvider` (both in `LogMiner.Abstractions`). 
   `/metrics` and the health line call streams databases, for every source.
 
 What it can take from the repository: the sinks and the spool, the host (runs, retries, probes, metrics, the health line), `StreamPosition`, and
-`ISink`'s receipts and audit for its own checks. The capture state machine (`DatabaseCapture`), `Checkpoint` and `CheckpointCoordinator`, the
-JSON envelope (`ChangeEventJson`, `EventEncoder`) and the consumer contract in [nats.md](nats.md) are SQL Server's: an LSN triple with a
+`ISink`'s receipts, audit and newest changes for its own checks. The capture state machine (`DatabaseCapture`), `Checkpoint` and
+`CheckpointCoordinator`, the JSON envelope (`ChangeEventJson`, `EventEncoder`) and the consumer contract in [nats.md](nats.md) are SQL Server's: an LSN triple with a
 held-back bookmark, `sp_repldone`, and `commit_lsn` in every message. Another source writes its own, documents what a consumer gets, and keeps its
 message ids deterministic.
 
@@ -144,6 +166,6 @@ and in `src/LogMiner.Service/LogMiner.Service.csproj` a `<ProjectReference>` to 
   times and counts that move.
 - *Tested*: a real sink of its own project, the Postgres sink, plugged in by one line in `Program.cs` and a project reference, nothing else in the
   service, `LogMiner.Core` or `LogMiner.SqlServer` changed: the real service delivers to it (`PostgresServiceTests`) and the engine's receipts and audit
-  work through it ([postgres.md](postgres.md)).
+  work through it ([postgres.md](postgres.md)); so does what it holds of a stream (`NewestChangesAsync`, added later to the sink and to `ISink`).
 - *Not done*: there is no second real source. The seam is exercised by a synthetic one, so what a real one needs beyond it (its own envelope, its
   own checkpoint and release) is not proven here.

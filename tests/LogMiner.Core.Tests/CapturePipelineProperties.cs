@@ -3,6 +3,7 @@ using System.Text.Json;
 using Hegel;
 using Hegel.Xunit;
 using LogMiner.Capture;
+using LogMiner.Events;
 using LogMiner.Log;
 using LogMiner.Pipeline;
 using LogMiner.Schema;
@@ -52,6 +53,7 @@ public class CapturePipelineProperties
             "settled-in-block", "refused-in-block", "load-arrived-whole",
             "heartbeat", "heartbeat(spool)", "heartbeats-fail", "heartbeat-failed, stream on", "latest-silent-catch-up", "pump-while-a-heartbeat-is-unanswered",
             "spool-spooled-to-delivered", "spool-delivered-to-spooled",
+            "compared-on-restart", "destination-lost-before-safe", "rewound-beyond-safe",
         ];
         var report = string.Join(" | ", Coverage.OrderBy(k => k.Key).Select(k => $"{k.Key}={k.Value}"));
         File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "model-coverage.txt"), report.Replace(" | ", "\n", StringComparison.Ordinal));
@@ -89,6 +91,195 @@ public class CapturePipelineProperties
         m.SwitchToDeliveredWithABacklog();
         m.Settle();
         m.Heartbeats_say_the_truth(null!);
+    }
+
+    /// <summary>
+    /// The server goes back without a new incarnation (a whole-server restore): <see cref="RestoreMachine"/>. Every change of the database's history is
+    /// delivered, no message id stands for two changes, and nothing is handed to the destination under an identity that is not the durable position's: a new
+    /// generation is saved before anything is published under it, and nothing is published under the old one after that.
+    /// </summary>
+    [HegelTest(TestCases = 80)]
+    public void A_server_that_went_back_goes_on_as_a_new_stream_only_once_that_is_durable(TestCase tc)
+    {
+        using var m = new RestoreMachine(tc.Draw(Generators.Integers().Min(2).Max(40), "maxRowsPerRead"), tc.Draw(Generators.Integers().Min(1).Max(8), "maxBatchEvents"));
+        Stateful.Run(m, tc, new StatefulOptions { StepCount = 60 });
+        m.Settle();
+    }
+
+    /// <summary>A state restored from before a generation was made (the state database went back with the server) counts the same generations again: what
+    /// it makes from the same stored identity is another identity every time, so the ids of a history published under the first are never those of the
+    /// next. (The model uses a backup once; a fixed suffix survived it as a mutant.)</summary>
+    [Fact]
+    public void A_server_that_went_back_twice_from_the_same_state_comes_to_another_identity()
+    {
+        var once = Incarnations.Next("inc1");
+        var again = Incarnations.Next("inc1");
+        Assert.Equal((2, 2), (Incarnations.Generation(once), Incarnations.Generation(again)));
+        Assert.True(Incarnations.SameDatabase(once, again) && Incarnations.SameDatabase(once, "inc1"));
+        Assert.NotEqual(ChangeEvent.IncarnationId(once), ChangeEvent.IncarnationId(again));
+        Assert.Equal(3, Incarnations.Generation(Incarnations.Next(once)));
+    }
+
+    /// <summary>The cases of <see cref="A_server_that_went_back_goes_on_as_a_new_stream_only_once_that_is_durable"/> one by one: three changes saved, a copy of
+    /// the disks, four more published and saved, the server back from the copy. Noticed once, every change delivered.</summary>
+    [Theory]
+    [InlineData(true, false, 0)]  // the positions went back with the server: the destination's newest change is beyond the end of the log
+    [InlineData(true, false, 6)]  // and the applications wrote before the miner started: another commit at that position (or none)
+    [InlineData(false, false, 0)] // the positions did not go back: beyond the end of the log
+    [InlineData(false, false, 6)]
+    [InlineData(true, true, 0)]   // the capture outlived the restore: its next read is refused, the run ends
+    [InlineData(false, true, 0)]
+    public void A_whole_server_restore_is_noticed_once(bool stateBack, bool captureOutlives, int writesBeforeTheStart)
+    {
+        using var m = new RestoreMachine(40, 8);
+        m.RestoredAfterPublishing(stateBack, captureOutlives, writesBeforeTheStart);
+        m.Settle();
+        Assert.Equal(1, m.WentBack);
+    }
+
+    /// <summary>The same copy of the disks restored twice (a restore that is done again, Instant Recovery and then the restore itself), with the positions
+    /// on it: the second time the state is from before the generation the first one made, and the destination's newest change of the database is of that
+    /// generation. Found by a review (before, only the newest change of the database was asked for, and one of another identity said nothing: the
+    /// second restore was not noticed, and the changes written after it took the ids of what the first lost history had published).</summary>
+    [Theory]
+    [InlineData(0, 6)]
+    [InlineData(2, 6)]
+    [InlineData(2, 0)]
+    public void A_server_restored_twice_from_the_same_copy_is_noticed_both_times(int publishedBetween, int writesAfter)
+    {
+        using var m = new RestoreMachine(40, 8);
+        m.RestoredTwiceFromTheSameCopy(publishedBetween, writesAfter);
+        m.Settle();
+        m.No_message_id_stands_for_two_changes(null!);
+        Assert.Equal(2, m.WentBack);
+    }
+
+    /// <summary>The positions are kept elsewhere (they do not go back), and the last transaction acknowledged before the restore published nothing (it
+    /// changed the captured table and undid that): the destination's newest change is older than the position. The applications write past the
+    /// position before the miner starts. With the same work again (a job run again) the position is a commit of the new log that began where it began:
+    /// only the destination's newest change, compared with the log below the position, shows the restore. Found by a review (before, a newest change older
+    /// than the position was not compared: the restore was not noticed, and the changes written after it at or below the position were passed over).</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_position_kept_elsewhere_after_a_transaction_that_published_nothing_is_compared(bool sameWorkAgain)
+    {
+        using var m = new RestoreMachine(40, 8);
+        m.RestoredWithThePositionAfterATransactionThatPublishedNothing(writes: 6, sameWorkAgain);
+        m.Settle();
+        m.No_message_id_stands_for_two_changes(null!);
+        Assert.Equal(1, m.WentBack);
+    }
+
+    /// <summary>The positions are kept elsewhere, the bookmark was released (the log it held grew too large), and the log was read on beyond the copy
+    /// with nothing captured in it: the restart position is beyond the copy, the last acknowledged commit before it. The applications write captured
+    /// changes past the restart position before the miner starts. Found by a review (before, reading went on at the restart position, and what was
+    /// written after the restore below it was never read).</summary>
+    [Fact]
+    public void A_position_kept_elsewhere_whose_bookmark_was_released_is_compared()
+    {
+        using var m = new RestoreMachine(40, 8);
+        m.RestoredWithAReleasedBookmarkAndTheRestartPositionBeyondTheCopy(writes: 10);
+        m.Settle();
+        m.No_message_id_stands_for_two_changes(null!);
+        Assert.Equal(1, m.WentBack);
+    }
+
+    /// <summary>
+    /// A copy of the disks while three changes are stored but not acknowledged; three more stored with a resend of the first three (the acknowledgement lost
+    /// again), and a resend that stopped after the first three: the destination stored an older change last (it keeps what it already holds). The server
+    /// back from the copy, the positions not; one write before the miner starts, at the position of the first change the restore took. Found with the
+    /// model's random rules (core3: ReproduceFailure "AXiclU5BCgAhCHRqD4vLvqDP9J3+/4EiLVAKSsHRcZQp1ILRShJ4BTIAXTygnpNgHfeKbzRRgCxYcfTX+3fB/MHpmXURli4Y1wQ88TsrQ6bCCp3ZAuw="):
+    /// the destination's last stored change was in the restored log, so nothing was compared beyond it, and the write was never delivered (its id was the
+    /// lost change's).
+    /// </summary>
+    [Fact]
+    public void An_older_change_stored_last_does_not_hide_newer_ones_from_the_comparison()
+    {
+        using var m = new RestoreMachine(40, 8);
+        m.RestoredWhileAnOlderResendWasStoredLast();
+        m.Settle();
+        m.No_message_id_stands_for_two_changes(null!);
+        Assert.Equal(1, m.WentBack);
+    }
+
+    /// <summary>The restore model reaches what it is about: each way of going back, each way of noticing it, and restarts that notice nothing.</summary>
+    [Fact]
+    public void Restore_model_reaches_the_interesting_scenarios()
+    {
+        Coverage.Clear();
+        Property.Test(tc => A_server_that_went_back_goes_on_as_a_new_stream_only_once_that_is_durable(tc), new Settings { TestCases = 240 });
+        string[] required =
+        [
+            "restore", "restore(state goes back)", "restore(state stays)", "restore(capture outlives it)", "restore(writes before the start)",
+            "went-back(position gone)", "went-back(log ends before the destination's change)",
+            "went-back(another commit at the destination's position)", "restart-noticed-nothing",
+        ];
+        var report = string.Join(" | ", Coverage.OrderBy(k => k.Key).Select(k => $"{k.Key}={k.Value}"));
+        var missing = required.Where(r => !Coverage.ContainsKey(r)).ToList();
+        Assert.True(missing.Count == 0, $"never reached: {string.Join(", ", missing)}; coverage: {report}");
+    }
+
+    /// <summary>The destination is restored from a backup older than the safe position, and the log still has what it lost: published again, no gap.</summary>
+    [Fact]
+    public void What_a_destination_restored_from_an_older_backup_lost_is_published_again()
+    {
+        using var m = new PipelineMachine(useSpool: false, preexistingRows: 0, maxRows: 40, delayed: true);
+        m.LostMoreThanTheSafeWindow(truncated: false);
+        m.Settle();
+        Assert.Equal(0, m.Gaps);
+    }
+
+    /// <summary>The same, and the log was released behind the safe position and backed up meanwhile: what the destination lost and the log no longer has
+    /// is inside a recorded gap (Unknown, with a load); the rest is published again.</summary>
+    [Fact]
+    public void What_a_destination_restored_from_an_older_backup_lost_is_inside_a_gap_when_the_log_is_gone()
+    {
+        using var m = new PipelineMachine(useSpool: false, preexistingRows: 0, maxRows: 40, delayed: true);
+        m.LostMoreThanTheSafeWindow(truncated: true);
+        m.Settle();
+        Assert.Equal(1, m.Gaps);
+    }
+
+    /// <summary>The destination is restored from a backup older than the safe position, and before anything new was acknowledged from an older one still
+    /// (found with the model: the position written back after the first had no receipt, so the second was not noticed, and what it lost was not published
+    /// again): the position keeps the receipt of the newest change the destination still had, and the second is noticed, too.</summary>
+    [Fact]
+    public void A_destination_restored_twice_before_anything_new_was_acknowledged_loses_nothing()
+    {
+        using var m = new PipelineMachine(useSpool: false, preexistingRows: 0, maxRows: 40, delayed: true);
+        m.LostMoreThanTheSafeWindowTwice();
+        m.Settle();
+        Assert.Equal(0, m.Gaps);
+    }
+
+    /// <summary>The control of the comparison with the destination's newest change after a lost receipt: an ordinary power failure of the destination,
+    /// which takes only what it had not synced (all of it after the safe position), with a log backup meanwhile. Its newest change is then after the safe
+    /// position (back to the safe position, as before), or in the safe position's own transaction (back to that transaction's beginning, whose log SQL
+    /// Server keeps): everything is published again, and no gap is recorded.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_power_failure_of_the_destination_after_the_safe_position_is_no_gap(bool safeAtTheNewestChange)
+    {
+        using var m = new PipelineMachine(useSpool: false, preexistingRows: 0, maxRows: 40, delayed: true);
+        m.PowerFailureAfterTheSafePosition(nothingLast: false, safeAtTheNewestChange);
+        m.Settle();
+        Assert.True(m.Gaps == 0, m.DescribeGaps());
+    }
+
+    /// <summary>The same, but the safe position is a transaction that published nothing (it changed the captured table and undid it before it
+    /// committed), after the newest change that was published: the destination's newest change is older than the safe position although it lost nothing
+    /// before it, which nothing tells from a destination restored from an older backup. The stream goes back to that change, and since the log behind the
+    /// safe position was released and backed up, what it no longer has is a gap (Unknown, with a load): nothing is lost, and nothing was missing either.
+    /// A false alarm, the price of noticing what an older backup took (design.md, section 3).</summary>
+    [Fact]
+    public void A_power_failure_of_the_destination_after_a_safe_position_that_published_nothing_is_a_gap_that_was_none()
+    {
+        using var m = new PipelineMachine(useSpool: false, preexistingRows: 0, maxRows: 40, delayed: true);
+        m.PowerFailureAfterTheSafePosition(nothingLast: true);
+        m.Settle();
+        Assert.True(m.Gaps == 1 && m.DescribeGaps().Contains("Continuity = Unknown", StringComparison.Ordinal), m.DescribeGaps());
     }
 
     [Fact]
@@ -444,7 +635,7 @@ public class CapturePipelineProperties
     }
 
     /// <summary>A single-table database whose log the pipeline mines.</summary>
-    private sealed class SimulatedLog : ILogSource, ILogReleaser, ISnapshotSource
+    private sealed class SimulatedLog : ILogSource, ILogReleaser, ISnapshotSource, ILogHistory
     {
         public const long UntrackedAu = 999;
         private sealed record Op(LogOperation Kind, long Au, int Id, int? Before, int? After, Lsn Previous, bool Hidden = false, Action? UndoDdl = null);
@@ -459,6 +650,14 @@ public class CapturePipelineProperties
             /// <summary>Replicated records written so far (even if later rolled back to a savepoint): with any, replication holds its log.</summary>
             public int Replicated;
             public bool HadTracked => Replicated > 0;
+
+            public Txn Copy()
+            {
+                var copy = new Txn { Xid = Xid, Begin = Begin, Last = Last, Replicated = Replicated };
+                copy.Ops.AddRange(Ops);
+                foreach (var s in Savepoints.Reverse()) copy.Savepoints.Push(s);
+                return copy;
+            }
         }
 
         private readonly List<LogRecord> _log = [];
@@ -655,6 +854,16 @@ public class CapturePipelineProperties
             Commit(t);
         }
 
+        /// <summary>A transaction that changes the captured table and undoes it before it commits (a rollback to a savepoint): replicated, and it
+        /// publishes nothing.</summary>
+        public void CommitWithoutAChange()
+        {
+            var t = BeginTxn();
+            Insert(t, untracked: false);
+            Undo(t, 0);
+            Commit(t);
+        }
+
         private Txn BeginTxn()
         {
             var begin = Next();
@@ -756,7 +965,7 @@ public class CapturePipelineProperties
             var tracked = t.Ops.Where(o => o.Au != UntrackedAu && !o.Hidden).ToList();
             var lsn = Next();
             Append(new LogRecord { Lsn = lsn, Operation = LogOperation.CommitXact, Context = LogContext.Null, TransactionId = t.Xid, TransactionBegin = t.Begin,
-                Flags = t.HadTracked ? LogRecordBits.Replicated : LogRecordBits.None, EndTime = DateTime.UnixEpoch, ReplicatedRecords = t.Replicated });
+                Flags = t.HadTracked ? LogRecordBits.Replicated : LogRecordBits.None, EndTime = DateTime.UnixEpoch.AddMilliseconds(++_commits), ReplicatedRecords = t.Replicated });
             for (var i = 0; i < tracked.Count; i++)
             {
                 var o = tracked[i];
@@ -807,6 +1016,7 @@ public class CapturePipelineProperties
             // like the engine source: behind a settled position the beginning of its log block may be missing
             if (settled && start is { } s && s < snapshot[0].Lsn && _logBlockOf[s] == _logBlockOf[snapshot[0].Lsn]) { Cover("settled-in-block"); start = null; }
             if (start is { } wanted && wanted < snapshot[0].Lsn) { Cover(_logBlockOf[wanted] == _logBlockOf[snapshot[0].Lsn] ? "refused-in-block" : "truncated-before-read"); throw new LogTruncatedException(wanted, snapshot[0].Lsn); }
+            if (start is { } beyond && beyond >= End()) { Cover("refused-beyond-the-end"); throw new LogWentBackException($"error 50004: the log ends at {End()}, before {beyond} which was read earlier"); }
             var from = start ?? snapshot[0].Lsn;
             if (!snapshot.Any(r => r.Lsn == from)) throw new InvalidOperationException($"error 9005: LSN {from} is not in the log");
             var n = 0;
@@ -899,6 +1109,45 @@ public class CapturePipelineProperties
             foreach (var (begin, commit) in _replicatedCommits) if (commit > ReleasedThrough && (oldest is null || begin < oldest)) oldest = begin;
             return oldest;
         }
+
+        public Task<(Lsn Oldest, Lsn End)> BoundsAsync(DatabaseRef database, CancellationToken ct) => Task.FromResult((Oldest, End()));
+
+        public Task<LoggedCommit?> CommitAtAsync(DatabaseRef database, Lsn position, CancellationToken ct) =>
+            Task.FromResult(_log.FirstOrDefault(r => r.Lsn == position) is { Operation: LogOperation.CommitXact } r ? new LoggedCommit(r.Lsn, r.TransactionId, r.TransactionBegin, r.EndTime) : null);
+
+        public Task<LogRange> RangeAsync(DatabaseRef database, Lsn after, Lsn through, CancellationToken ct) =>
+            Task.FromResult(new LogRange(_log.FirstOrDefault(r => r.Lsn > after && r.Lsn < through && r.Operation == LogOperation.CommitXact && (r.Flags & LogRecordBits.Replicated) != 0)?.Lsn,
+                _log.Any(r => r.Lsn == through)));
+
+        private int _commits;
+
+        /// <summary>Everything the server's disks hold: the log, the rows, open transactions, the replication state. Not the ids, values and the clock: the
+        /// changes written after a restore are other rows at other times, at the positions of what was written after the backup.</summary>
+        public object Snapshot() => new Disks(
+            [.. _log], _open.ToDictionary(t => t.Key, t => t.Value.Copy()), new(_rows), [.. _replicatedCommits], new(_committed), [.. _versions], _nextRowset, _block, _slot, _nextXid,
+            new(_logBlockOf), _logBlock, _inBlock, _blockClosed, [.. Expected], ReleasedThrough, LastDdl, [.. GoneBeforeStart]);
+
+        /// <summary>The server comes back from <paramref name="snapshot"/>: a whole-VM restore. Nothing in it says so.</summary>
+        public void Restore(object snapshot)
+        {
+            var d = (Disks)snapshot;
+            _log.Clear(); _log.AddRange(d.Log);
+            _open.Clear(); foreach (var (xid, t) in d.Open) _open[xid] = t.Copy();
+            _rows.Clear(); foreach (var (k, v) in d.Rows) _rows[k] = v;
+            _replicatedCommits.Clear(); _replicatedCommits.AddRange(d.ReplicatedCommits);
+            _committed.Clear(); foreach (var (k, v) in d.Committed) _committed[k] = v;
+            _versions.Clear(); _versions.AddRange(d.Versions);
+            (_nextRowset, _block, _slot, _nextXid) = (d.NextRowset, d.Block, d.Slot, d.NextXid);
+            _logBlockOf.Clear(); foreach (var (k, v) in d.LogBlockOf) _logBlockOf[k] = v;
+            (_logBlock, _inBlock, _blockClosed) = (d.LogBlock, d.InBlock, d.BlockClosed);
+            Expected.Clear(); Expected.AddRange(d.Expected);
+            (ReleasedThrough, LastDdl) = (d.ReleasedThrough, d.LastDdl);
+            GoneBeforeStart.Clear(); GoneBeforeStart.UnionWith(d.GoneBeforeStart);
+        }
+
+        private sealed record Disks(List<LogRecord> Log, Dictionary<ulong, Txn> Open, Dictionary<int, (int? Value, ulong? Lock)> Rows, List<(Lsn Begin, Lsn Commit)> ReplicatedCommits,
+            SortedDictionary<int, int> Committed, List<(Lsn After, Physical Version)> Versions, long NextRowset, uint Block, ushort Slot, ulong NextXid, Dictionary<Lsn, int> LogBlockOf,
+            int LogBlock, int InBlock, bool BlockClosed, List<Expected> Expected, Lsn ReleasedThrough, Lsn LastDdl, List<Lsn> GoneBeforeStart);
 
         /// <summary>What the engine source does: is the held-back transaction still unreleased?</summary>
         public Task<(LogContinuity Continuity, string Detail)> CheckContinuityAsync(DatabaseRef database, Checkpoint position, CancellationToken ct)
@@ -1000,14 +1249,38 @@ public class CapturePipelineProperties
         {
             var position = Sync(() => _store.LoadAsync("db", CancellationToken.None));
             var loadAgain = false;
+            // what the engine does first (CaptureEngine.TakeOverAsync). The server never goes back here (crashes, power failures, truncations, foreign
+            // releases, a destination that loses what it had): it must never be taken for one that did
+            if (position is not null)
+            {
+                var positions = new Dictionary<string, Checkpoint>(StringComparer.Ordinal) { ["db"] = position };
+                var (went, notChecked, _) = Sync(() => Reconciliation.ReconcileAsync(positions, new Dictionary<string, DatabaseRef>(StringComparer.Ordinal) { ["db"] = new(5, "db", "inc1") }, Sink,
+                    cp => _encoder.QueryOf(cp.Database, cp.Incarnation, cp.Receipt), _db, _store, new GapRecorder(this), GapPolicy.Resync, CancellationToken.None));
+                Assert.True(went.Count == 0 && notChecked.Count == 0, $"a restart was taken for a server that went back: {string.Join("; ", went.Select(w => w.Why))}{string.Join("; ", notChecked.Select(n => n.Error.ToString()))}");
+                Cover("compared-on-restart");
+            }
             // what the engine does before anything is sent (CaptureEngine.CheckReceiptsAsync)
             if (position?.Receipt is { } receipt && Sync(() => _remote.VerifyAsync(new Dictionary<string, string> { ["db"] = receipt }, CancellationToken.None).AsTask())["db"] == ReceiptState.Lost)
             {
-                if (position.Rewound() is { } earlier)
+                // how far back the destination went: its newest change of the stream
+                var held = Sync(() => _remote.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["db"] = _encoder.QueryOf("db", position.Incarnation, position.Receipt) }, CancellationToken.None).AsTask());
+                var decision = Reconciliation.AfterLoss(position, held.TryGetValue("db", out var holding), holding);
+                if (decision is { Gap: { } extent, Position: not null })
                 {
-                    Cover("rewound-to-safe");
-                    // what it goes back to is still held by SQL Server, unless somebody else released it
-                    Assert.True(!earlier.Held || _db.ForeignReleases > 0 || _db.ReleasedThrough < earlier.LastCommitLsn, $"going back to {earlier.LastCommitLsn}, but {_db.ReleasedThrough} is released");
+                    // the destination cannot tell how much it lost (the model's always can: a change that is not this source's, a transaction that cannot be found)
+                    Assert.True(_powerFailures > 0, "a receipt is lost although the destination lost nothing");
+                    Sync(() => new GapRecorder(this).RecordAsync(new CaptureGap("db", position.Incarnation, default, decision.Position!.RestartLsn, LogContinuity.Unknown, extent, DateTimeOffset.UtcNow), true, CancellationToken.None));
+                }
+                if (decision.Position is { } earlier)
+                {
+                    if (earlier.LastCommitLsn == position.LastCommitLsn && earlier.RestartLsn == position.RestartLsn) Cover("position-stands");
+                    else if (earlier.Held || earlier.LastCommitLsn == position.Safe?.CommitLsn)
+                    {
+                        Cover("rewound-to-safe");
+                        // what it goes back to is still held by SQL Server, unless somebody else released it
+                        Assert.True(!earlier.Held || _db.ForeignReleases > 0 || _db.ReleasedThrough < earlier.LastCommitLsn, $"going back to {earlier.LastCommitLsn}, but {_db.ReleasedThrough} is released");
+                    }
+                    else Cover(position.Safe is null ? "rewound-to-newest-held" : "rewound-beyond-safe");
                     position = earlier;
                 }
                 else
@@ -1156,6 +1429,11 @@ public class CapturePipelineProperties
             public string Name => "recorder";
             public SinkHealth Health => inner().Health;
             public long MaxPayloadBytes => inner().MaxPayloadBytes;
+            // what is asked of the destination is the destination's to answer (ISink's defaults would say "cannot tell", and nothing would show it)
+            public string? ReceiptOf(string database) => inner().ReceiptOf(database);
+            public ValueTask<IReadOnlyDictionary<string, ReceiptState>> VerifyAsync(IReadOnlyDictionary<string, string> receipts, CancellationToken ct) => inner().VerifyAsync(receipts, ct);
+            public ValueTask<IReadOnlyDictionary<string, StreamHolding>> NewestChangesAsync(IReadOnlyDictionary<string, StreamQuery> streams, CancellationToken ct) => inner().NewestChangesAsync(streams, ct);
+            public ValueTask<IReadOnlyDictionary<string, string>> AuditAsync(IReadOnlyCollection<string> databases, CancellationToken ct) => inner().AuditAsync(databases, ct);
             public Task StartAsync(CancellationToken ct) => Task.CompletedTask;
             public async ValueTask<Task> SendAsync(IReadOnlyList<SinkMessage> messages, CancellationToken ct)
             {
@@ -1209,6 +1487,30 @@ public class CapturePipelineProperties
         {
             _remote.Sync();
             _now += Interval;
+        }
+
+        /// <summary>The destination is restored from an older backup: it loses what it had on disk, too, also what was acknowledged before the safe position (whose
+        /// log may have been released since). Optionally the log is backed up first, so that what is released is gone from it. Then the miner starts again.</summary>
+        [Rule]
+        public void DestinationRestoredFromAnOlderBackup(TestCase tc)
+        {
+            if (!_delayed || _remote.Stored.Count == 0) return;
+            // time passes first: the destination syncs, and two looks move the safe position on to what was acknowledged (and release what is behind it)
+            for (var look = 0; look < 2; look++) { _remote.Sync(); _now += Interval; Flush(); }
+            if (tc.Draw(Generators.Booleans(), "log backup first")) { _db.UntrackedTransaction(); _db.Truncate(); }
+            var safe = _store.Last?.Safe?.CommitLsn;
+            var before = FirstDeliveries();
+            // the backup is of a moment before: it holds a prefix of what was stored; with a safe position, one from before the first change beyond it (so
+            // that the newest change it holds is not newer than the safe position, whose log may be released and truncated)
+            var stored = _remote.Stored;
+            var upTo = stored.Count - 1;
+            if (safe is { IsZero: false } older)
+                for (var i = 0; i < stored.Count; i++)
+                    if (stored[i].Position is { } p && SqlServerPosition.TryRead(p, out var commit, out _) && commit > older) { upTo = Math.Min(upTo, i); break; }
+            if (_remote.LoseBeyondSync(stored.Count - tc.Draw(Generators.Integers().Min(0).Max(upTo), "kept by the backup")) == 0) return;
+            _powerFailures++;
+            if (safe is { } s && before.Any(d => d.Commit <= s && !FirstDeliveries().Any(x => x.Commit == d.Commit && x.Seq == d.Seq))) Cover("destination-lost-before-safe");
+            Crash(tc);
         }
 
         /// <summary>Power failure of the host everything runs on: the destination comes back without (some of) what it has not synced, the miner with its
@@ -1515,6 +1817,76 @@ public class CapturePipelineProperties
             _powerFailures++;
             _capture = NewCapture();
         }
+
+        /// <summary>Six changes, each looked at twice (so the safe position moves on and what is behind it is released), then the destination is restored to
+        /// a backup that has the first two only. <paramref name="truncated"/>: the log was backed up after the releases.</summary>
+        public void LostMoreThanTheSafeWindow(bool truncated)
+        {
+            for (var i = 0; i < 6; i++)
+            {
+                _db.CommitNewInsert();
+                PumpOnce();
+                for (var look = 0; look < 2; look++) { _remote.Sync(); _now += Interval; Flush(); }
+            }
+            var safe = _store.Last!.Safe!.CommitLsn;
+            Assert.True(_db.ReleasedThrough >= _db.Expected[2].CommitLsn && safe > _db.Expected[2].CommitLsn, $"released through {_db.ReleasedThrough}, safe {safe}"); // the premise
+            if (truncated) { _db.UntrackedTransaction(); _db.Truncate(); Assert.True(_db.Oldest > _db.BeginOf(_db.Expected[1].CommitLsn), $"the log begins at {_db.Oldest}"); }
+            Assert.Equal(4, _remote.LoseBeyondSync(4));
+            _powerFailures++;
+            _capture = NewCapture();
+        }
+
+        /// <summary>The same, the backup keeping four of the six changes; and before anything new is acknowledged, the destination is restored from an older
+        /// backup still, which keeps two.</summary>
+        public void LostMoreThanTheSafeWindowTwice()
+        {
+            for (var i = 0; i < 6; i++)
+            {
+                _db.CommitNewInsert();
+                PumpOnce();
+                for (var look = 0; look < 2; look++) { _remote.Sync(); _now += Interval; Flush(); }
+            }
+            Assert.Equal(2, _remote.LoseBeyondSync(2));
+            _powerFailures++;
+            _capture = NewCapture();
+            Assert.NotNull(_store.Last!.Receipt); // of the newest change it still has: shown to it again at the next start
+            Assert.Equal(2, _remote.LoseBeyondSync(2));
+            _powerFailures++;
+            _capture = NewCapture();
+        }
+
+        /// <summary>Four changes, each synced and looked at twice (the safe position is at or right behind the newest of them), optionally a transaction that
+        /// publishes nothing, looked at until it is the safe position; two more changes acknowledged and saved, not synced; the destination loses them
+        /// (power), the log is backed up, and the miner starts again.</summary>
+        public void PowerFailureAfterTheSafePosition(bool nothingLast, bool safeAtTheNewestChange = false)
+        {
+            for (var i = 0; i < 4; i++)
+            {
+                _db.CommitNewInsert();
+                PumpOnce();
+                for (var look = 0; look < 2; look++) { _remote.Sync(); _now += Interval; Flush(); }
+            }
+            for (var look = 0; safeAtTheNewestChange && look < 6 && _store.Last!.Safe?.CommitLsn != _store.Last.LastCommitLsn; look++) { _remote.Sync(); _now += Interval; Flush(); }
+            if (nothingLast)
+            {
+                _db.CommitWithoutAChange();
+                PumpOnce();
+                // looked at until the safe position is that transaction
+                for (var look = 0; look < 6 && _store.Last!.Safe?.CommitLsn != _store.Last.LastCommitLsn; look++) { _remote.Sync(); _now += Interval; Flush(); }
+            }
+            Safe = _store.Last!.Safe!.CommitLsn;
+            // the premise: the safe position is behind the newest change, the newest change's own transaction, or after it
+            Assert.True(nothingLast ? Safe > _db.Expected[3].CommitLsn : safeAtTheNewestChange ? Safe == _db.Expected[3].CommitLsn : Safe < _db.Expected[3].CommitLsn, DescribeGaps());
+            for (var i = 0; i < 2; i++) { _db.CommitNewInsert(); PumpOnce(); Flush(); }
+            Assert.Equal(2, _remote.LoseTail(2));
+            _powerFailures++;
+            _db.UntrackedTransaction();
+            _db.Truncate();
+            _capture = NewCapture();
+        }
+
+        public Lsn Safe { get; private set; }
+        public string DescribeGaps() => $"safe {Safe}, newest change {_db.Expected[3].CommitLsn}, newest replicated commit {_db.LastReplicatedCommit}, durable {_store.Last?.LastCommitLsn} (restart {_store.Last?.RestartLsn}); {_gaps.Count} gap(s): {string.Join(" | ", _gaps)}";
 
         /// <summary>The stored position is one of the version before receipts; then the destination loses what it got after the upgrade.</summary>
         public void LostAfterAnUpgrade()
@@ -1893,5 +2265,342 @@ public class CapturePipelineProperties
             if (_spool is not null) try { Sync(async () => await _spool.DisposeAsync()); } catch (InvalidOperationException) { }
             try { if (Directory.Exists(_spoolDir)) Directory.Delete(_spoolDir, recursive: true); } catch (IOException) { }
         }
+    }
+
+    /// <summary>The positions of one database, which a restore of the server can take back (the state database is on it).</summary>
+    private sealed class RestorableStore : ICheckpointStore
+    {
+        public Checkpoint? Current { get; private set; }
+        public Task<Checkpoint?> LoadAsync(string database, CancellationToken ct) => Task.FromResult(Current);
+        public Task SaveAsync(IReadOnlyCollection<Checkpoint> checkpoints, CancellationToken ct)
+        {
+            if (checkpoints.LastOrDefault() is { } c) Current = c;
+            return Task.CompletedTask;
+        }
+        public void Restore(Checkpoint? position) => Current = position;
+    }
+
+    /// <summary>
+    /// A whole-server restore (experiments/41): the simulated server comes back from a copy of its disks, with the positions on them (the state database) or
+    /// not (State: File elsewhere), and the engine either outlives it (the run ends at its next connection: SQL Server started again) or the process
+    /// starts again, maybe after the applications wrote. The destination keeps what it got. Before anything is sent, what the engine does is
+    /// <see cref="Reconciliation.ReconcileAsync"/>, as CaptureEngine.TakeOverAsync calls it. Ids, values and commit times only go forward: what is written
+    /// after a restore are other rows at other times, at the positions and with the transaction ids of what was written after the backup.
+    /// <para>A copy is used once by the random rules (<see cref="A_server_restored_twice_from_the_same_copy_is_noticed_both_times"/> uses one twice). A capture
+    /// does not outlive a restore: the engine ends the run when SQL Server started again, before anything is read.</para>
+    /// </summary>
+    private sealed class RestoreMachine : IDisposable
+    {
+        private readonly RestorableStore _store = new();
+        private readonly FaultySink _remote = new();
+        private readonly EventEncoder _encoder = new(new EncoderOptions { ServerName = "test" });
+        private readonly CaptureSettings _settings;
+        private readonly SimulatedLog _db;
+        private readonly List<CaptureGap> _gaps = [];
+        private DatabaseCapture _capture;
+        private (object Disks, Checkpoint Position)? _backup;
+        private int _restores;
+        private string? _handedOver;
+
+        public RestoreMachine(int maxRows, int maxBatch)
+        {
+            _settings = new() { StartPosition = StartPosition.Earliest, MaxRowsPerRead = maxRows, MaxBatchEvents = maxBatch };
+            _db = new SimulatedLog(() => _store.Current?.LastCommitLsn ?? default) { HasPosition = () => true };
+            _remote.OnChange = HandedOver;
+            _capture = NewCapture();
+        }
+
+        /// <summary>The generation rule, when a change is handed over: under the identity of the durable position (the database's own while there is none).</summary>
+        private void HandedOver(SinkMessage m)
+        {
+            using var doc = JsonDocument.Parse(m.Payload);
+            var under = doc.RootElement.GetProperty("source").GetProperty("incarnation").GetString();
+            var durable = _store.Current?.Incarnation ?? "inc1";
+            if (under != ChangeEvent.IncarnationId(durable))
+                _handedOver ??= $"a change was handed over under {under}, but the durable position is of {durable} ({ChangeEvent.IncarnationId(durable)}): {System.Text.Encoding.UTF8.GetString(m.Payload.Span)}";
+        }
+
+        /// <summary>What CaptureEngine.TakeOverAsync does before anything is sent.</summary>
+        private DatabaseCapture NewCapture()
+        {
+            var positions = new Dictionary<string, Checkpoint>(StringComparer.Ordinal);
+            if (_store.Current is { } p) positions["db"] = p;
+            var databases = new Dictionary<string, DatabaseRef>(StringComparer.Ordinal) { ["db"] = new DatabaseRef(5, "db", "inc1") };
+            var gaps = _gaps.Count;
+            var (went, notChecked, _) = Sync(() => Reconciliation.ReconcileAsync(positions, databases, _remote, cp => _encoder.QueryOf(cp.Database, cp.Incarnation, cp.Receipt), _db, _store, new Recorder(this), GapPolicy.Resync, CancellationToken.None));
+            Assert.Empty(notChecked);
+            if (went.Count == 0 && _gaps.Count == gaps) Cover("restart-noticed-nothing");
+            foreach (var (_, why) in went)
+                Cover(why.Contains("its log ends at", StringComparison.Ordinal) ? "went-back(position gone)"
+                    : why.Contains("and the log ends at", StringComparison.Ordinal) ? "went-back(log ends before the destination's change)"
+                    : why.Contains("and the commit at that position is", StringComparison.Ordinal) ? "went-back(another commit at the destination's position)" : "went-back(no commit at the destination's position)");
+            return new DatabaseCapture(5, "db", "inc1", positions.GetValueOrDefault("db"), StartPosition.Earliest);
+        }
+
+        private sealed class Recorder(RestoreMachine m) : IGapLog
+        {
+            public Task RecordAsync(CaptureGap gap, bool resync, CancellationToken ct)
+            {
+                // never a false alarm: the server went back, or log that was not read is gone
+                Assert.True(gap.Continuity == LogContinuity.Unknown || m._restores > 0, $"false alarm: {gap}");
+                m._gaps.Add(gap);
+                return Task.CompletedTask;
+            }
+        }
+
+        private bool PumpOnce()
+        {
+            try { return Sync(() => _capture.PumpAsync(_db, _encoder, _remote, _settings, CancellationToken.None, null, new Recorder(this))); }
+            catch (LogWentBackException)
+            {
+                // the run ends; the next one compares before anything is sent
+                Cover("run-ended(went back)");
+                Restart();
+                return true;
+            }
+            catch (Exception ex) when (ex is not Xunit.Sdk.XunitException)
+            {
+                _capture.SetFault(ex);
+                return true;
+            }
+        }
+
+        private void Restart()
+        {
+            _remote.NewProducer();
+            _capture = NewCapture();
+        }
+
+        private void Flush() => Sync(() => CheckpointCoordinator.FlushAsync([_capture], _store, _db, TimeSpan.Zero, null, CancellationToken.None, _remote.ReceiptOf));
+
+        [Rule(Weight = 2)] public void BeginTransaction(TestCase tc) => _db.Begin();
+        [Rule(Weight = 5)] public void InsertRow(TestCase tc) => _db.InsertOp(tc);
+        [Rule(Weight = 2)] public void UpdateRow(TestCase tc) => _db.UpdateOp(tc);
+        [Rule(Weight = 1)] public void DeleteRow(TestCase tc) => _db.DeleteOp(tc);
+        [Rule(Weight = 4)] public void CommitTransaction(TestCase tc) => _db.CommitOp(tc);
+        [Rule(Weight = 1)] public void AbortTransaction(TestCase tc) => _db.AbortOp(tc);
+        [Rule(Weight = 2)] public void CommitAnInsert(TestCase tc) => _db.CommitNewInsert();
+        [Rule(Weight = 4)] public void Pump(TestCase tc) => PumpOnce();
+        [Rule(Weight = 3)] public void Checkpoint(TestCase tc) => Flush();
+        [Rule] public void LogBackup(TestCase tc) => _db.Truncate();
+
+        [Rule]
+        public void Crash(TestCase tc) => Restart();
+
+        [Rule]
+        public void RemoteFails(TestCase tc)
+        {
+            for (var n = tc.Draw(Generators.Integers().Min(1).Max(3), "failures"); n > 0; n--)
+                _remote.Script([tc.Draw(Generators.SampledFrom(new[] { SinkOutcome.FailAfterStore, SinkOutcome.FailWithoutStore, SinkOutcome.FailHalfStored, SinkOutcome.Throw }), "outcome")]);
+        }
+
+        /// <summary>Gaps of a restore that were recorded.</summary>
+        public int WentBack => _gaps.Count(g => g.Continuity == LogContinuity.Broken);
+
+        public void RestoredAfterPublishing(bool stateBack, bool captureOutlives, int writes)
+        {
+            Publish(3);
+            _backup = (_db.Snapshot(), _store.Current!);
+            Publish(4);
+            _db.Restore(_backup.Value.Disks);
+            _restores++;
+            if (stateBack) _store.Restore(_backup.Value.Position);
+            if (captureOutlives) { PumpOnce(); return; }
+            for (var i = 0; i < writes; i++) if (i % 2 == 0) _db.CommitNewInsert(); else _db.MutateCommittedRow(delete: false);
+            Restart();
+        }
+
+        private void Publish(int n) { for (var i = 0; i < n; i++) { _db.CommitNewInsert(); while (PumpOnce()) { } Flush(); } }
+
+        /// <summary>Three changes, a copy of the disks with the positions on it, four more; the server back from the copy (noticed: a new generation); some
+        /// published under it; the server back from the same copy again, and the applications write before the miner starts.</summary>
+        public void RestoredTwiceFromTheSameCopy(int publishedBetween, int writesAfter)
+        {
+            Publish(3);
+            var copy = (Disks: _db.Snapshot(), Position: _store.Current!);
+            Publish(4);
+            _db.Restore(copy.Disks);
+            _restores++;
+            _store.Restore(copy.Position);
+            Restart();
+            while (PumpOnce()) { }
+            Flush();
+            Assert.NotEqual(copy.Position.Incarnation, _store.Current!.Incarnation); // the premise: the first one was noticed
+            Publish(publishedBetween);
+            _db.Restore(copy.Disks);
+            _restores++;
+            _store.Restore(copy.Position);
+            for (var i = 0; i < writesAfter; i++) _db.CommitNewInsert();
+            Restart();
+        }
+
+        /// <summary>Three changes, a copy of the disks, two more and a transaction that publishes nothing, acknowledged and saved; the server back from the
+        /// copy, the positions not; the applications write before the miner starts.</summary>
+        public void RestoredWithThePositionAfterATransactionThatPublishedNothing(int writes, bool sameWorkAgain = false)
+        {
+            Publish(3);
+            var copy = _db.Snapshot();
+            Publish(2);
+            var newestChange = _store.Current!.LastCommitLsn;
+            _db.CommitWithoutAChange();
+            while (PumpOnce()) { }
+            Flush();
+            Assert.True(_store.Current!.LastCommitLsn > newestChange, "the premise: the position is the transaction that published nothing");
+            _db.Restore(copy);
+            _restores++;
+            if (sameWorkAgain)
+            {
+                // the same records at the same positions, other rows at other times
+                for (var i = 0; i < 2; i++) _db.CommitNewInsert();
+                _db.CommitWithoutAChange();
+                var position = _store.Current!;
+                Assert.True(Sync(() => _db.CommitAtAsync(default!, position.LastCommitLsn, CancellationToken.None)) is { } own && own.BeginLsn == position.LastBeginLsn, "the premise: the position is a commit of the new log");
+            }
+            for (var i = 0; i < writes; i++) _db.CommitNewInsert();
+            Assert.True(_db.LogEnd > _store.Current!.LastCommitLsn, "the premise: the log grew past the position");
+            Restart();
+        }
+
+        /// <summary>Three changes, a copy of the disks; activity on tables that are not captured, read; the bookmark released, saved: the restart position is
+        /// beyond the copy, the last acknowledged commit before it. The server back from the copy, the positions not; the applications write captured changes
+        /// past the restart position before the miner starts.</summary>
+        /// <summary>A copy of the disks while changes are stored but not acknowledged; newer changes stored, then a resend that stops before them; the
+        /// server back from the copy, the positions not; one write before the miner starts.</summary>
+        public void RestoredWhileAnOlderResendWasStoredLast()
+        {
+            Publish(1);
+            _remote.Script([SinkOutcome.FailAfterStore]);
+            for (var i = 0; i < 3; i++) _db.CommitNewInsert();
+            Sends(1);
+            var copy = _db.Snapshot();
+            for (var i = 0; i < 3; i++) _db.CommitNewInsert();
+            _remote.Script([SinkOutcome.FailAfterStore, SinkOutcome.FailHalfStored, .. Enumerable.Repeat(SinkOutcome.Throw, 200)]);
+            Sends(2);
+            var changes = _remote.Stored.Where(s => s.Kind == SinkMessageKind.Change && s.Position is not null).ToList();
+            Assert.True(changes[^1].Position < changes.Max(c => c.Position), "the premise: the destination stored an older change last");
+            _db.Restore(copy);
+            _restores++;
+            _db.CommitNewInsert();
+            Restart();
+        }
+
+        /// <summary>Pumps until <paramref name="n"/> more batches were handed over and the destination did with them what it was told.</summary>
+        private void Sends(int n)
+        {
+            var until = _remote.Sends + n;
+            for (var i = 0; i < 5000 && (_remote.Sends < until || _remote.Pending > 0); i++) { PumpOnce(); Thread.Sleep(1); }
+            Assert.True(_remote.Sends >= until && _remote.Pending == 0, $"the premise: {n} batch(es) handed over and done ({_remote.Sends}, {_remote.Pending} pending)");
+        }
+
+        public void RestoredWithAReleasedBookmarkAndTheRestartPositionBeyondTheCopy(int writes)
+        {
+            Publish(3);
+            var copy = _db.Snapshot();
+            var copied = _db.LogEnd;
+            _db.UntrackedTransaction();
+            _db.UntrackedTransaction();
+            while (PumpOnce()) { }
+            Flush();
+            Assert.True(_capture.RequestFullRelease(), "the bookmark could not be released");
+            Flush();
+            var position = _store.Current!;
+            Assert.True(!position.Held && position.RestartLsn > position.LastCommitLsn && position.RestartLsn >= copied && position.LastCommitLsn < copied, $"the premise: {position}");
+            _db.Restore(copy);
+            _restores++;
+            for (var i = 0; i < writes; i++) _db.CommitNewInsert();
+            Assert.True(_db.LogEnd > position.RestartLsn, "the premise: the log grew past the restart position");
+            Restart();
+        }
+
+        /// <summary>A copy of the server's disks (once there is a position: without one there is nothing to compare, design.md).</summary>
+        [Rule(Weight = 3)]
+        public void Backup(TestCase tc)
+        {
+            if (_store.Current is { } position) _backup = (_db.Snapshot(), position);
+        }
+
+        /// <summary>The server comes back from the copy. Nothing in it says so; the destination keeps what it got after the copy was made.</summary>
+        [Rule(Weight = 3)]
+        public void WholeServerRestore(TestCase tc)
+        {
+            if (_backup is not { } b) return;
+            // what was published after the copy is what the restore takes from the database and leaves at the destination
+            for (var n = tc.Draw(Generators.Integers().Min(0).Max(4), "published after the copy"); n > 0; n--) { _db.CommitNewInsert(); PumpOnce(); }
+            if (tc.Draw(Generators.Booleans(), "and saved")) Flush();
+            _backup = null;
+            _restores++;
+            Cover("restore");
+            _db.Restore(b.Disks);
+            var stateBack = tc.Draw(Generators.Booleans(), "the positions go back too");
+            if (stateBack) _store.Restore(b.Position);
+            Cover(stateBack ? "restore(state goes back)" : "restore(state stays)");
+            if (tc.Draw(Generators.Booleans(), "the capture outlives it"))
+            {
+                // The engine outlives it: a checkpoint may still be saved, but its next read (or release, or refresh) is on a new connection, which sees
+                // that SQL Server started again, and the run ends before anything is read (CaptureEngine.SameServerAsync). Found with the model: a capture
+                // that read on, its position inside the restored log, published under its identity what the destination already had from the lost history
+                // (stored, not acknowledged). DatabaseCapture's own refusal of a position beyond the end of the log: A_whole_server_restore_is_noticed_once.
+                Cover("restore(capture outlives it)");
+                if (tc.Draw(Generators.Booleans(), "a checkpoint before the run ends")) Flush();
+                Restart();
+                return;
+            }
+            var writes = tc.Draw(Generators.Integers().Min(0).Max(10), "writes before the miner starts");
+            for (var i = 0; i < writes; i++)
+                if (tc.Draw(Generators.Booleans(), "insert")) _db.CommitNewInsert(); else _db.MutateCommittedRow(tc.Draw(Generators.Booleans(), "delete"));
+            if (writes > 0) Cover("restore(writes before the start)");
+            Restart();
+        }
+
+        [Invariant]
+        public void A_change_is_handed_over_only_under_the_durable_identity(TestCase tc) => Assert.True(_handedOver is null, _handedOver);
+
+        /// <summary>The destination's de-duplication would drop the second; a consumer's position would pass over it.</summary>
+        [Invariant]
+        public void No_message_id_stands_for_two_changes(TestCase tc)
+        {
+            var seen = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var m in _remote.Stored)
+            {
+                var text = System.Text.Encoding.UTF8.GetString(m.Payload.Span);
+                var content = text[..text.LastIndexOf(",\"ts_ms\":", StringComparison.Ordinal)]; // when it was encoded is not the change
+                if (seen.TryGetValue(m.MessageId, out var first)) Assert.True(first == content, $"message id {m.MessageId} for two changes:\n  {first}\n  {content}");
+                else seen[m.MessageId] = content;
+            }
+        }
+
+        /// <summary>A change whose transaction lost records to a gap of log that is gone (not the gap of a restore: that excuses nothing of the history).</summary>
+        private bool InGap(Lsn commit) => _gaps.Any(g => g.Continuity == LogContinuity.Unknown && commit > g.AfterCommit && _db.BeginOf(commit) < g.ResumedAt);
+
+        /// <summary>Heal the remote, catch up; then every change of the database's history has been delivered (the first message of each id, as JetStream keeps it).</summary>
+        public void Settle()
+        {
+            _remote.Heal();
+            var sw = Stopwatch.StartNew();
+            while (sw.Elapsed < TimeSpan.FromSeconds(10))
+            {
+                var more = PumpOnce();
+                Flush();
+                if (!more && _capture.State != CaptureState.Faulted && _capture.AcknowledgedCommit >= _db.LastReplicatedCommitNot(InGap)) break;
+                if (!more) Thread.Sleep(1);
+            }
+            var delivered = new HashSet<(Lsn, int, string, int, int?, int?)>();
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var m in _remote.Stored)
+            {
+                if (!ids.Add(m.MessageId)) continue;
+                using var doc = JsonDocument.Parse(m.Payload);
+                var root = doc.RootElement;
+                var src = root.GetProperty("source");
+                int? V(string image) => root.GetProperty(image).ValueKind == JsonValueKind.Null ? null : root.GetProperty(image).GetProperty("v").GetInt32();
+                var id = (root.GetProperty("after").ValueKind != JsonValueKind.Null ? root.GetProperty("after") : root.GetProperty("before")).GetProperty("id").GetInt32();
+                delivered.Add((Lsn.Parse(src.GetProperty("commit_lsn").GetString()!), src.GetProperty("seq").GetInt32(), root.GetProperty("op").GetString()!, id, V("before"), V("after")));
+            }
+            var missing = _db.Expected.Where(e => !InGap(e.CommitLsn) && !delivered.Contains((e.CommitLsn, e.Seq, e.Op, e.Id, e.Before, e.After))).ToList();
+            Assert.True(missing.Count == 0, $"{missing.Count} change(s) of the database's history never delivered, first: {missing.FirstOrDefault()}; {_restores} restore(s), gaps: {string.Join(" | ", _gaps)}");
+            Assert.True(_handedOver is null, _handedOver);
+        }
+
+        public void Dispose() => _remote.Shutdown();
     }
 }

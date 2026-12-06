@@ -238,4 +238,45 @@ public sealed class MonitoringTests(ITestOutputHelper output)
             await TestServer.ExecAsync($"IF DB_ID(N'{snapshot}') IS NOT NULL DROP DATABASE [{snapshot}];"); // a snapshot cannot be set to single user
         }
     }
+    /// <summary>
+    /// A position beyond the end of the database's log, as a position kept elsewhere is after a whole-server restore (the state database did not go back
+    /// with the server): the next run compares before anything is sent, finds that the database went back without a new incarnation, records a Broken gap
+    /// and goes on as a new generation of its stream. /metrics and the health line count that gap like every other (the metrics review fixed this for the
+    /// engine's own gaps; the reconciliation's came with the merge). Here the position is put beyond the end by hand while the service is stopped: what
+    /// WholeServerRestoreTests does with a copy of the server's disks, without Docker.
+    /// </summary>
+    [Fact]
+    public async Task A_gap_of_a_server_that_went_back_is_counted()
+    {
+        await using var rig = new ServiceRig(ThrowawayLab.RequireNats(), "gw");
+        var port = ServiceRig.FreePort();
+        await rig.CreateStateAsync();
+        var a = await rig.CreateDatabaseAsync(Scenario.Ddl, "t", "tick");
+        rig.StartNats();
+        rig.StartService(("HealthPort", port.ToString(CultureInfo.InvariantCulture)), ("HealthAddress", "127.0.0.1"));
+        await Scenario.InsertAsync(a, 1);
+        await rig.UntilStoredAsync(m => Scenario.Has(m, a, 1), "the first row");
+        await WholeServerRestoreTests.CaughtUpAsync(rig, a);
+        rig.StopService();
+        var (_, end, _, _, _) = await ThrowawayLab.LogAsync(a);
+        var beyond = Convert.ToHexString(new Lsn(end.Vlf + 1000, 16, 1).ToBinary());
+        await TestServer.ExecAsync($"UPDATE dbo.checkpoints SET restart_lsn = 0x{beyond}, commit_lsn = 0x{beyond}, held = 0 WHERE server_name = N'{rig.ServerName}' AND database_name = N'{a}';", rig.State);
+        rig.StartService(("HealthPort", port.ToString(CultureInfo.InvariantCulture)), ("HealthAddress", "127.0.0.1"));
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        List<string> gaps;
+        while (!(gaps = await rig.GapsAsync(a)).Any(g => g.Contains("put back to an earlier state", StringComparison.Ordinal)))
+        {
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(60), $"no gap recorded for the database whose position is beyond its log\n{rig.Tail()}");
+            rig.KeepRunning();
+            await Task.Delay(250);
+        }
+        output.WriteLine($"recorded: {string.Join(" | ", gaps)}");
+        var metrics = await UntilMetricsAsync(rig, port, m => Metric(m, "logminer_gaps_total") >= gaps.Count, $"logminer_gaps_total counts the {gaps.Count} recorded gap(s)", 15);
+        output.WriteLine($"logminer_gaps_total {Metric(metrics, "logminer_gaps_total")}");
+        // the new generation goes on: a change after it arrives
+        await Scenario.InsertAsync(a, 2);
+        await rig.UntilStoredAsync(m => Scenario.Has(m, a, 2), "the change after the new generation began");
+        for (var i = 0; i < 40 && !rig.Output.Contains("gap(s) detected since start", StringComparison.Ordinal); i++) await Task.Delay(250);
+        Assert.Contains("gap(s) detected since start", rig.Output, StringComparison.Ordinal);
+    }
 }

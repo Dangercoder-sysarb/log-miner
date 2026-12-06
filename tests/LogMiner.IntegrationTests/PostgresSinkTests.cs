@@ -621,6 +621,154 @@ public sealed class PostgresSinkTests(ITestOutputHelper output) : IAsyncLifetime
         finally { await TestServer.DropDatabaseAsync(db); }
     }
 
+    /// <summary>A row or a marker of a load: no stream, no position.</summary>
+    private static SinkMessage LoadRow(string id, string db) => new()
+    {
+        Database = db, Destination = "cdc.s." + db, Key = db, MessageId = id, Payload = Encoding.UTF8.GetBytes(id), Headers = [new("lm-db", db), new("lm-op", "r")],
+    };
+
+    private static StreamQuery Ask(string db, string identity = "1", string? receipt = null) => new("cdc.s." + db, $"{db}#{identity}", $"{db}:{identity}:", receipt);
+
+    /// <summary>
+    /// The newest change of each stream the destination holds (in <c>streams</c>, kept with its row): past rows of loads, which have none, and heartbeats,
+    /// which are not rows, with its id, headers, payload and position; none of a database it never stored anything of; it cannot tell (left out) for a
+    /// database of which it holds rows of loads only. A consumer that deleted the rows takes nothing from it (found by a review: the newest change was
+    /// read from the rows, and after a consumer deleted them it could not tell). A restore from an older backup takes it back with the rows.
+    /// </summary>
+    [Fact]
+    public async Task The_newest_change_of_each_stream_is_found()
+    {
+        if (Skip()) return;
+        var sink = await StartedAsync();
+        await SendAsync(sink, Msg("a1"), Msg("a2"), Msg("x1", "other"));
+        var backup = await BackupAsync(_schema);
+        await SendAsync(sink, Msg("a3"), LoadRow("a-r1", "db"), LoadRow("a-r2", "db"));
+        await SendAsync(sink, Beat("beat", "db"));
+        await SendAsync(sink, LoadRow("q-r1", "quiet"));
+        await SendAsync(sink, Msg("g1", "gone"));
+        await ExecAsync($"DELETE FROM {_schema}.events WHERE database IN ('gone', 'db')"); // a consumer's retention
+        var ask = new[] { "db", "other", "quiet", "gone", "none" }.ToDictionary(d => d, d => Ask(d));
+        var held = await sink.NewestChangesAsync(ask, CancellationToken.None);
+        var db = held["db"].Newest!;
+        Assert.Equal(("a3", "a3", "db"), (db.MessageId, Encoding.UTF8.GetString(db.Payload.Span), db.Headers.Single(h => h.Key == "lm-db").Value));
+        Assert.Equal("a3", Encoding.UTF8.GetString(db.Position!.Value.Bytes));
+        Assert.Equal("x1", held["other"].Newest!.MessageId);
+        Assert.False(held.ContainsKey("quiet"), "of quiet it holds a row of a load only: whether it ever held a change cannot be told");
+        Assert.True(held["none"] is { Newest: null, Later: null }, "of none it holds nothing");
+        Assert.Equal("g1", held["gone"].Newest!.MessageId); // its rows were deleted: what it acknowledged is kept apart from them
+        Assert.All(held.Values, h => Assert.True(h.Later is null && h.Failure is null));
+        // each with the receipt ReceiptOf would give for it (x1 is the newest message acknowledged of other), which the destination has
+        Assert.Equal(sink.ReceiptOf("other"), held["other"].Newest!.Receipt);
+        var a3 = db.Receipt!;
+        Assert.Equal(ReceiptState.Unknown, (await sink.VerifyAsync(new Dictionary<string, string> { ["db"] = a3 }, CancellationToken.None))["db"]); // deleted by the consumer
+        await RestoreAsync(_schema, backup);
+        var restored = await StartedAsync();
+        held = await restored.NewestChangesAsync(ask, CancellationToken.None);
+        Assert.Equal(("a2", "x1"), (held["db"].Newest!.MessageId, held["other"].Newest!.MessageId));
+        // the receipt of a3, kept with a position that went back to it, says that it went back again; that of a2 that it has it
+        Assert.Equal(ReceiptState.Lost, (await restored.VerifyAsync(new Dictionary<string, string> { ["db"] = a3 }, CancellationToken.None))["db"]);
+        Assert.Equal(ReceiptState.Present, (await restored.VerifyAsync(new Dictionary<string, string> { ["db"] = held["db"].Newest!.Receipt! }, CancellationToken.None))["db"]);
+    }
+
+    /// <summary>
+    /// A database whose stream has another identity after this one (the source made a new generation, and a state from before it came back): asked for the
+    /// older identity, the destination says that it holds a change of another identity stored after this one's newest (Later); asked for the newer one, its
+    /// newest change and nothing later; asked for one it holds nothing of while it holds the database's: it cannot tell. (Found by a review: only the newest
+    /// change of the database was asked for, and one of another identity said nothing.)
+    /// </summary>
+    [Fact]
+    public async Task A_change_of_another_identity_stored_after_this_one_is_told()
+    {
+        if (Skip()) return;
+        var sink = await StartedAsync();
+        await SendAsync(sink, Msg("a1"), Msg("a2"));
+        await SendAsync(sink, Msg("b1", identity: "2"), Msg("b2", identity: "2"), LoadRow("b-r1", "db"));
+        var held = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["db"] = Ask("db") }, CancellationToken.None);
+        Assert.Equal(("a2", "b2"), (held["db"].Newest?.MessageId, held["db"].Later?.MessageId));
+        held = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["db"] = Ask("db", "2") }, CancellationToken.None);
+        Assert.Equal(("b2", null), (held["db"].Newest?.MessageId, held["db"].Later?.MessageId));
+        held = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["db"] = Ask("db", "3") }, CancellationToken.None);
+        Assert.False(held.ContainsKey("db"));
+    }
+
+    /// <summary>
+    /// A change sent again (its acknowledgement was lost) after a consumer deleted its row is stored again, since its id is free again; the newest change
+    /// of the stream stays the newest it holds (<c>streams</c> moves to a higher position only). Without that it said the older one, and a whole-server
+    /// restore was compared with that (design.md, "Not covered", as JetStream after its duplicate window).
+    /// </summary>
+    [Fact]
+    public async Task A_change_sent_again_after_a_consumer_deleted_it_leaves_the_newest_change()
+    {
+        if (Skip()) return;
+        var sink = await StartedAsync();
+        await SendAsync(sink, Msg("a1"), Msg("a2"), Msg("a3"));
+        await ExecAsync($"DELETE FROM {_schema}.events WHERE message_id = 'a1'"); // a consumer that deletes what it has read
+        await SendAsync(sink, Msg("a1"));
+        Assert.Equal(1L, await ScalarAsync<long>($"SELECT count(*) FROM {_schema}.events WHERE message_id = 'a1'")); // the premise: stored again
+        var held = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["db"] = Ask("db") }, CancellationToken.None);
+        Assert.Equal("a3", held["db"].Newest?.MessageId);
+    }
+
+    /// <summary>
+    /// The destination is restored from a backup made before the safe position: it lost more than what was published since then, and the log behind the
+    /// safe position was released. Its receipt says that it lost what it acknowledged; its newest change of the stream says how much: the next run goes
+    /// back to that change's transaction, read again from its beginning, and every change is stored again. (Before, it went back to the safe position
+    /// only, and the changes between were neither published again nor recorded as a gap: measured with this sink.)
+    /// </summary>
+    [Fact]
+    public async Task What_a_backup_from_before_the_safe_position_lost_is_published_again()
+    {
+        if (Skip()) return;
+        var db = await TestServer.CreateDatabaseAsync("CREATE TABLE dbo.t (id int NOT NULL PRIMARY KEY, v int NOT NULL);", "t");
+        var gaps = new List<LogMiner.Capture.CaptureGap>();
+        try
+        {
+            var store = new LogMiner.Pipeline.MemoryCheckpointStore();
+            async Task<(LogMiner.SqlServer.CaptureEngine Engine, PostgresSink Sink)> RunAsync()
+            {
+                var sink = Sink();
+                var engine = new LogMiner.SqlServer.CaptureEngine(new LogMiner.SqlServer.CaptureOptions
+                {
+                    ConnectionString = TestServer.ConnectionString(), DatabaseFilter = n => n == db, Workers = 1, CheckpointInterval = TimeSpan.FromMilliseconds(50), ReleaseInterval = TimeSpan.FromSeconds(1),
+                    Settings = new LogMiner.Capture.CaptureSettings { StartPosition = LogMiner.Capture.StartPosition.Earliest }, SweepInterval = TimeSpan.FromSeconds(1), HoldCheckInterval = TimeSpan.FromHours(1),
+                    Gaps = new GapList(gaps),
+                }, new LogMiner.SqlServer.DmvPollSignal(TestServer.ConnectionString(), TimeSpan.FromMilliseconds(5)), new EventEncoder(new EncoderOptions { ServerName = "it" }), sink, store);
+                await engine.StartAsync(CancellationToken.None);
+                return (engine, sink);
+            }
+            async Task<List<int>> IdsAsync() => (await RowsAsync()).Select(r => System.Text.Json.JsonDocument.Parse(r.Payload).RootElement.GetProperty("after").GetProperty("id").GetInt32()).ToList();
+            async Task InsertAsync(int id)
+            {
+                await TestServer.ExecAsync($"INSERT dbo.t VALUES ({id}, {id});", db);
+                for (var i = 0; i < 400 && !(await IdsAsync()).Contains(id); i++) await Task.Delay(20);
+            }
+            var (engine, sink) = await RunAsync();
+            await InsertAsync(1);
+            await InsertAsync(2);
+            var backup = await BackupAsync(_schema); // what the backup has: 1 and 2
+            for (var id = 3; id <= 6; id++) { await InsertAsync(id); await Task.Delay(2200); } // several looks: the safe position moves on, the log behind it is released
+            var safe = (await store.LoadAsync(db, CancellationToken.None))!.Safe;
+            var commitOf2 = LogMiner.Lsn.Parse((await RowsAsync()).Select(r => System.Text.Json.JsonDocument.Parse(r.Payload).RootElement).Single(e => e.GetProperty("after").GetProperty("id").GetInt32() == 2).GetProperty("source").GetProperty("commit_lsn").GetString());
+            Assert.True(safe is { } s && s.CommitLsn > commitOf2 && engine.Captures.Single().ReleasedThrough >= commitOf2, $"safe {safe?.CommitLsn}, released through {engine.Captures.Single().ReleasedThrough}, 2 at {commitOf2}"); // the premise
+            await RestoreAsync(_schema, backup, identityAhead: 30);
+            Assert.Equal([1, 2], await IdsAsync());
+            // the run whose sink failed ends, and the next one starts from the durable state
+            await engine.DisposeAsync(); await sink.DisposeAsync();
+            (engine, sink) = await RunAsync();
+            await InsertAsync(7);
+            for (var i = 0; i < 400 && (await IdsAsync()).Count < 7; i++) await Task.Delay(20);
+            Assert.Equal([1, 2, 3, 4, 5, 6, 7], (await IdsAsync()).Order());
+            Assert.Empty(gaps);
+            await engine.DisposeAsync(); await sink.DisposeAsync();
+        }
+        finally { await TestServer.DropDatabaseAsync(db); }
+    }
+
+    private sealed class GapList(List<LogMiner.Capture.CaptureGap> gaps) : LogMiner.Capture.IGapLog
+    {
+        public Task RecordAsync(LogMiner.Capture.CaptureGap gap, bool resync, CancellationToken ct) { lock (gaps) gaps.Add(gap); return Task.CompletedTask; }
+    }
+
     /// <summary>Sessions killed at any moment (pg_terminate_backend) while several keys send in parallel, sending again as the pipeline does: every
     /// message is stored once, and each key's rows are in the order of its calls.</summary>
     [Fact]
@@ -738,13 +886,14 @@ public sealed class PostgresSinkTests(ITestOutputHelper output) : IAsyncLifetime
     }
 
     /// <summary>
-    /// The limit of the receipts, measured: a restore of a backup older than the safe position. Nothing is due for release, so no audit runs; the stream's
-    /// next call is refused (its receipt is behind) and the sink fails; the next run is told Lost and goes back to its safe position, which is past rows 4
-    /// and 5 already: they are not published again, and no gap is recorded; the log's critical line is all. (Lost does not say how far back the destination went: a gap in the seam, reported. The engine treats Lost the same
-    /// for every sink.)
+    /// A restore of a backup older than the safe position, while the miner runs. Nothing is due for release, so no audit runs; the stream's next call is
+    /// refused (its receipt is behind) and the sink fails; the next run is told Lost, and the newest change the destination still holds of the stream
+    /// (row 3) says how far it went back: the run goes back to that change's transaction, and rows 4 and 5 are published again. (Lost does not say how far:
+    /// before the destination was asked, the run went back to its safe position, past rows 4 and 5 already, and they were neither published again nor
+    /// recorded as a gap: measured with this test.)
     /// </summary>
     [Fact]
-    public async Task A_backup_older_than_the_safe_position_is_noticed_but_what_it_lost_before_it_is_not_published_again()
+    public async Task A_backup_older_than_the_safe_position_is_noticed_and_what_it_lost_is_published_again()
     {
         if (Skip()) return;
         var db = await TestServer.CreateDatabaseAsync("CREATE TABLE dbo.t (id int NOT NULL PRIMARY KEY, v int NOT NULL);", "t");
@@ -789,8 +938,8 @@ public sealed class PostgresSinkTests(ITestOutputHelper output) : IAsyncLifetime
             (engine, sink) = await RunAsync();
             for (var i = 0; i < 400 && !(await IdsAsync()).Contains(6); i++) await Task.Delay(20);
             await Task.Delay(1000);
-            Assert.Equal([1, 2, 3, 6], await IdsAsync()); // 4 and 5 are not published again
-            Assert.Empty(gaps.Recorded); // and no gap says so
+            Assert.Equal([1, 2, 3, 4, 5, 6], await IdsAsync()); // 4 and 5 are published again (their log was released, and is still there)
+            Assert.Empty(gaps.Recorded);
             await engine.DisposeAsync();
             await sink.DisposeAsync();
         }
@@ -822,5 +971,35 @@ public sealed class PostgresSinkTests(ITestOutputHelper output) : IAsyncLifetime
         await ExecAsync($"ALTER TABLE {_schema}.events ALTER COLUMN seq SET CACHE 1; ALTER TABLE {_schema}.receipts DROP COLUMN stored_at");
         e = await Assert.ThrowsAsync<InvalidOperationException>(() => Sink().StartAsync(CancellationToken.None));
         Assert.Contains("receipts has no column stored_at", e.Message, StringComparison.Ordinal);
+    }
+    /// <summary>
+    /// A destination made before there was <c>streams</c> (its four tables, rows and receipts): the next start with ManageSchema creates <c>streams</c>
+    /// with its index, and nothing else changes (the destination's identity and owner, the rows, the receipts). A stream that has stored nothing since
+    /// cannot be compared (left out: it cannot tell); once it stores a change, it can. With ManageSchema false the start is refused until somebody
+    /// creates it. Written when the reconciliation's <c>streams</c> came into the sink its review had rewritten (tables are created when missing,
+    /// never changed).
+    /// </summary>
+    [Fact]
+    public async Task A_destination_made_before_streams_gets_it_at_the_next_start()
+    {
+        if (Skip()) return;
+        var first = await StartedAsync();
+        await SendAsync(first, Msg("a1"), Msg("a2"));
+        var id = first.DestinationId;
+        await first.DisposeAsync();
+        await ExecAsync($"DROP TABLE {_schema}.streams"); // as a version before it left the schema
+        var receipts = await ScalarAsync<string>($"SELECT string_agg(database || ':' || seq || ':' || message_id, ',') FROM {_schema}.receipts");
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => Sink(("ManageSchema", "false")).StartAsync(CancellationToken.None));
+        Assert.Contains("streams is not there", refused.Message, StringComparison.Ordinal);
+        var sink = await StartedAsync();
+        Assert.Equal(id, sink.DestinationId);
+        Assert.Equal(["a1", "a2"], (await RowsAsync()).Select(r => r.Id));
+        Assert.Equal(receipts, await ScalarAsync<string>($"SELECT string_agg(database || ':' || seq || ':' || message_id, ',') FROM {_schema}.receipts"));
+        Assert.Equal(1L, await ScalarAsync<long>($"SELECT count(*) FROM pg_indexes WHERE schemaname = '{_schema}' AND indexname = 'streams_database_seq'"));
+        Assert.False((await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["db"] = Ask("db") }, CancellationToken.None)).ContainsKey("db"));
+        await SendAsync(sink, Msg("a3"));
+        Assert.Equal("a3", (await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["db"] = Ask("db") }, CancellationToken.None))["db"].Newest?.MessageId);
+        // and with all five tables there the next start runs no DDL (the review's fix: no lock, no right to create)
+        await (await StartedAsync(("ManageSchema", "false"))).DisposeAsync();
     }
 }

@@ -58,7 +58,8 @@ public sealed class ContainerSettingsTests : IAsyncLifetime, IDisposable
             authorization {
               users: [
                 { user: "lm", password: "{{_natsPassword}}", permissions: {
-                    publish: { allow: [ "cdc.>", "$JS.API.STREAM.INFO.POD", "$JS.API.STREAM.CREATE.POD", "$JS.API.STREAM.MSG.GET.POD" ] },
+                    publish: { allow: [ "cdc.>", "$JS.API.STREAM.INFO.POD", "$JS.API.STREAM.CREATE.POD", "$JS.API.STREAM.MSG.GET.POD",
+                                        "$JS.API.CONSUMER.CREATE.POD.>", "$JS.API.CONSUMER.MSG.NEXT.POD.>", "$JS.API.CONSUMER.DELETE.POD.>" ] },
                     subscribe: { allow: [ "_INBOX.>" ] } } }
                 { user: "lm-verify", password: "{{_natsPassword}}", permissions: {
                     publish: { allow: [ "$JS.API.STREAM.INFO.POD", "$JS.API.CONSUMER.CREATE.POD.>", "$JS.API.CONSUMER.DELETE.POD.>", "$JS.API.CONSUMER.MSG.NEXT.POD.>" ] },

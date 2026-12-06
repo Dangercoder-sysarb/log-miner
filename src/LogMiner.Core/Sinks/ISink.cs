@@ -106,10 +106,58 @@ public interface ISink : IAsyncDisposable
     /// <summary>Asked before anything is sent: does the destination still have these messages? (Streams that are not in the answer: it cannot tell.)</summary>
     ValueTask<IReadOnlyDictionary<string, ReceiptState>> VerifyAsync(IReadOnlyDictionary<string, string> receipts, CancellationToken ct) => ValueTask.FromResult<IReadOnlyDictionary<string, ReceiptState>>(new Dictionary<string, ReceiptState>());
 
+    /// <summary>
+    /// What the destination holds of each of these streams (<see cref="StreamHolding"/>): the newest change of the stream's identity (never a heartbeat, never a
+    /// row or marker of a historical load), and whether it holds a message of the same database but another identity stored after everything of this one.
+    /// Asked before anything is sent, for the positions an earlier run saved, and when a receipt is lost. The source compares it with its own history: a
+    /// source that went back without anything in it saying so (a whole-server restore gives the same positions and ids to other changes) is told apart
+    /// that way, and so is a destination that went back further than the safe position. A stream that is not in the answer: the destination cannot tell
+    /// (the default, so that a sink without it keeps working; also when the answer would be ambiguous, e.g. two databases whose changes go to the same
+    /// place). <b>Newest</b> is the newest change of the identity it holds (the highest position): a destination that stores messages in the order they
+    /// were sent and drops one it already holds has it last (Postgres; the spool within its de-duplication window; JetStream only while a change sent
+    /// again is inside its duplicate window: after that it is stored again, after newer ones, design.md "Not covered"). What a destination holds after it went back must be a prefix of what it had
+    /// stored (it loses a tail, never a message in the middle). A destination that gives receipts gives the change's
+    /// (<see cref="HeldChange.Receipt"/>): the position written back after a loss keeps it, so a destination that goes back further before anything new was
+    /// acknowledged is noticed, too. A sink that wraps another forwards it (as <see cref="SpoolSink"/> does): with the default the wrapped destination
+    /// would say nothing, and the build does not notice.
+    /// </summary>
+    /// <param name="streams">The streams (<see cref="SinkMessage.Database"/>), each with what is asked about it (<see cref="StreamQuery"/>).</param>
+    /// <param name="ct">Cancels.</param>
+    ValueTask<IReadOnlyDictionary<string, StreamHolding>> NewestChangesAsync(IReadOnlyDictionary<string, StreamQuery> streams, CancellationToken ct) => ValueTask.FromResult<IReadOnlyDictionary<string, StreamHolding>>(new Dictionary<string, StreamHolding>());
+
     /// <summary>After <see cref="StartAsync"/>, for the log: null when the destination keeps only the newest heartbeat of a stream (or cannot tell);
     /// otherwise that it keeps every one, and how to change that, in a sentence.</summary>
     string? HeartbeatRetention => null;
 }
+
+/// <summary>What is asked of a destination about one stream (<see cref="ISink.NewestChangesAsync"/>).</summary>
+/// <param name="Destinations">Where its changes go: <see cref="SinkMessage.Destination"/> with the parts that differ between its messages as <c>*</c> (for
+/// JetStream a subject filter).</param>
+/// <param name="Stream">The stream's identity as its changes carry it (<see cref="SinkMessage.Stream"/>).</param>
+/// <param name="IdPrefix">What the ids of the stream's messages begin with (<see cref="SinkMessage.MessageId"/>: its database and its identity). A message of
+/// the same database whose id begins otherwise is of another identity of it: an earlier one, or a later one the source made after a state it had saved
+/// went back.</param>
+/// <param name="Receipt">The receipt stored with the stream's position (<see cref="ISink.ReceiptOf"/>), if any: a message of this identity the destination
+/// acknowledged, which it may use to tell what it stored after it.</param>
+public sealed record StreamQuery(string Destinations, string Stream, string IdPrefix, string? Receipt = null);
+
+/// <summary>What a destination holds of one stream (<see cref="ISink.NewestChangesAsync"/>).</summary>
+/// <param name="Newest">The newest change of the stream's identity it holds (null: none; or not looked for, when <paramref name="Later"/> says enough).</param>
+/// <param name="Later">A message of the same database but another identity that it stored after every message of this identity it holds (null: none, or it
+/// holds nothing of this identity): the stream's position is from before the source made that identity, so the state it was saved in went back.</param>
+/// <param name="Failure">Why it could not be asked now (the destination slow, a permission missing): the stream is not started until it can be, since it may
+/// have gone back. <paramref name="Newest"/> and <paramref name="Later"/> say nothing then.</param>
+public sealed record StreamHolding(HeldChange? Newest, HeldChange? Later = null, string? Failure = null);
+
+/// <summary>A change as a destination holds it (<see cref="ISink.NewestChangesAsync"/>): what it was sent, as far as it keeps it.</summary>
+/// <param name="MessageId">Its <see cref="SinkMessage.MessageId"/>.</param>
+/// <param name="Headers">Its <see cref="SinkMessage.Headers"/>.</param>
+/// <param name="Payload">Its <see cref="SinkMessage.Payload"/>.</param>
+/// <param name="Position">Its <see cref="SinkMessage.Position"/>, when the destination keeps it.</param>
+/// <param name="Receipt">What <see cref="ISink.ReceiptOf"/> would give for it, had it been the newest message acknowledged of its stream, when the destination
+/// gives receipts: a position that goes back to it keeps it, so that the next start asks again whether the destination still has it.</param>
+public sealed record HeldChange(string MessageId, IReadOnlyList<KeyValuePair<string, string>> Headers, ReadOnlyMemory<byte> Payload, StreamPosition? Position = null,
+                                string? Receipt = null);
 
 public enum ReceiptState
 {

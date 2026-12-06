@@ -118,6 +118,7 @@ starts over.
 | `logminer_databases` | | `{database}` | captured databases | a database created, dropped, restored, included |
 | `logminer_databases_faulted` | | `{database}` | captured databases whose stream has failed and is tried again | a stream that cannot go on (the health line says why); back when its retry works |
 | `logminer_databases_not_opened` | | `{database}` | included databases that cannot be opened and are not captured | single user, restoring, offline |
+| `logminer_databases_not_compared` | | `{database}` | captured databases the destination said nothing comparable of at their take-over: a whole-server restore is noticed for them from the log alone | at each take-over (every start, every database that comes back); `NOT COMPARED` in the log, the first five by name, and in the health line (below) |
 | `logminer_databases_with_untracked_tables` | | `{database}` | captured databases with tables that are not CDC-enabled | a table without CDC (its changes are not captured) |
 | `logminer_open_transactions` | | `{transaction}` | transactions read and not yet committed | |
 | `logminer_last_published_timestamp_seconds` | | `s` | when the newest event was acknowledged (0: nothing yet; it printed 0001-01-01, -62135596800, before) | with every batch; the newest the process saw |
@@ -285,6 +286,14 @@ How they are built:
   nothing. `LogMinerGapRecorded` is `increase(logminer_gaps_total[1h]) > 0 or (logminer_gaps_total > 0 unless present_over_time(logminer_gaps_total[1h]
   offset 1h))`: a series with samples in the hour before the last is not new, also after a hole in the samples (a Prometheus restart; with an instant an
   hour ago a hole of 5 minutes was enough to page for an old gap). Tested.
+* **No alert on `logminer_databases_not_compared`.** At every take-over the miner compares each database's position with what the destination holds of
+  its stream (design.md, section 3, *Backups and restores*). A database it could not compare (the destination cannot tell: a sink without the member, a
+  template whose subjects several databases share, a look back past more than 100,000 messages; or it holds no change of the stream any more although it
+  acknowledged some, as a stream with a `MaxAge` does of every database quiet for longer) is still compared with its log: a position beyond the end of
+  the log, or not of the log, is noticed; a position that went back with the server is not. That is a state of the setup, not an event: with a `MaxAge`
+  it is above 0 for good, and an operator can do nothing about it at 3 a.m. So no rule; the gauge is for a dashboard, and the health line says
+  `<n> database(s) were not compared with the destination at their take-over, e.g. <database>`. A whole-server restore that is noticed fires
+  `LogMinerGapRecorded`.
 * **Thresholds to set for your instance**: the log's size (4 GiB), how long it may be held (1 h: a few log backup intervals), the age of the last log
   backup (6 h, and less than the interval of full backups, which set that time too), the publish lag (60 s), the heartbeat rules' windows (longer than
   `Heartbeat:IntervalSeconds`: a database tries one heartbeat per interval, and a window without one cannot see it fail).
@@ -330,13 +339,24 @@ host), drop this alert.
 Runs end with an error again and again. Each starts over from the saved position (repetitions, nothing lost), but it captures little meanwhile.
 * The log's `capture stopped (...)` lines: the lease lost (the state database, the network to SQL Server), the sink failed (NATS), a part of the engine
   stopped.
+* `SQL Server started again since this run began (...): it may have come back from older disks`, or `the log ends at ..., before ... which was read
+  earlier: the database was put back to an earlier state` (error 50004 of the reader): the run ends **on purpose**, so that the next one compares every
+  database with the destination before anything is read or sent (a whole-server restore takes SQL Server back without a RESTORE, design.md section 3).
+  After an ordinary restart of SQL Server it is one run (counted in `logminer_runs_failed_total` like any other), and the next run notices nothing; after
+  a restore the next run records a gap for each database that went back ([LogMinerGapRecorded](#logminergaprecorded)). Again and again: SQL Server
+  restarting again and again, which its own log shows.
 
 ### LogMinerGapRecorded
 
 A gap was recorded: changes of a database (or a table) may be missing between two positions, and consumers may not have them. The stream went on.
 * `SELECT * FROM logminer.dbo.gaps WHERE acknowledged = 0;`: `continuity` and `reason` say what happened: the database was restored or re-created,
   somebody else released the log (a CDC capture job, a Log Reader Agent, `sp_repldone` by hand), CDC was disabled and enabled again on a table, rows were
-  moved by `ALTER TABLE ... SWITCH`, the destination lost what it acknowledged.
+  moved by `ALTER TABLE ... SWITCH`, the destination lost what it acknowledged, **the database was put back to an earlier state without a restore**.
+* That last one (`continuity` `Broken`, the reason names the old and the new identity, `<incarnation>~<n>.<tag>`): a whole-server restore (a VM restore,
+  Instant Recovery, a snapshot of the disks put back), or a position kept elsewhere that is beyond the end of the database's log. The database goes on as
+  a new generation of its stream, from where its log begins: consumers see a new `source.incarnation` on the same subjects, its heartbeats under it too,
+  and a load ([nats.md](nats.md#when-changes-may-be-missing)). Every database that went back has a gap of its own; they all come at the next start. If
+  nobody restored the server, find out who put its disks back.
 * With `OnGap=Resync` (the default, `resync = 1`) a historical load was requested: `SELECT * FROM logminer.dbo.snapshot_requests` until `done`.
   Consumers converge with it (docs/nats.md, *Historical loads*). With `Continue`, request one yourself (README, *Historical loads*).
 * Find who released the log, if that was the reason ([LogMinerForeignRelease](#logminerforeignrelease)), and stop it.
@@ -541,8 +561,8 @@ normal wait reason of a captured database; alert on the size.
 *Measured* (2026-12-06, SQL Server 2022 CU28 on Linux, the lab container; this host):
 * OTLP into Prometheus 3.16.0 (`--web.enable-otlp-receiver`, default translation) against `/metrics` scraped by the same Prometheus, from the real
   service: the same 36 `logminer_*` series names; labels `job` and `instance` on both ways, `logminer_server` when promoted, `reason` and `le` where they
-  belong; `target_info` carries the resource. (Two gauges came after that measurement, `logminer_log_held_over_limit_databases` and
-  `logminer_stream_wait_max_seconds`, named by the same code; not measured again.)
+  belong; `target_info` carries the resource. (Three gauges came after that measurement, `logminer_log_held_over_limit_databases`,
+  `logminer_stream_wait_max_seconds` and `logminer_databases_not_compared`, named by the same code; not measured again.)
 * After a run ended (its lease session killed, NATS stopped), the SDK sent no more points of the active-only series (the newest 49 s old), and Prometheus
   still returned them; the scraped ones were gone. The log series went on through a minute of runs that failed as they started (Retrying, Starting): the
   newest sample 1 s old scraped, 2 s old over OTLP.
@@ -562,7 +582,9 @@ metrics with the resource; the standard variables, `OTEL_RESOURCE_ATTRIBUTES` wi
 wrong settings of the variables used are exit code 2, generic ones the metrics do not use are not checked; where the metrics go and a failing export are
 in the log), `MonitoringTests` (the real service on the lab: log held by REPLICATION in size and age on the active instance and on a standby whose lease
 is held, the standby naming the database in its own log, released after the takeover; a log backup resets the age; a gap the engine records itself is
-counted; no doorbell gauge with push off), `LogHoldsTests` (the statement with a database snapshot present; no backup age without a backup, kept through
+counted, and so is the gap of a database whose position is beyond the end of its log (a server that went back), whose new generation goes on; no doorbell
+gauge with push off), `TakeOverTests` (the gap of a destination that lost what it acknowledged and cannot tell how much is in the process's totals),
+`PluginTests` (failed runs counted in `logminer_runs_failed_total`), `LogHoldsTests` (the statement with a database snapshot present; no backup age without a backup, kept through
 a rename; one or two samples that miss are no break; a new process counts what is held from its first sample), `MonitoringRulesTests` and promtool (the
 rules, among them a crash loop, one instance gone among several, the log held across a rollout, the log not sampled, a stalled stream, an old gap after
 a hole in the samples), `ReleaseLagTests` (the release lag, three mutants caught; what waits for the next captured change is not counted).
