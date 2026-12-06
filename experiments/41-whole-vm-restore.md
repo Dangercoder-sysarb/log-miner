@@ -27,7 +27,8 @@ Phase 2's transactions have exactly the positions, transaction ids and begin pos
 (recovery fork + creation time) does not change. A message id `server:db:incarnation:commit_lsn:seq` therefore names a phase-1 change and a phase-2
 change alike: JetStream drops the second as a duplicate inside its window, and a consumer that keeps a high-water mark per incarnation passes over
 every phase-2 change at or below the newest phase-1 position. Only the rows and the commit time (`[End Time]`) differ. A position, a transaction id
-or a begin position cannot tell the two histories apart; the commit time and the contents can, and only something that survived the restore
+or a begin position cannot tell the two histories apart; the commit time and the contents can (the probe did not print `[End Time]`; the
+messages `WholeServerRestoreTests` finds for one position show both: 10:34:03.480Z and 10:34:12.007Z), and only something that survived the restore
 (the destination) still knows the first history.
 
 With less regular work the positions after a restore do not coincide one for one, but they cover the same range: whatever is written after the

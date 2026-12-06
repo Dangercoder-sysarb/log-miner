@@ -224,9 +224,12 @@ silently at the oldest record.
   foreign release is logged as an error and counted in health.
 * **Bounded.** When a caught-up stream's bookmark holds more than `MaxHeldLogMb` (64; worst case that times the number of databases) because
   other tables are busy, it is released too (recorded in the checkpoint first); until the next captured change a truncation beyond the
-  position is then reported as `Unknown`. Only when the log begins in the bookmark's VLF, that is once a log backup (in SIMPLE a checkpoint)
-  has cut it there: SQL Server names one reason for a held log and says REPLICATION also while log backups fail (*measured*), when releasing
-  the bookmark would free nothing. So it goes one log backup later than it used to.
+  position is then reported as `Unknown`. Only when the log begins in the bookmark's VLF, that is once a log backup (in SIMPLE a checkpoint) has
+  cut it there: SQL Server names one reason for a held log and says REPLICATION also while log backups fail (*measured*), when releasing the bookmark
+  would free nothing. So it goes one log backup later than it used to. A limit (not seen, inferred): SQL Server may hold replicated log from the block
+  of a checkpoint just before the bookmark (`DBCC OPENTRAN` reports that, *measured*); when that block ends the VLF before the bookmark's, the
+  bookmark stays until the next captured change. (Comparing with `DBCC OPENTRAN`'s position instead let the bookmark go while log backups failed,
+  because older unreleased transactions shared the VLF of the last log backup: *measured*.)
 * **One table.** CDC disabled and enabled again on a table (e.g. to change its column list) leaves no trace of the changes in between. It is
   noticed from `cdc.change_tables.start_lsn`: a table none of whose capture instances was there before was not captured continuously
   (creating a second instance before dropping the first is). A table that is captured later than the database's stream is reported the same
@@ -335,7 +338,8 @@ FILEGROWTH ...)` fails with 9002. `sp_repldone @reset = 1` frees it at once by g
 **Failing log backups.** With log backups failing (an unwritable path, error 3201) SQL Server reported REPLICATION while the miner held its bookmark and
 the log was 9.7 MB, then LOG_BACKUP (16.8 to 45 MB). The hold check used to take REPLICATION and a large log as "the bookmark holds the log" and released
 the bookmark too (1 of 6 checks), which frees nothing while log backups fail and leaves a later truncation unverifiable. It now releases the bookmark
-only when the log begins in the bookmark's VLF; otherwise something older holds it.
+only when the log begins in the bookmark's VLF; otherwise something older holds it. A bookmark that alone holds a large log (14 MB, log backups working)
+is still released.
 
 **One database restored.** The restore changes the recovery fork (point in time with and without KEEP_CDC, snapshot revert): the old position is of
 another incarnation, a `Broken` gap is recorded with a load, and the stream goes on under the new incarnation from SQL Server's oldest unreleased
@@ -351,9 +355,9 @@ a load - the log then says "someone else released the log", although it was the 
 (`Login failed`: the state database is in its connection string) until it is created again, empty; then `StartPosition.Auto` resumes from SQL Server's
 oldest unreleased transaction. Nothing was lost in either case.
 
-**A tail-log backup.** `BACKUP LOG ... WITH NORECOVERY` while the service read the database went through at once (in a first run it was refused
-with 3101, "exclusive access could not be obtained", because of the test's own idle pooled connections to the database: an application's open
-connections keep a database from being taken, the miner's do not, since it enters a database only while a read runs). The database was RESTORING;
+**A tail-log backup.** `BACKUP LOG ... WITH NORECOVERY` while the service read the database went through at once in 3 of 3 runs (in a first run it
+was refused with 3101, "exclusive access could not be obtained", because of the test's own idle pooled connections to the database: an application's
+open connections keep a database from being taken; the miner enters a database only while a read runs, so only a read at that very moment would). The database was RESTORING;
 the service logged `faulted ... cannot be opened. It is in the middle of a restore` and tried again, and the other database's changes arrived 0.4-0.5 s
 after they were written. `RESTORE DATABASE ... WITH RECOVERY` kept the recovery fork: the same incarnation, read on from the saved position, no gap,
 the consumer's copy was the table.
@@ -382,8 +386,9 @@ does not. (A host that is gone or paused as a whole is another matter: its keep-
 A whole-VM restore, Instant Recovery, or a snapshot of the disks put back brings SQL Server back from older disks. Nothing is restored inside SQL
 Server, so nothing in it changes but the contents: the recovery fork and the creation time stay what they were, and the state database goes back
 with everything else. What is written afterwards takes **exactly the positions, transaction ids and begin positions** of what was written after the
-backup the first time (*measured*, `experiments/41`); only the rows and the commit time (`[End Time]`) differ. NATS, elsewhere, keeps what was
-published after the backup.
+backup the first time (*measured*, `experiments/41`); only the rows and the commit time differ (the stream then holds both for one position: the same
+`lsn`, `begin_lsn` and `xid`, another row and `commit_time`, e.g. 10:34:03.480Z and 10:34:12.007Z). NATS, elsewhere, keeps what was published after
+the backup.
 
 The service loses its lease when SQL Server goes away and starts a new run from the state database, which is consistent with the restored log: it
 reads on from there and publishes what is written after the restore under the **same incarnation**, so under message ids and positions it already
@@ -685,8 +690,9 @@ after 60 s; run to run, p99 varies between 7 and 14 ms):
   * **A full log** (9002, "full due to REPLICATION") means the miner or NATS is down: start them; the miner releases on a full log and the next log
     backup frees it. To free it sooner, give the log room: `ALTER DATABASE ... MODIFY FILE (NAME = ..., SIZE = ...)` or `ADD LOG FILE` (a change of
     `MAXSIZE`/`FILEGROWTH` is refused on a full log). **Never** `sp_repldone @reset = 1` and never switching CDC off: both give up what was not read.
-  * Restoring one database (also to a point in time, also a snapshot revert): a gap and a load follow by themselves. Under another name or on another
-    server CDC stays only with KEEP_CDC; without it, enable CDC again and drop its jobs (until then the health line lists the database as not capturable).
+  * Restoring one database (also to a point in time, also a snapshot revert): a gap and a load follow by themselves. Under another name CDC stays only
+    with KEEP_CDC (on another server: not measured); without it, enable CDC again and drop its jobs (until then the database is listed as not
+    capturable).
   * A tail-log backup (`WITH NORECOVERY`) of a captured database: it is RESTORING (faults in the log, tried again) until `RESTORE ... WITH RECOVERY`;
     then it goes on by itself.
   * The state database restored from an older backup: repetitions, or a gap with a load (whose reason says "someone else released the log": it was
