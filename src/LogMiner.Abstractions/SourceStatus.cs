@@ -17,8 +17,24 @@ public enum StreamState
 /// <param name="LastPublishedAt">When the newest of them was acknowledged (null: none yet).</param>
 /// <param name="Gaps">Gaps recorded since this run began: changes that may be missing.</param>
 /// <param name="OpenTransactions">Transactions read and not committed yet.</param>
+/// <param name="HeartbeatsSent">Heartbeats the destination acknowledged since this run began (see <see cref="HeartbeatStatus"/>).</param>
+/// <param name="HeartbeatFailures">Heartbeats that failed since this run began (the stream goes on).</param>
+/// <param name="LastHeartbeatAt">When the newest heartbeat was acknowledged.</param>
+/// <param name="HeartbeatError">Why the newest heartbeat that failed failed.</param>
+/// <param name="HeartbeatErrorAt">When.</param>
+/// <param name="HeartbeatStale">No heartbeat for three intervals: stuck, faulted, or not caught up.</param>
 public sealed record StreamStatus(string Name, StreamState State, string? Fault = null, DateTimeOffset? RetryAt = null, long EventsPublished = 0,
-                                  DateTimeOffset? LastPublishedAt = null, long Gaps = 0, long OpenTransactions = 0);
+                                  DateTimeOffset? LastPublishedAt = null, long Gaps = 0, long OpenTransactions = 0, long HeartbeatsSent = 0, long HeartbeatFailures = 0,
+                                  DateTimeOffset? LastHeartbeatAt = null, string? HeartbeatError = null, DateTimeOffset? HeartbeatErrorAt = null, bool HeartbeatStale = false);
+
+/// <summary>A source's heartbeats: every stream says how far its log was read, also when nothing of it changes, and its silence is the alarm. /metrics
+/// prints them as <c>logminer_heartbeat*</c>, and the health line says what is wrong.</summary>
+/// <param name="Interval">How often a stream sends one (zero: it sends none, and only the action below runs).</param>
+/// <param name="ActionRuns">Runs of the statement that makes every stream change (Debezium's heartbeat.action.query) since this run began.</param>
+/// <param name="ActionFailures">Of them, those that failed.</param>
+/// <param name="ActionError">The newest failure.</param>
+/// <param name="ActionErrorAt">When.</param>
+public sealed record HeartbeatStatus(TimeSpan Interval, long ActionRuns = 0, long ActionFailures = 0, string? ActionError = null, DateTimeOffset? ActionErrorAt = null);
 
 public enum MetricType { Gauge, Counter }
 
@@ -41,9 +57,9 @@ public enum MetricPlace
 /// <param name="Place">Where it is printed (the end by default).</param>
 public sealed record SourceMetric(string Name, MetricType Type, string Help, double Value, MetricPlace Place = MetricPlace.End);
 
-/// <summary>What the host serves of a source besides its phase: the streams (counted, summed and listed by the host the same for every source) and the
-/// source's own numbers.</summary>
-public sealed record SourceStatus(IReadOnlyList<StreamStatus> Streams, IReadOnlyList<SourceMetric> Metrics)
+/// <summary>What the host serves of a source besides its phase: the streams (counted, summed and listed by the host the same for every source), the
+/// source's own numbers, and its heartbeats (null: it sends none).</summary>
+public sealed record SourceStatus(IReadOnlyList<StreamStatus> Streams, IReadOnlyList<SourceMetric> Metrics, HeartbeatStatus? Heartbeats = null)
 {
     public static SourceStatus None { get; } = new([], []);
 }

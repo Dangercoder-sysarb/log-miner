@@ -283,6 +283,7 @@ public sealed class SpoolSink : ISink
 
     public async ValueTask<Task> SendAsync(IReadOnlyList<SinkMessage> messages, CancellationToken ct)
     {
+        if (messages.Any(m => m.Kind == SinkMessageKind.Heartbeat)) return await HeartbeatAsync(messages, ct);
         if (_fatal is { } f) throw new InvalidOperationException("spool failed", f);
         long bytes = 0;
         foreach (var m in messages)
@@ -316,6 +317,22 @@ public sealed class SpoolSink : ISink
         }
         return Wait(waitSeq);
     }
+
+    /// <summary>
+    /// Heartbeats do not go through the spool: it forwards strictly in order, so one that the destination refuses would hold up every database behind
+    /// it. With <see cref="SpoolAck.Delivered"/> what was sent before one was acknowledged because the destination has it, so it goes to the destination
+    /// directly, behind it. With <see cref="SpoolAck.Spooled"/> an acknowledgement only means that it is on this disk, and a heartbeat would claim that
+    /// the destination has what it may not have yet: refused.
+    /// </summary>
+    private ValueTask<Task> HeartbeatAsync(IReadOnlyList<SinkMessage> messages, CancellationToken ct)
+    {
+        if (messages.Any(m => m.Kind != SinkMessageKind.Heartbeat)) throw new ArgumentException("a heartbeat goes alone, not in a call with changes", nameof(messages));
+        if (_o.AckOn == SpoolAck.Spooled)
+            throw new InvalidOperationException("the spool acknowledges what is on its own disk (AckOn=Spooled), so it takes no heartbeat: it would claim more than the destination has");
+        return _inner.SendAsync(messages, ct);
+    }
+
+    public string? HeartbeatRetention => _inner.HeartbeatRetention;
 
     /// <summary>Adds an id to the bounded de-duplication window. Caller holds _appendLock (or runs during recovery).</summary>
     private void Remember(string id)

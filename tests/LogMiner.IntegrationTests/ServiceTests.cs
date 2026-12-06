@@ -137,12 +137,145 @@ public sealed class ServiceTests : IAsyncLifetime, IDisposable
         INatsJSStream stream;
         try { stream = await new NatsJSContext(nats).GetStreamAsync("SVC"); } catch (NatsException) { return []; }
         var list = new List<(string, int)>();
-        for (var seq = stream.Info.State.FirstSeq; seq <= stream.Info.State.LastSeq && stream.Info.State.Messages > 0; seq++)
+        foreach (var (_, body) in await MessagesAsync(stream))
         {
-            using var doc = JsonDocument.Parse((await stream.GetAsync(new StreamMsgGetRequest { Seq = seq })).Message.Data);
-            list.Add((doc.RootElement.GetProperty("source").GetProperty("db").GetString()!, doc.RootElement.GetProperty("after").GetProperty("id").GetInt32()));
+            if (body.GetProperty("op").GetString() == "h") continue;
+            list.Add((body.GetProperty("source").GetProperty("db").GetString()!, body.GetProperty("after").GetProperty("id").GetInt32()));
         }
         return list;
+    }
+
+    /// <summary>Every message of the stream in its order, with its subject (what a roll-up removed is not there).</summary>
+    private static async Task<List<(string Subject, JsonElement Body)>> MessagesAsync(INatsJSStream stream)
+    {
+        var list = new List<(string, JsonElement)>();
+        for (var seq = stream.Info.State.FirstSeq; seq <= stream.Info.State.LastSeq && stream.Info.State.Messages > 0; seq++)
+        {
+            StreamMsgGetResponse got;
+            try { got = await stream.GetAsync(new StreamMsgGetRequest { Seq = seq }); }
+            catch (NatsJSApiException ex) when (ex.Error.Code == 404) { continue; }
+            using var doc = JsonDocument.Parse(got.Message.Data);
+            list.Add((got.Message.Subject, doc.RootElement.Clone()));
+        }
+        return list;
+    }
+
+    /// <summary>The heartbeats the stream holds (the newest of each database: the stream the service creates allows roll-ups).</summary>
+    private async Task<List<(string Subject, JsonElement Body)>> HeartbeatsAsync()
+    {
+        await using var nats = new NatsConnection(new NatsOpts { Url = $"nats://127.0.0.1:{_port}" });
+        try { return (await MessagesAsync(await new NatsJSContext(nats).GetStreamAsync("SVC"))).Where(m => m.Body.GetProperty("op").GetString() == "h").ToList(); }
+        catch (NatsException) { return []; }
+    }
+
+    private static double Metric(string metrics, string name) =>
+        double.Parse(metrics.Split('\n').Single(l => l.StartsWith(name + " ", StringComparison.Ordinal))[(name.Length + 1)..], System.Globalization.CultureInfo.InvariantCulture);
+
+    /// <summary>
+    /// The real service with LogMiner__Heartbeat__IntervalSeconds: every database's heartbeat on its own subject, after its changes, counted in /metrics;
+    /// a database whose stream faults (a transaction larger than it may buffer) goes silent, is counted stale, and the health line says so, while the
+    /// others go on.
+    /// </summary>
+    [Fact]
+    public async Task Heartbeats_of_the_service()
+    {
+        if (Nats is null) return;
+        var port = FreePort();
+        StartNats();
+        StartService(("HealthPort", port.ToString(System.Globalization.CultureInfo.InvariantCulture)), ("Heartbeat__IntervalSeconds", "1"), ("MaxBufferedMb", "1"));
+        await InsertAsync(1); await InsertAsync(2); await InsertAsync(3);
+        await ArrivedAsync(3);
+        string Subject(string db) => $"cdc.svc-{_tag}.{db}._heartbeat";
+        await UntilHeartbeatsAsync(beats => _databases.All(db => beats.Any(b => b.Subject == Subject(db))), "a heartbeat of every database");
+        // each database's newest heartbeat is behind its newest change (a walk of the stream may miss one that a roll-up just replaced: then again)
+        await UntilHeartbeatsAsync(beats => _databases.All(db => beats.LastOrDefault(b => b.Subject == Subject(db)) is { Subject: not null } b
+            && b.Body.GetProperty("heartbeat").GetProperty("last_commit_lsn").GetString() is { } last && string.CompareOrdinal(b.Body.GetProperty("source").GetProperty("lsn").GetString(), last) >= 0),
+            "heartbeats after the changes");
+        var metrics = await UntilAsync(port, "/metrics", 200, "heartbeats in /metrics", "logminer_heartbeats_total");
+        Assert.True(Metric(metrics, "logminer_heartbeats_total") >= 3, metrics);
+        Assert.Equal((0.0, 0.0, 0.0), (Metric(metrics, "logminer_heartbeat_failures_total"), Metric(metrics, "logminer_heartbeat_stale_databases"), Metric(metrics, "logminer_heartbeat_action_failures_total")));
+        Assert.InRange(Metric(metrics, "logminer_heartbeat_last_success_timestamp_seconds"), DateTimeOffset.UtcNow.AddMinutes(-1).ToUnixTimeSeconds(), DateTimeOffset.UtcNow.AddMinutes(1).ToUnixTimeSeconds());
+        Assert.Equal(0, Metric(metrics, "logminer_events_published_total") - 3); // heartbeats are no events
+
+        // more than 1 MB of row images in one transaction: that stream faults for good, the others go on
+        await TestServer.ExecAsync("INSERT dbo.t SELECT TOP (150000) 1000 + ROW_NUMBER() OVER (ORDER BY (SELECT 1)), 1 FROM sys.all_objects a CROSS JOIN sys.all_objects b;", _databases[0]);
+        await UntilAsync(port, "/metrics", 200, "the faulted database is stale", "logminer_heartbeat_stale_databases 1\n");
+        var total = Metric((await GetAsync(port, "/metrics")).Body, "logminer_heartbeats_total");
+        await UntilAsync(port, "/metrics", 200, "the stream is faulted", "logminer_databases_faulted 1\n"); // (a retry may be running at any moment)
+        await Task.Delay(5000); // two databases, one heartbeat a second each (plus the 250 ms at which a due one is noticed)
+        metrics = (await GetAsync(port, "/metrics")).Body;
+        Assert.True(Metric(metrics, "logminer_heartbeats_total") >= total + 4, $"the other two go on: {total} -> {Metric(metrics, "logminer_heartbeats_total")}");
+        Assert.Equal(1, Metric(metrics, "logminer_heartbeat_stale_databases"));
+        for (var i = 0; i < 50 && !Output.Contains("health: 1 database(s) have sent no heartbeat for 3 s", StringComparison.Ordinal); i++) await Task.Delay(100);
+        Assert.Contains($"health: 1 database(s) have sent no heartbeat for 3 s (stuck, faulted or not caught up), e.g. {_databases[0]}", Output, StringComparison.Ordinal);
+    }
+
+    /// <summary>LogMiner__Heartbeat__ActionQuery: the service runs it in every captured database once per interval, and with a CDC-enabled table quiet
+    /// databases publish changes.</summary>
+    [Fact]
+    public async Task The_heartbeat_action_query_of_the_service()
+    {
+        if (Nats is null) return;
+        foreach (var db in _databases)
+        {
+            await TestServer.ExecAsync("CREATE TABLE dbo.lm_heartbeat (id int NOT NULL PRIMARY KEY, beat datetime2 NULL); INSERT dbo.lm_heartbeat VALUES (1, NULL);", db);
+            // msdb's job metadata deadlocks when databases are set up concurrently (TestServer): what is retried has to be repeatable
+            await TestServer.RetryOnDeadlockAsync(() => TestServer.ExecAsync(
+                "IF NOT EXISTS (SELECT 1 FROM cdc.change_tables WHERE source_object_id = OBJECT_ID(N'dbo.lm_heartbeat')) EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'lm_heartbeat', @role_name = NULL;", db));
+            await TestServer.RetryOnDeadlockAsync(() => TestServer.ExecAsync("IF EXISTS (SELECT 1 FROM msdb.dbo.cdc_jobs WHERE database_id = DB_ID() AND job_type = N'capture') EXEC sys.sp_cdc_drop_job @job_type = N'capture';", db));
+            await TestServer.RetryOnDeadlockAsync(() => TestServer.ExecAsync("IF EXISTS (SELECT 1 FROM msdb.dbo.cdc_jobs WHERE database_id = DB_ID() AND job_type = N'cleanup') EXEC sys.sp_cdc_drop_job @job_type = N'cleanup';", db));
+        }
+        var port = FreePort();
+        StartNats();
+        StartService(("HealthPort", port.ToString(System.Globalization.CultureInfo.InvariantCulture)), ("Heartbeat__IntervalSeconds", "1"),
+            ("Heartbeat__ActionQuery", "UPDATE dbo.lm_heartbeat SET beat = SYSUTCDATETIME() WHERE id = 1"));
+        async Task<int> UpdatesAsync(string db)
+        {
+            await using var nats = new NatsConnection(new NatsOpts { Url = $"nats://127.0.0.1:{_port}" });
+            try { return (await MessagesAsync(await new NatsJSContext(nats).GetStreamAsync("SVC"))).Count(m => m.Subject == $"cdc.svc-{_tag}.{db}.dbo.lm_heartbeat" && m.Body.GetProperty("op").GetString() == "u"); }
+            catch (NatsException) { return 0; }
+        }
+        for (var i = 0; i < 300 && (await Task.WhenAll(_databases.Select(UpdatesAsync))).Any(n => n < 2); i++)
+        {
+            Assert.False(_service!.HasExited, "the service exited\n" + Output);
+            await Task.Delay(100);
+        }
+        Assert.All(await Task.WhenAll(_databases.Select(UpdatesAsync)), n => Assert.True(n >= 2, $"{n} updates of the heartbeat table\n{Output[Math.Max(0, Output.Length - 4000)..]}"));
+        var metrics = (await GetAsync(port, "/metrics")).Body;
+        Assert.Equal(0, Metric(metrics, "logminer_heartbeat_action_failures_total"));
+        Assert.Contains("heartbeat action query: run in every captured database every 1 s", Output, StringComparison.Ordinal);
+    }
+
+    /// <summary>Behind a spool: with AckOn=Delivered heartbeats pass it on to NATS; with AckOn=Spooled (positions in a file) they are off, with a warning.</summary>
+    [Theory]
+    [InlineData("Delivered")]
+    [InlineData("Spooled")]
+    public async Task Heartbeats_behind_a_spool(string ackOn)
+    {
+        if (Nats is null) return;
+        StartNats();
+        var state = ackOn == "Spooled" ? new[] { ("State__Type", "File"), ("State__File", Path.Combine(_dir, "state", "checkpoints.lmc")) } : [];
+        StartService([("Heartbeat__IntervalSeconds", "1"), ("Sink__Spool__Enabled", "true"), ("Sink__Spool__AckOn", ackOn), ("Sink__Spool__Directory", Path.Combine(_dir, "spool")), .. state]);
+        await InsertAsync(1); await InsertAsync(2); await InsertAsync(3);
+        await ArrivedAsync(3);
+        if (ackOn == "Delivered") await UntilHeartbeatsAsync(beats => beats.Count == 3, "a heartbeat of every database");
+        else
+        {
+            await Task.Delay(4000);
+            Assert.Empty(await HeartbeatsAsync());
+            Assert.Contains("heartbeats are off: the spool acknowledges what is on this host's disk (Sink:Spool:AckOn=Spooled)", Output, StringComparison.Ordinal);
+        }
+    }
+
+    private async Task UntilHeartbeatsAsync(Func<List<(string Subject, JsonElement Body)>, bool> condition, string what)
+    {
+        for (var i = 0; i < 300; i++)
+        {
+            if (condition(await HeartbeatsAsync())) return;
+            Assert.False(_service!.HasExited, "the service exited\n" + Output);
+            await Task.Delay(100);
+        }
+        Assert.Fail($"{what}: {string.Join("; ", (await HeartbeatsAsync()).Select(b => $"{b.Subject} {b.Body}"))}\n{Output[Math.Max(0, Output.Length - 6000)..]}");
     }
 
     private async Task ArrivedAsync(int count, int seconds = 60)

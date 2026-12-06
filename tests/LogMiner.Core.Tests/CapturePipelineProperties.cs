@@ -49,6 +49,7 @@ public class CapturePipelineProperties
             "foreign-release", "gap", "resumed-after-truncation", "engine-forgets",
             "checkpoint-while-preparing", "fault-while-preparing", "crash-while-preparing", "nothing-left-of-it", "power-failure-with-loss", "rewound-to-safe",
             "settled-in-block", "refused-in-block", "load-arrived-whole",
+            "heartbeat", "heartbeat(spool)", "heartbeats-fail", "heartbeat-failed, stream on", "latest-silent-catch-up",
         ];
         var report = string.Join(" | ", Coverage.OrderBy(k => k.Key).Select(k => $"{k.Key}={k.Value}"));
         var missing = required.Where(r => !Coverage.ContainsKey(r)).ToList();
@@ -64,7 +65,12 @@ public class CapturePipelineProperties
         var finalFailures = preexisting > 0 ? tc.Draw(Generators.Integers().Min(0).Max(3), "failuresDuringFinalSnapshot") : 0;
         var maxRows = tc.Draw(Generators.Integers().Min(2).Max(40), "maxRowsPerRead");
         var maxBatch = tc.Draw(Generators.Integers().Min(1).Max(8), "maxBatchEvents");
-        using var m = new PipelineMachine(useSpool, preexisting, finalFailures, maxRows, maxBatch, delayed: tc.Draw(Generators.Booleans(), "delayedRelease"));
+        // 0: no heartbeats, 1: at every pump that may send one, 2: once per interval of the model's clock
+        var heartbeats = tc.Draw(Generators.Integers().Min(0).Max(2), "heartbeats");
+        var delivered = useSpool && tc.Draw(Generators.Booleans(), "spoolAcknowledgesDelivered");
+        // a "Latest" start that does not know where the log ends catches up silently first
+        var unknownEnd = preexisting > 0 && tc.Draw(Generators.Booleans(), "latestWithoutTheEndOfTheLog");
+        using var m = new PipelineMachine(useSpool, preexisting, finalFailures, maxRows, maxBatch, delayed: tc.Draw(Generators.Booleans(), "delayedRelease"), heartbeats, delivered, unknownEnd);
         Stateful.Run(m, tc, new StatefulOptions { StepCount = 60 });
         m.Settle();
     }
@@ -118,6 +124,30 @@ public class CapturePipelineProperties
     {
         using var m = new PipelineMachine(useSpool: false, preexistingRows: 0, delayed: true);
         m.LostAndTruncatedInTheFirstSeconds();
+        m.Settle();
+        Assert.Equal(1, m.Gaps);
+    }
+
+    /// <summary>Found by the model: a load's markers are acknowledged before any log was read, so the position that is saved has no safe position to go
+    /// back to, and the destination loses them in a power failure. What the engine does then (CaptureEngine.CheckReceiptsAsync): a gap of unknown
+    /// extent is recorded, everything SQL Server still holds is published again, and the load is requested again.</summary>
+    [Fact]
+    public void What_is_lost_before_there_is_a_safe_position_is_published_again()
+    {
+        using var m = new PipelineMachine(useSpool: false, preexistingRows: 0, delayed: true);
+        m.LostBeforeThereIsASafePosition();
+        m.Settle();
+        Assert.Equal(1, m.Gaps);
+    }
+
+    /// <summary>Found with the model: the same, and somebody else has released the log meanwhile, also beyond the position, and it was truncated. The gap
+    /// that was recorded reached up to the position only, and the stream went on from wherever the log began, so the changes behind the position that
+    /// were gone were missing outside any recorded gap. The gap reaches up to where reading starts again.</summary>
+    [Fact]
+    public void What_somebody_else_released_while_there_was_no_safe_position_is_inside_the_gap()
+    {
+        using var m = new PipelineMachine(useSpool: false, preexistingRows: 0, delayed: true);
+        m.LostBeforeThereIsASafePosition(releasedByOthers: true);
         m.Settle();
         Assert.Equal(1, m.Gaps);
     }
@@ -752,6 +782,7 @@ public class CapturePipelineProperties
             await Task.Yield();
             var snapshot = _log.ToList();
             _blockClosed = true;
+            (LastReadReachedEnd, LastReadThrough) = (snapshot.Count == 0, default);
             if (snapshot.Count == 0) yield break;
             // like the engine source: behind a settled position the beginning of its log block may be missing
             if (settled && start is { } s && s < snapshot[0].Lsn && _logBlockOf[s] == _logBlockOf[snapshot[0].Lsn]) { Cover("settled-in-block"); start = null; }
@@ -763,10 +794,16 @@ public class CapturePipelineProperties
             {
                 if (r.Lsn < from || (r.Lsn != from && !PassesServerFilter(r))) continue;
                 if (n++ >= maxRows) yield break;
+                LastReadThrough = r.Lsn;
                 // the record a read starts at always comes, as a marker if it is nothing else (so the beginning of the log is known from the first row on)
                 yield return PassesServerFilter(r) ? r : new LogRecord { Lsn = r.Lsn, Operation = LogOperation.Other, Context = LogContext.Null, TransactionId = r.TransactionId };
             }
+            LastReadReachedEnd = true;
         }
+
+        /// <summary>The last read returned everything the log had when it began, and this was the last record it returned.</summary>
+        public bool LastReadReachedEnd { get; private set; }
+        public Lsn LastReadThrough { get; private set; }
 
         /// <summary>The catalog as of now, and (like the engine source) layouts as of every LSN from <paramref name="from"/> on - and not before.</summary>
         public Task VerifyAsync(DatabaseRef database, CancellationToken ct) => Task.CompletedTask;
@@ -811,6 +848,8 @@ public class CapturePipelineProperties
         public bool ForgetsLongTransactions { get; set; }
 
         public Lsn LastLsn => _log.Count == 0 ? default : _log[^1].Lsn;
+        /// <summary>log_min_lsn: the record the log begins with (empty: the one it will begin with).</summary>
+        public Lsn Oldest => _log.Count == 0 ? End() : _log[0].Lsn;
         public IReadOnlyList<Lsn> Records => _log.Select(r => r.Lsn).ToList();
         public Lsn LastReplicatedCommitNot(Func<Lsn, bool> excluded) => _replicatedCommits.LastOrDefault(c => !excluded(c.Commit)).Commit;
 
@@ -906,10 +945,16 @@ public class CapturePipelineProperties
         private readonly bool _delayed;
         private DateTimeOffset _now = DateTimeOffset.UnixEpoch + TimeSpan.FromDays(1);
 
-        public PipelineMachine(bool useSpool, int preexistingRows, int finalFailures = 0, int maxRows = 7, int maxBatch = 3, bool delayed = false)
+        public PipelineMachine(bool useSpool, int preexistingRows, int finalFailures = 0, int maxRows = 7, int maxBatch = 3, bool delayed = false, int heartbeats = 0,
+                               bool spoolDelivered = false, bool latestUnknownEnd = false)
         {
             _delayed = delayed && !useSpool;
-            _settings = new() { StartPosition = StartPosition.Earliest, MaxRowsPerRead = maxRows, MaxBatchEvents = maxBatch };
+            _heartbeats = heartbeats;
+            var (interval, clock) = heartbeats switch { 1 => (TimeSpan.FromTicks(1), TimeProvider.System), 2 => (Interval, (TimeProvider)new ModelClock(this)), _ => (TimeSpan.Zero, TimeProvider.System) };
+            _settings = new() { StartPosition = StartPosition.Earliest, MaxRowsPerRead = maxRows, MaxBatchEvents = maxBatch, HeartbeatInterval = interval, Time = clock };
+            _remote.OnHeartbeat = CheckHeartbeat;
+            _spoolDelivered = spoolDelivered;
+            _latestUnknownEnd = latestUnknownEnd;
             _finalFailures = finalFailures;
             _useSpool = useSpool;
             _db = new SimulatedLog(() => Sync(() => _store.LoadAsync("db", CancellationToken.None))?.LastCommitLsn ?? default);
@@ -926,18 +971,115 @@ public class CapturePipelineProperties
         private DatabaseCapture NewCapture()
         {
             var position = Sync(() => _store.LoadAsync("db", CancellationToken.None));
-            // what the engine does before anything is sent
+            var loadAgain = false;
+            // what the engine does before anything is sent (CaptureEngine.CheckReceiptsAsync)
             if (position?.Receipt is { } receipt && Sync(() => _remote.VerifyAsync(new Dictionary<string, string> { ["db"] = receipt }, CancellationToken.None).AsTask())["db"] == ReceiptState.Lost)
             {
-                Cover("rewound-to-safe");
-                position = position.Rewound() ?? throw new Xunit.Sdk.XunitException($"there is no position to go back to: {position}");
-                // what it goes back to is still held by SQL Server, unless somebody else released it
-                Assert.True(!position.Held || _db.ForeignReleases > 0 || _db.ReleasedThrough < position.LastCommitLsn, $"going back to {position.LastCommitLsn}, but {_db.ReleasedThrough} is released");
+                if (position.Rewound() is { } earlier)
+                {
+                    Cover("rewound-to-safe");
+                    // what it goes back to is still held by SQL Server, unless somebody else released it
+                    Assert.True(!earlier.Held || _db.ForeignReleases > 0 || _db.ReleasedThrough < earlier.LastCommitLsn, $"going back to {earlier.LastCommitLsn}, but {_db.ReleasedThrough} is released");
+                    position = earlier;
+                }
+                else
+                {
+                    // Nothing was looked at yet (a load's markers were acknowledged before any log was read, say): everything SQL Server still holds is
+                    // published again from its oldest record, and what began before that record is a gap of unknown extent.
+                    Cover("lost-before-safe");
+                    Assert.True(_powerFailures > 0, "a receipt is lost although the destination lost nothing"); // no gap invented
+                    var oldest = _db.Oldest;
+                    Sync(() => new GapRecorder(this).RecordAsync(new CaptureGap("db", position.Incarnation, default, oldest, LogContinuity.Unknown,
+                        "the destination lost what it had acknowledged before there was a position to go back to", DateTimeOffset.UtcNow), true, CancellationToken.None));
+                    position = position.StartingOver(oldest);
+                }
+                loadAgain = _snapshotCount > 0; // the loads that had ended shortly before are requested again (SnapshotRequests.RequestAgainAsync)
                 _store.Rewinding = true;
                 Sync(() => _store.SaveAsync([position], CancellationToken.None));
                 _store.Rewinding = false;
             }
-            return new(5, "db", "inc1", position, _start, _start == StartPosition.Latest ? _db.LogEnd : default);
+            if (position is null && _start == StartPosition.Latest && _latestUnknownEnd) Cover("latest-silent-catch-up");
+            var capture = new DatabaseCapture(5, "db", "inc1", position, _start, _start == StartPosition.Latest && !_latestUnknownEnd ? _db.LogEnd : default);
+            if (loadAgain) capture.RequestSnapshot(NewSnapshot($"again{++_snapshotCount}", 3));
+            return capture;
+        }
+
+        private readonly bool _spoolDelivered, _latestUnknownEnd;
+        private readonly int _heartbeats;
+
+        /// <summary>The model's time: what the release interval is waited for with, and (heartbeats once per interval) when one is due.</summary>
+        private sealed class ModelClock(PipelineMachine m) : TimeProvider
+        {
+            public override DateTimeOffset GetUtcNow() => m._now;
+            public override long GetTimestamp() => m._now.UtcTicks;
+            public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        }
+
+        /// <summary>The first thing a heartbeat said that is not true (thrown at the next step: inside the sink it would count as a failed heartbeat).</summary>
+        private string? _heartbeatLie;
+        private (DatabaseCapture Capture, DateTimeOffset At)? _lastHeartbeat;
+
+        /// <summary>
+        /// When a heartbeat is handed over: the read before it reached the end of the log and ended at the record it names; a "Latest" start had its start
+        /// point durable; it does not go through a spool that acknowledges on its own disk; every committed change up to that record that is to be published
+        /// at all (not in a recorded gap, not before the stream began) was acknowledged before it; its last commit is that of a change acknowledged before it;
+        /// once per interval at most.
+        /// </summary>
+        private void CheckHeartbeat(SinkMessage m)
+        {
+            Cover(_useSpool ? "heartbeat(spool)" : "heartbeat");
+            using var doc = JsonDocument.Parse(m.Payload);
+            var root = doc.RootElement;
+            var through = Lsn.Parse(root.GetProperty("source").GetProperty("lsn").GetString()!);
+            var last = root.GetProperty("heartbeat").GetProperty("last_commit_lsn") is { ValueKind: JsonValueKind.String } l ? Lsn.Parse(l.GetString()!) : (Lsn?)null;
+            string? Lie()
+            {
+                if (root.GetProperty("op").GetString() != "h") return "a heartbeat whose op is not h";
+                if (_useSpool && !_spoolDelivered) return "a heartbeat through a spool that acknowledges what is on its own disk";
+                if (!_db.LastReadReachedEnd || _db.LastReadThrough != through)
+                    return $"a heartbeat says the log was read through {through}, but the read before it {(_db.LastReadReachedEnd ? $"ended at {_db.LastReadThrough}" : "did not reach the end of the log")}";
+                if (_start == StartPosition.Latest && _store.First is null) return "a heartbeat before the start point of a Latest start was durable";
+                var acknowledged = new HashSet<(Lsn Commit, int Seq)>();
+                foreach (var a in _remote.Acknowledged)
+                {
+                    using var change = JsonDocument.Parse(a.Payload);
+                    if (change.RootElement.GetProperty("op").GetString() is not ("c" or "u" or "d")) continue;
+                    var src = change.RootElement.GetProperty("source");
+                    acknowledged.Add((Lsn.Parse(src.GetProperty("commit_lsn").GetString()!), src.GetProperty("seq").GetInt32()));
+                }
+                var since = _start == StartPosition.Latest ? _store.First!.LastCommitLsn : default;
+                foreach (var e in _db.Expected)
+                    if (e.CommitLsn <= through && e.CommitLsn > since && !InGap(e.CommitLsn) && !_db.GoneBeforeStart.Contains(e.CommitLsn) && !acknowledged.Contains((e.CommitLsn, e.Seq)))
+                        return $"a heartbeat says the log was read through {through} and everything up to there is acknowledged, but {e} is not";
+                if (last is { } commit && (commit > through || !acknowledged.Any(a => a.Commit == commit)))
+                    return $"the heartbeat's last_commit_lsn {commit} is not the commit of an acknowledged change at or before {through}";
+                if (_heartbeats == 2 && _lastHeartbeat is { } previous && ReferenceEquals(previous.Capture, _capture) && _now - previous.At < Interval)
+                    return $"two heartbeats {(_now - previous.At).TotalSeconds} s apart, the interval is {Interval.TotalSeconds} s";
+                return null;
+            }
+            _heartbeatLie ??= Lie();
+            _lastHeartbeat = (_capture, _now);
+        }
+
+        [Rule]
+        public void HeartbeatsFail(TestCase tc)
+        {
+            if (_heartbeats == 0) return;
+            for (var n = tc.Draw(Generators.Integers().Min(1).Max(3), "heartbeatFailures"); n > 0; n--)
+                _remote.ScriptHeartbeats([tc.Draw(Generators.SampledFrom(new[] { SinkOutcome.FailWithoutStore, SinkOutcome.FailAfterStore, SinkOutcome.Throw }), "heartbeatOutcome")]);
+            Cover("heartbeats-fail");
+        }
+
+        [Invariant]
+        public void Heartbeats_say_the_truth(TestCase tc) => Assert.True(_heartbeatLie is null, _heartbeatLie);
+
+        /// <summary>The receipt of a position names the newest change, never a heartbeat: a JetStream roll-up removes heartbeats, and the audit would then
+        /// stop every release.</summary>
+        [Invariant]
+        public void A_heartbeat_is_never_a_receipt(TestCase tc)
+        {
+            foreach (var receipt in new[] { _remote.ReceiptOf("db"), _store.Last?.Receipt })
+                Assert.False(receipt?.Contains(":hb:", StringComparison.Ordinal) == true, $"the receipt {receipt} is a heartbeat's");
         }
 
         /// <summary>Time passes: longer than the destination takes to have everything on disk.</summary>
@@ -964,7 +1106,7 @@ public class CapturePipelineProperties
         {
             _spool = new SpoolSink(_remote, new SpoolOptions
             {
-                Directory = _spoolDir, SegmentBytes = 4096, ForwardBatchMessages = 3, LiveQueueMessages = 4,
+                Directory = _spoolDir, AckOn = _spoolDelivered ? SpoolAck.Delivered : SpoolAck.Spooled, SegmentBytes = 4096, ForwardBatchMessages = 3, LiveQueueMessages = 4,
                 CursorFlushInterval = TimeSpan.FromMilliseconds(5), RetryMin = TimeSpan.FromMilliseconds(1), RetryMax = TimeSpan.FromMilliseconds(5),
             });
             Sync(() => _spool.StartAsync(CancellationToken.None));
@@ -1109,11 +1251,18 @@ public class CapturePipelineProperties
         private bool PumpOnce()
         {
             Cover("pump");
-            try { return Sync(() => _capture.PumpAsync(_db, _encoder, Sink, _settings, CancellationToken.None, _db, new GapRecorder(this))); }
+            var heartbeatFailures = _capture.HeartbeatFailures;
+            try
+            {
+                var more = Sync(() => _capture.PumpAsync(_db, _encoder, Sink, _settings, CancellationToken.None, _db, new GapRecorder(this)));
+                if (_capture.HeartbeatFailures > heartbeatFailures) Cover("heartbeat-failed, stream on");
+                return more;
+            }
             catch (Exception ex) when (ex is not Xunit.Sdk.XunitException)
             {
                 Cover("pump-fault:" + ex.GetType().Name);
                 _lastFault = ex.Message;
+                Assert.False(ex.ToString().Contains(FaultySink.HeartbeatRefused, StringComparison.Ordinal), $"a heartbeat that failed faulted the stream: {ex}");
                 // every layout is derivable in this model: needing a rewind to find one is a defect even if the retry succeeds
                 Assert.False(ex is CatalogHistoryException or UndecodableChangeException && !_expectUndecodable, $"{ex.GetType().Name}: {ex.Message}");
                 _capture.SetFault(ex);
@@ -1282,6 +1431,30 @@ public class CapturePipelineProperties
             _db.ForeignRelease();
             _db.UntrackedTransaction();
             _db.Truncate();
+            Assert.True(_remote.LoseTail(12) > 0);
+            _powerFailures++;
+            _capture = NewCapture();
+        }
+
+        /// <summary>A load of an empty table in an empty log: its markers are acknowledged before anything was read, and changes after them, before the
+        /// first look; then the power fails. <paramref name="releasedByOthers"/>: before that, somebody else released the log, also two changes behind the
+        /// position that were not read yet, and it was truncated.</summary>
+        public void LostBeforeThereIsASafePosition(bool releasedByOthers = false)
+        {
+            _capture.RequestSnapshot(NewSnapshot($"s{++_snapshotCount}", 3));
+            while (PumpOnce()) { }
+            Flush();
+            for (var i = 0; i < 3; i++) _db.CommitNewInsert();
+            while (PumpOnce()) { }
+            Flush();
+            Assert.Null(_capture.Durable!.Safe); // the premise
+            if (releasedByOthers)
+            {
+                for (var i = 0; i < 2; i++) _db.CommitNewInsert();
+                _db.ForeignRelease();
+                _db.UntrackedTransaction();
+                _db.Truncate();
+            }
             Assert.True(_remote.LoseTail(12) > 0);
             _powerFailures++;
             _capture = NewCapture();
@@ -1462,7 +1635,7 @@ public class CapturePipelineProperties
                 if (!seen.Add(m.MessageId)) continue;
                 using var doc = JsonDocument.Parse(m.Payload);
                 var root = doc.RootElement;
-                if (root.GetProperty("op").GetString() is "r" or "l") continue; // snapshot rows are checked by the replica comparison
+                if (root.GetProperty("op").GetString() is "r" or "l" or "h") continue; // snapshot rows are checked by the replica comparison; heartbeats have no row
                 var src = root.GetProperty("source");
                 int? V(string image) => root.GetProperty(image).ValueKind == JsonValueKind.Null ? null : root.GetProperty(image).GetProperty("v").GetInt32();
                 var id = (root.GetProperty("after").ValueKind != JsonValueKind.Null ? root.GetProperty("after") : root.GetProperty("before")).GetProperty("id").GetInt32();
@@ -1551,6 +1724,7 @@ public class CapturePipelineProperties
                 using var doc = JsonDocument.Parse(m.Payload);
                 var root = doc.RootElement;
                 var op = root.GetProperty("op").GetString();
+                if (op == "h") continue;
                 var load = root.GetProperty("source").TryGetProperty("snapshot", out var x) ? x.GetString() : null;
                 if (op == "l")
                 {

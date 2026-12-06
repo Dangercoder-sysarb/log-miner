@@ -4,6 +4,7 @@ using Hegel.Xunit;
 using LogMiner.Nats;
 using LogMiner.SqlServer;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Configuration;
 using NATS.Client.Core;
 using Xunit;
 
@@ -167,6 +168,10 @@ public sealed class ConfigurationTests : IDisposable
     [InlineData("LogMiner__Sql__Host=h|LogMiner__HealthPort=8080|LogMiner__HealthAddress=localhost", "HealthAddress 'localhost' is not an IP address")]
     [InlineData("LogMiner__Sql__Host=h|LogMiner__Source__Type=oracle", "unknown source type 'oracle'")]
     [InlineData("LogMiner__Sql__Host=h|LogMiner__Sink__Type=kafka", "unknown sink type 'kafka'")]
+    [InlineData("LogMiner__Sql__Host=h|LogMiner__Heartbeat__IntervalSeconds=60|LogMiner__Routing__DestinationTemplate=cdc.{server}.{db}.{table}", "Heartbeat:DestinationTemplate: the heartbeat destination template 'cdc.{server}.{db}._heartbeat' has as many parts as the destination template 'cdc.{server}.{db}.{table}'")]
+    [InlineData("LogMiner__Sql__Host=h|LogMiner__Heartbeat__IntervalSeconds=60|LogMiner__Heartbeat__DestinationTemplate=cdc.{server}._heartbeat", "has no {db}")]
+    [InlineData("LogMiner__Sql__Host=h|LogMiner__Heartbeat__ActionQuery=UPDATE dbo.lm_heartbeat SET beat = 1", "Heartbeat:ActionQuery runs once per Heartbeat:IntervalSeconds, which is 0")]
+    [InlineData("LogMiner__Sql__Host=h|LogMiner__Heartbeat__IntervalSeconds=-1", "Heartbeat:IntervalSeconds must not be negative")]
     public async Task The_service_exits_with_2_and_names_the_setting(string environment, string expected)
     {
         var info = new ProcessStartInfo(Executables.Service) { UseShellExecute = false, RedirectStandardError = true, RedirectStandardOutput = true, CreateNoWindow = true, WorkingDirectory = _dir };
@@ -180,6 +185,29 @@ public sealed class ConfigurationTests : IDisposable
         Assert.True(p.ExitCode == 2, $"exit code {p.ExitCode}:\n{text}");
         Assert.Contains(expected, text, StringComparison.Ordinal);
         Assert.DoesNotContain("S3cret-Value", text, StringComparison.Ordinal);
+    }
+
+    /// <summary>With heartbeats off (the default) their settings are not looked at: a destination template of four parts for tables stays as good as it was.</summary>
+    [Fact]
+    public void Heartbeat_settings_are_checked_when_heartbeats_are_on()
+    {
+        static string? Problem(params (string Key, string Value)[] settings)
+        {
+            var section = new ConfigurationBuilder()
+                .AddInMemoryCollection(settings.Append(("ServerName", "cfg")).Append(("Sql:Host", "h")).Select(s => new KeyValuePair<string, string?>("LogMiner:" + s.Item1, s.Item2))).Build().GetSection("LogMiner");
+            return new SqlServerSourceProvider().Problem(new LogMiner.Hosting.SourceContext
+            {
+                Settings = section, Section = section.GetSection("Source:Sqlserver"), Loggers = Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+                Log = Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance,
+            });
+        }
+        const string four = "cdc.{server}.{db}.{table}";
+        Assert.Null(Problem(("Routing:DestinationTemplate", four)));
+        Assert.Null(Problem(("Routing:DestinationTemplate", four), ("Heartbeat:DestinationTemplate", "anything goes while they are off")));
+        Assert.Contains("as many parts", Problem(("Routing:DestinationTemplate", four), ("Heartbeat:IntervalSeconds", "60")), StringComparison.Ordinal);
+        Assert.Null(Problem(("Routing:DestinationTemplate", four), ("Heartbeat:IntervalSeconds", "60"), ("Heartbeat:DestinationTemplate", "hb.{server}.{db}")));
+        Assert.Null(Problem(("Heartbeat:IntervalSeconds", "60"), ("Heartbeat:ActionQuery", "UPDATE dbo.lm_heartbeat SET beat = SYSUTCDATETIME()")));
+        Assert.Contains("ActionQueryTimeoutSeconds", Problem(("Heartbeat:IntervalSeconds", "60"), ("Heartbeat:ActionQueryTimeoutSeconds", "0")), StringComparison.Ordinal);
     }
 
     [Fact]

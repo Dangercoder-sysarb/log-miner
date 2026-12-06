@@ -23,10 +23,11 @@ public enum SinkOutcome
 /// </summary>
 public sealed class FaultySink : ISink
 {
-    private sealed class Batch(SinkOutcome outcome, int count)
+    private sealed class Batch(SinkOutcome outcome, IReadOnlyList<SinkMessage> messages)
     {
         public readonly SinkOutcome Outcome = outcome;
-        public readonly int Count = count;
+        public readonly int Count = messages.Count;
+        public readonly IReadOnlyList<SinkMessage> Messages = messages;
         public readonly TaskCompletionSource Tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int Done;
         public bool Failed;
@@ -55,6 +56,17 @@ public sealed class FaultySink : ISink
 
     public IReadOnlyList<SinkMessage> Stored { get { lock (_gate) return [.. _stored]; } }
     public int Pending { get { lock (_gate) return _pending.Count; } }
+
+    // ---- heartbeats: no receipt (as JetStreamSink), checked when they are handed over, and refused on purpose
+    private readonly List<SinkMessage> _acknowledged = [];
+    private readonly Queue<SinkOutcome> _heartbeatScript = new();
+
+    /// <summary>The messages of every call that was acknowledged, in that order: also those a power failure took later.</summary>
+    public IReadOnlyList<SinkMessage> Acknowledged { get { lock (_gate) return [.. _acknowledged]; } }
+    /// <summary>Called with every heartbeat that is handed over, on the sender's thread, before anything happens to it.</summary>
+    public Action<SinkMessage>? OnHeartbeat { get; set; }
+    /// <summary>What happens to the next heartbeats (the data's script is not touched by them).</summary>
+    public void ScriptHeartbeats(IEnumerable<SinkOutcome> outcomes) { lock (_gate) foreach (var o in outcomes) _heartbeatScript.Enqueue(o); }
 
     // ---- receipts, and a destination that acknowledges what is in memory and syncs now and then
     private int _epoch, _synced;
@@ -91,18 +103,22 @@ public sealed class FaultySink : ISink
     }
 
     public void Script(IEnumerable<SinkOutcome> outcomes) { lock (_gate) foreach (var o in outcomes) _script.Enqueue(o); }
-    public void Heal() { lock (_gate) _script.Clear(); }
+    public void Heal() { lock (_gate) { _script.Clear(); _heartbeatScript.Clear(); } }
 
     public Task StartAsync(CancellationToken ct) => Task.CompletedTask;
 
+    public const string HeartbeatRefused = "a heartbeat failed (scripted)";
+
     public ValueTask<Task> SendAsync(IReadOnlyList<SinkMessage> messages, CancellationToken ct)
     {
+        var heartbeat = messages.Any(m => m.Kind == SinkMessageKind.Heartbeat);
+        if (heartbeat) foreach (var m in messages) OnHeartbeat?.Invoke(m);
         lock (_gate)
         {
             Sends++;
-            var outcome = _script.Count > 0 ? _script.Dequeue() : SinkOutcome.Ack;
-            if (outcome == SinkOutcome.Throw) return ValueTask.FromException<Task>(new IOException("connection refused (scripted)"));
-            var batch = new Batch(outcome, messages.Count) { Epoch = _epoch };
+            var outcome = heartbeat ? (_heartbeatScript.Count > 0 ? _heartbeatScript.Dequeue() : SinkOutcome.Ack) : _script.Count > 0 ? _script.Dequeue() : SinkOutcome.Ack;
+            if (outcome == SinkOutcome.Throw) return ValueTask.FromException<Task>(new IOException(heartbeat ? HeartbeatRefused : "connection refused (scripted)"));
+            var batch = new Batch(outcome, messages) { Epoch = _epoch };
             if (messages.Count == 0) batch.Tcs.SetResult();
             for (var i = 0; i < messages.Count; i++) _pending.AddLast(new Item(messages[i], batch, i));
             Monitor.PulseAll(_gate);
@@ -141,7 +157,7 @@ public sealed class FaultySink : ISink
                     if (stored)
                     {
                         _stored.Add(m);
-                        b.Newest = (_stored.Count, m.MessageId);
+                        if (m.Kind == SinkMessageKind.Change) b.Newest = (_stored.Count, m.MessageId); // a heartbeat is no receipt (ISink)
                     }
                     if (!stored || b.Outcome == SinkOutcome.FailAfterStore) b.Failed = true;
                     Finish(b, completions);
@@ -163,10 +179,14 @@ public sealed class FaultySink : ISink
                 }
             }
             foreach (var (b, failed) in deferred)
-                if (failed) b.Tcs.TrySetException(new IOException($"scripted {b.Outcome}"));
+                if (failed) b.Tcs.TrySetException(new IOException(b.Messages.Any(m => m.Kind == SinkMessageKind.Heartbeat) ? HeartbeatRefused : $"scripted {b.Outcome}"));
                 else
                 {
-                    lock (_gate) if (b.Epoch == _epoch && b.Newest.Seq > (_receipt?.Seq ?? 0)) _receipt = b.Newest;
+                    lock (_gate)
+                    {
+                        if (b.Epoch == _epoch && b.Newest.Seq > (_receipt?.Seq ?? 0)) _receipt = b.Newest;
+                        _acknowledged.AddRange(b.Messages);
+                    }
                     b.Tcs.TrySetResult();
                 }
             deferred = completions;

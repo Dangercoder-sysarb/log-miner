@@ -125,7 +125,11 @@ Once per instance, as a sysadmin. SQL Server 2022, on Windows or Linux, with TCP
   subscribe: [ "_INBOX.>" ]
   ```
 
-  Without `ManageStream`, `$JS.API.STREAM.CREATE.LOGMINER` is not needed.
+  Without `ManageStream`, `$JS.API.STREAM.CREATE.LOGMINER` is not needed. Heartbeats (off by default) go to `cdc.<server>.<db>._heartbeat`, which
+  `cdc.>` covers; with another `Heartbeat__DestinationTemplate`, publishing to it must be permitted, too. A publish that is not permitted gets no
+  answer, only an error of the connection (nats-server 2.15.3, measured with natscli), and a publish that is not answered in time gives up the
+  connection with everything in it, for every database. **Nobody else may publish to the stream:** the stream logminer creates allows roll-ups (for
+  heartbeats), and one message with `Nats-Rollup: all` purges all of it (measured on nats-server 2.15.3).
 - **TLS.** With a `tls://` URL, `TlsMode=Require`, a CA or a client certificate, the connection is encrypted. The server's certificate is checked
   against `TlsCaFile` if you set it, otherwise against the image's CAs.
 
@@ -286,6 +290,23 @@ Only one way to log in may be set. A file setting is checked at start: a missing
 | `LogMiner__Routing__DestinationTemplate` | `cdc.{server}.{db}.{schema}.{table}` | the subject of an event |
 | `LogMiner__Routing__PartitionKey` | `Database` | order per `Database`, `Table` or `RowKey` |
 
+### Heartbeats
+
+A message per database and interval that says how far its log was read, also when nothing of it changes; a database that is stuck or faulted goes
+silent ([nats.md](nats.md#heartbeats)). Off by default.
+
+| Variable | Default | |
+|---|---|---|
+| `LogMiner__Heartbeat__IntervalSeconds` | 0 | a heartbeat per database at most this often, when its stream has caught up; 0: none |
+| `LogMiner__Heartbeat__DestinationTemplate` | `cdc.{server}.{db}._heartbeat` | their subject: `{server}` and `{db}` (required); another number of parts than `Routing__DestinationTemplate` |
+| `LogMiner__Heartbeat__ActionQuery` | | a statement run in **every captured database** once per interval, e.g. `UPDATE dbo.lm_heartbeat SET beat = SYSUTCDATETIME() WHERE id = 1`; the table must exist there and be CDC-enabled for it to publish changes; failures are counted, never fatal |
+| `LogMiner__Heartbeat__ActionQueryTimeoutSeconds` | 10 | how long it may take in one database |
+
+/metrics then has `logminer_heartbeats_total`, `logminer_heartbeat_failures_total`, `logminer_heartbeat_last_success_timestamp_seconds`,
+`logminer_heartbeat_stale_databases` (no heartbeat for three intervals) and `logminer_heartbeat_action_failures_total` (with a spool that acknowledges
+on its own disk there are no heartbeats, and only the last of these, when the action query is set). A stream that does not allow roll-ups keeps every
+heartbeat: see the table below.
+
 ### Push of log flushes (the doorbell)
 
 | Variable | Default | |
@@ -329,5 +350,7 @@ pod.
 | `logminer-verify` does not end | its NATS user may not create or delete a consumer: the read permissions in [3. Prepare NATS](#3-prepare-nats) |
 | `logminer-verify`: `RESULT: nothing to verify` although the stream has messages | its NATS user may not fetch (`$JS.API.CONSUMER.MSG.NEXT...`). The exit code is still 0 |
 | `NO LOG IS RELEASED` | the stream does not hold what it acknowledged; see [the README](../README.md#missing-changes-are-never-silent) |
+| `heartbeats: the stream LOGMINER does not allow roll-ups, so it keeps every heartbeat ...` | a stream that was there before: `nats stream edit LOGMINER --allow-rollup` (natscli 0.5.2), and it keeps the newest of each database; one with `deny_purge` cannot, its MaxAge decides |
+| `health: N database(s) have sent no heartbeat for ...` | their streams are stuck, faulted (`faulted:` lines) or behind; or they wait for a destination that does not answer |
 
 A pod in `CrashLoopBackOff` is usually a configuration problem (exit code 2): `kubectl -n logminer-sql01 logs deploy/logminer --previous`.
