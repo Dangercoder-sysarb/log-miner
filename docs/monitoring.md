@@ -570,6 +570,9 @@ a hole in the samples), `ReleaseLagTests` (the release lag, three mutants caught
 *Not measured or not done*: an OpenTelemetry Collector and its Prometheus exporters (only Prometheus' own OTLP receiver), export over gRPC (only
 http/protobuf was sent end to end), the components on a real cluster with the Prometheus Operator (kustomize 5.8.3 builds them), the alerts in
 Alertmanager, the container image with the OpenTelemetry packages (not built here), 1,200 databases (the lab has a few: the sampler filling in for a slow
-round of bookmark checks is not tested at that size), SQL Server on Windows. The two states that keep log until the next captured change (no captured
+round of bookmark checks is not tested at that size), SQL Server on Windows. `LogMinerStreamStalled`'s 5 minutes: one read and publish is bounded by
+`MaxRowsPerRead` rows (read from the code), but how long the largest legitimate one takes (a transaction of millions of rows published at once) is not
+measured; nor is it measured that a JetStream destination that stops acknowledging trips `LogMinerSinkUnhealthy` (the sink breaks such a connection
+after `AckTimeoutSeconds`: read from the code). The two states that keep log until the next captured change (no captured
 change yet, quiet after a catch-up) are the engine's design and are not changed here; the review measured them, and whether the engine should release
 that log by itself is open.
