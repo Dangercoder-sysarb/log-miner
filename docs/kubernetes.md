@@ -218,7 +218,7 @@ exit code 2, and the log names the setting.
 | Variable | Default | |
 |---|---|---|
 | `LogMiner__Source__Type` | `sqlserver` | where changes are read from: SQL Server (the settings below), or a source added to the service ([extending.md](extending.md)), whose settings are `LogMiner__Source__<Type>__*` |
-| `LogMiner__Sink__Type` | `nats-jetstream` | where they are published: `nats-jetstream`, `file`, `null` (discards everything, for measuring), or a sink added to the service |
+| `LogMiner__Sink__Type` | `nats-jetstream` | where they are published: `nats-jetstream`, `postgres` (rows of a table, [postgres.md](postgres.md)), `file`, `null` (discards everything, for measuring), or a sink added to the service |
 
 ### SQL Server
 
@@ -264,6 +264,32 @@ All of these start with `LogMiner__Sink__NatsJetStream__`. `logminer-verify` rea
 | `AckTimeoutSeconds` | 10 | how long a publish may wait for its acknowledgement |
 
 Only one way to log in may be set. A file setting is checked at start: a missing file means the Secret is not mounted.
+
+### Postgres
+
+With `LogMiner__Sink__Type=postgres`. All of these start with `LogMiner__Sink__Postgres__`. Set the parts (what a container is given), **or** one
+whole `ConnectionString`, not both. Tables, guarantees and how to consume: [postgres.md](postgres.md).
+
+| Variable | Default | |
+|---|---|---|
+| `Host` | (required) | host name or address; several separated by commas (Npgsql tries them in turn) |
+| `Port` | 5432 | |
+| `Database` | the user's name | |
+| `User` / `Password` | | the role; the password is a **secret** |
+| `SslMode` | `VerifyFull` | `VerifyFull` (encrypted, the certificate and its name checked), `VerifyCA`, `Require` (encrypted, the certificate NOT checked), `Prefer`, `Allow`, `Disable` |
+| `RootCertificate` | | PEM file of the CA that signed the server's certificate, when the system does not trust it |
+| `ClientCertificate` / `ClientKey` | | client certificate and key, if the server checks clients by certificate (not tested here) |
+| `ConnectTimeoutSeconds` | 15 | |
+| `Options` | | more Npgsql keywords, e.g. `Keepalive=30;Target Session Attributes=primary` (not the ones above) |
+| `ConnectionString` | | instead of all of the above: a whole Npgsql connection string (**secret** if it holds a password) |
+| `Schema` | `logminer` | the schema of the tables; lower-case letters, digits and `_` |
+| `ManageSchema` | `true` | create the schema and the tables when they are missing (never changes what exists) |
+| `MaxConnections` | 16 | transactions at a time, each on a pooled connection |
+| `MaxPayloadBytes` | 67108864 (64 MiB) | larger events come with their largest values marked as unavailable |
+| `AllowUndurableCommits` | `false` | `true`: accept a Postgres with `synchronous_commit` or `fsync` off, which may lose what it acknowledged in a crash |
+
+A file setting is checked at start: a missing file means the Secret is not mounted. A Postgres that acknowledges commits it may lose is refused when a
+run starts (the log names the setting), and the service tries again.
 
 ### Capture
 
