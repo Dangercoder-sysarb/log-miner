@@ -465,7 +465,8 @@ internal sealed class ServiceRig(string natsServer, string prefix = "bk") : IAsy
             if (Standby is not null) await File.WriteAllTextAsync(Path.Combine(logs, $"service-{ServerName}-standby.log"), StandbyOutput.ToString());
         }
         foreach (var d in Databases.Append(State)) await TestServer.DropDatabaseAsync(d);
-        try { await TestServer.ExecAsync($"DECLARE @s sysname = (SELECT name FROM sys.server_event_sessions WHERE name = N'logminer_doorbell_{ServerName}'); IF @s IS NOT NULL EXEC('DROP EVENT SESSION [' + @s + '] ON SERVER');"); }
+        // the service's event session: it drops it when it stops, and the tests kill it (the name has the server name's '-' as '_')
+        try { await TestServer.ExecAsync($"DECLARE @s sysname = (SELECT name FROM sys.server_event_sessions WHERE name LIKE N'logminer[_]doorbell[_]{prefix}[_]{Tag}'); IF @s IS NOT NULL EXEC('DROP EVENT SESSION [' + @s + '] ON SERVER');"); }
         catch (SqlException) { }
         try { Directory.Delete(Dir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
     }

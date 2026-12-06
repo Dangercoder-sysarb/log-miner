@@ -362,10 +362,10 @@ the consumer's copy was the table.
 snapshot does) and `ALTER DATABASE ... SET SUSPEND_FOR_SNAPSHOT_BACKUP = ON` (one), for 5 s and for 40 s, with two writers and the service running; then
 `BACKUP SERVER` / `BACKUP DATABASE ... WITH METADATA_ONLY` (2022's snapshot backup: recorded in `msdb` as a full backup, `is_copy_only` 0,
 `is_snapshot` 1, for the state database, too) or thawed without a backup. Writers wait for the thaw; the miner reads only hardened log, so what they
-wrote comes when it is flushed. The frozen databases' writers waited as long as the freeze (5.0-5.2 s, 40.0 s), the others went on
-(16-94 ms). After the thaw every change was published within milliseconds of its insert returning to the writer (p50 1-6 ms, at most 12 ms; at most
-2.1 s after the 40 s freeze of the whole server, which restarted the run), as before the freeze (p50 below 0 - published before the writer heard back
-- at most 8 ms). Seen from its `commit_time`, a change written into the freeze arrives about the freeze's length later (41-44 s for the 40 s freezes;
+wrote comes when it is flushed. The frozen databases' writers waited as long as the freeze (5.0-5.4 s, 40.0-40.2 s), the others went on
+(16-103 ms). After the thaw every change was published within milliseconds of its insert returning to the writer (p50 at most 6 ms, at most 12 ms;
+up to 2.1 s after the 40 s freeze of the whole server, which restarted the run), as before the freeze (p50 below 0 - published before the writer heard
+back - at most 15 ms). Two runs of each. Seen from its `commit_time`, a change written into the freeze arrives about the freeze's length later (41-44 s for the 40 s freezes;
 the server's clock ran 1.5-2.5 s apart from this host's). Nothing was lost and no gap was recorded in any of the four. Frozen for 5 s, or one database
 for 40 s: the service logged nothing. The whole server frozen for 40 s: the checkpoint save on the lease session ran into its 30 s timeout (`checkpoint flush
 failed ... Execution Timeout Expired`), that connection was given up and with it the lease (`capture stopped (the lease is lost ...)`), and the run started
