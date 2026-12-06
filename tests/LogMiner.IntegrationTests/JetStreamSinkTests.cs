@@ -422,32 +422,45 @@ public sealed class JetStreamSinkTests(ITestOutputHelper output) : IDisposable
 
     private static double Median(List<double> values) => values.Count == 0 ? 0 : values.Order().ElementAt(values.Count / 2);
 
-    /// <summary>A stream that stops allowing roll-ups after the connect rejects the heartbeat's roll-up (10111): the heartbeat fails, alone; the data goes
-    /// on over the same connection. The next connection reads the stream again, and sends heartbeats without a roll-up.</summary>
+    /// <summary>
+    /// Whether a stream allows roll-ups is not fixed per connection. One edited to refuse them rejects the next heartbeat's roll-up: that heartbeat fails,
+    /// alone, the data goes on, the sink reads the stream again at once, and the next heartbeat goes without a roll-up, over the same connection. Edited
+    /// back, the next audit reads it, and heartbeats are rolled up again. Found by a review: after such an edit every heartbeat of every database was
+    /// rejected until the connection happened to be replaced, and the documented fix did nothing until then either.
+    /// </summary>
     [Fact]
-    public async Task A_heartbeat_the_stream_rejects_costs_only_itself()
+    public async Task An_edit_of_the_stream_changes_what_the_next_heartbeats_do()
     {
         if (Exe is null) return;
         await StartServerAsync();
-        await using var sink = Sink();
-        await sink.StartAsync(CancellationToken.None);
-        await SendAsync(sink, Msg("a"));
-        await SendAsync(sink, Beat("beat1"));
         await using var nats = new NatsConnection(new NatsOpts { Url = Url });
         var js = new NatsJSContext(nats);
+        await js.CreateStreamAsync(new StreamConfig("T", ["cdc.>"]) { AllowRollupHdrs = true });
+        await using var sink = Sink();
+        await sink.StartAsync(CancellationToken.None);
+        Assert.Null(sink.HeartbeatRetention);
+        await SendAsync(sink, Msg("a"));
+        await SendAsync(sink, Beat("beat1"));
         var config = (await js.GetStreamAsync("T")).Info.Config;
         await js.UpdateStreamAsync(config with { AllowRollupHdrs = false });
         var rejected = await Assert.ThrowsAnyAsync<Exception>(() => SendAsync(sink, Beat("beat2")));
         Assert.Contains("rollup not permitted", rejected.Message, StringComparison.Ordinal);
         await SendAsync(sink, Msg("b"));
+        for (var i = 0; i < 100 && sink.HeartbeatRetention is null; i++) await Task.Delay(20); // read again at once, in the background
+        Assert.Contains("nats stream edit T --allow-rollup", sink.HeartbeatRetention, StringComparison.Ordinal);
+        await SendAsync(sink, Beat("beat3"));
         Assert.Equal(1, sink.Connections);
-        Assert.Equal(["a", "beat1", "b"], (await StoredAsync()).Select(s => s.Id));
+        var stored = await StoredWithHeadersAsync();
+        Assert.Equal(["a", "beat1", "b", "beat3"], stored.Select(s => s.Id));
+        Assert.DoesNotContain("Nats-Rollup", stored[^1].Headers, StringComparison.Ordinal);
         Assert.Empty(await sink.AuditAsync(["db"], CancellationToken.None));
-        await using var next = Sink();
-        await next.StartAsync(CancellationToken.None);
-        Assert.Contains("nats stream edit T --allow-rollup", next.HeartbeatRetention, StringComparison.Ordinal);
-        await SendAsync(next, Beat("beat3"));
-        Assert.Equal(["a", "beat1", "b", "beat3"], (await StoredAsync()).Select(s => s.Id));
+        // and back again: the next audit reads it
+        await js.UpdateStreamAsync(config with { AllowRollupHdrs = true });
+        Assert.Empty(await sink.AuditAsync(["db"], CancellationToken.None));
+        Assert.Null(sink.HeartbeatRetention);
+        await SendAsync(sink, Beat("beat4"));
+        Assert.Equal(["a", "b", "beat4"], (await StoredAsync()).Select(s => s.Id)); // what it rolls up: the heartbeats before it on its subject
+        Assert.Equal(1, sink.Connections);
     }
 
     /// <summary>A stream that exists is not changed: one that does not allow roll-ups keeps every heartbeat, and the sink says so and how to change it; one

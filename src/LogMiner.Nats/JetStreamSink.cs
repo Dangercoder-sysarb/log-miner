@@ -45,8 +45,9 @@ public sealed class JetStreamSinkOptions
 /// <para><b>Idempotency.</b> Nats-Msg-Id = <see cref="SinkMessage.MessageId"/>, so resends inside the duplicate window are
 /// dropped by the server.</para>
 /// <para><b>Heartbeats</b> are no messages of their stream: neither a receipt nor the newest message a new connection is checked against. Their lanes
-/// are their own, whatever their key, so a heartbeat that fails never fails a change. When the stream allows roll-ups (read at every connect) they carry
-/// <c>Nats-Rollup: sub</c>, and the stream keeps the newest of each heartbeat subject.</para>
+/// are their own, whatever their key, so a heartbeat that fails never fails a change. When the stream allows roll-ups they carry <c>Nats-Rollup: sub</c>,
+/// and the stream keeps the newest of each heartbeat subject. Whether it does is read at every connect, at every audit, about once a minute while
+/// heartbeats are sent, and at once when one's roll-up is refused: an edit of the stream changes what the next heartbeats do.</para>
 /// </summary>
 public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
 {
@@ -56,6 +57,8 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
         public readonly Lane Lane = lane;
         public readonly TaskCompletionSource Tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public long Deadline;
+        /// <summary>It was sent with <c>Nats-Rollup</c>.</summary>
+        public bool RolledUp;
     }
 
     /// <summary>The messages of one key, and of one kind: a heartbeat never shares a lane with a change.</summary>
@@ -96,8 +99,12 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
     public long MaxPayloadBytes => Interlocked.Read(ref _maxPayload);
     private long _maxPayload = long.MaxValue;
 
-    /// <summary>Null when the stream keeps only the newest heartbeat of a subject (it allows roll-ups), as of the last connect.</summary>
+    /// <summary>Null when the stream keeps only the newest heartbeat of a subject (it allows roll-ups), as of the last time it was read.</summary>
     public string? HeartbeatRetention { get; private set; }
+
+    private volatile bool _rollup; // the stream allows roll-ups, as of the last time it was read
+    private long _readAt; // when that was (Environment.TickCount64)
+    private int _rereading;
 
     public async Task StartAsync(CancellationToken ct) => _current = await ConnectAsync(ct);
 
@@ -106,7 +113,35 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
         ObjectDisposedException.ThrowIf(_stop.IsCancellationRequested, this);
         if (_failed is { } why) throw new IOException(why);
         var c = _current ?? throw new InvalidOperationException("sink not started");
+        // whether the stream allows roll-ups is not fixed: an operator may edit it at any time
+        if (Environment.TickCount64 - Interlocked.Read(ref _readAt) > 60_000 && messages.Any(m => m.Kind == SinkMessageKind.Heartbeat)) Reread(c);
         return ValueTask.FromResult(c.Send(messages));
+    }
+
+    /// <summary>What the stream does with heartbeats, from its configuration: whether they carry a roll-up, and if not, what it keeps.</summary>
+    private void Observe(StreamConfig config)
+    {
+        Interlocked.Exchange(ref _readAt, Environment.TickCount64);
+        // nats-server 2.15 refuses roll-ups together with deny_purge (10052), and deny_purge cannot be cancelled by an edit
+        var rollup = config.AllowRollupHdrs && !config.DenyPurge;
+        var kept = config.MaxAge is { Ticks: > 0 } a ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $"for {a.TotalDays:0.##} days (its MaxAge)") : "for as long as its limits let it (it has no MaxAge)";
+        HeartbeatRetention = rollup ? null
+            : config.DenyPurge ? $"the stream {options.StreamName} denies purges, which roll-ups need, and that cannot be changed: it keeps every heartbeat {kept}"
+            : $"the stream {options.StreamName} does not allow roll-ups, so it keeps every heartbeat {kept}; to keep only the newest of each database: nats stream edit {options.StreamName} --allow-rollup";
+        if (_rollup && !rollup) Note(new NatsJSException($"the stream {options.StreamName} does not allow roll-ups any more: heartbeats go without them, and it keeps every one"));
+        _rollup = rollup;
+    }
+
+    /// <summary>Reads the stream's configuration again, in the background (never on the loop of acknowledgements), once at a time.</summary>
+    private void Reread(Connection c)
+    {
+        if (Interlocked.CompareExchange(ref _rereading, 1, 0) != 0) return;
+        _ = Task.Run(async () =>
+        {
+            try { Observe((await new NatsJSContext(c.Nats).GetStreamAsync(options.StreamName, cancellationToken: _stop.Token)).Info.Config); }
+            catch (Exception ex) { if (!_stop.IsCancellationRequested) Note(ex); } // read again later; disposed: nothing to say
+            finally { Volatile.Write(ref _rereading, 0); }
+        }, CancellationToken.None);
     }
 
     /// <summary>Does the stream hold what it acknowledged? Asked before SQL Server may give up its log. What has expired since (the stream's MaxAge)
@@ -118,6 +153,7 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
         var c = _current;
         if (c is null or { Broken: true }) return All($"not connected to the stream {options.StreamName}");
         var stream = await new NatsJSContext(c.Nats).GetStreamAsync(options.StreamName, cancellationToken: ct);
+        Observe(stream.Info.Config); // it is read anyway
         if (_streamCreated is { } created && stream.Info.Created != created) return All($"the stream {options.StreamName} was deleted and created again ({stream.Info.Created:O}); what was published before is gone");
         var problems = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var db in databases)
@@ -210,13 +246,7 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
                 }, ct);
             }
             _streamCreated ??= stream.Info.Created;
-            // nats-server 2.15 refuses roll-ups together with deny_purge (10052), and deny_purge cannot be cancelled by an edit
-            var config = stream.Info.Config;
-            var rollup = config.AllowRollupHdrs && !config.DenyPurge;
-            var kept = config.MaxAge is { Ticks: > 0 } a ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $"for {a.TotalDays:0.##} days (its MaxAge)") : "for as long as its limits let it (it has no MaxAge)";
-            HeartbeatRetention = rollup ? null
-                : config.DenyPurge ? $"the stream {options.StreamName} denies purges, which roll-ups need, and that cannot be changed: it keeps every heartbeat {kept}"
-                : $"the stream {options.StreamName} does not allow roll-ups, so it keeps every heartbeat {kept}; to keep only the newest of each database: nats stream edit {options.StreamName} --allow-rollup";
+            Observe(stream.Info.Config);
             var limit = Math.Min(nats.ServerInfo?.MaxPayload is > 0 and var server ? server : long.MaxValue, stream.Info.Config.MaxMsgSize is > 0 and var size ? size : long.MaxValue);
             Interlocked.Exchange(ref _maxPayload, limit == long.MaxValue ? limit : Math.Max(1024, limit - 8192));
             if (stream.Info.Config.DuplicateWindow < options.DuplicateWindow)
@@ -224,7 +254,7 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
             var inbox = $"_INBOX.logminer.{Guid.NewGuid():N}";
             var acks = await nats.SubscribeCoreAsync<byte[]>($"{inbox}.*", cancellationToken: CancellationToken.None);
             Interlocked.Increment(ref _connections);
-            return new Connection(this, options, nats, inbox, acks, rollup);
+            return new Connection(this, options, nats, inbox, acks);
         }
         catch
         {
@@ -320,15 +350,13 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
         private readonly ConcurrentDictionary<long, Item> _awaiting = new();
         private readonly CancellationTokenSource _end = new();
         private readonly Task _ackLoop, _timeoutLoop;
-        private readonly bool _rollup;
         private Exception? _broken;
         private long _seq, _queued;
         private Task? _closing;
 
-        /// <param name="rollup">The stream allows roll-ups: heartbeats replace the one before on their subject.</param>
-        public Connection(JetStreamSink sink, JetStreamSinkOptions options, NatsConnection nats, string inbox, INatsSub<byte[]> acks, bool rollup)
+        public Connection(JetStreamSink sink, JetStreamSinkOptions options, NatsConnection nats, string inbox, INatsSub<byte[]> acks)
         {
-            (_sink, _options, Nats, _inbox, _acks, _rollup) = (sink, options, nats, inbox, acks, rollup);
+            (_sink, _options, Nats, _inbox, _acks) = (sink, options, nats, inbox, acks);
             nats.ConnectionDisconnected += (_, _) => { Break(new IOException("the connection to NATS was lost")); return default; };
             _ackLoop = Task.Run(AckLoopAsync);
             _timeoutLoop = Task.Run(TimeoutLoopAsync);
@@ -373,7 +401,7 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
                 var headers = new NatsHeaders { ["Nats-Msg-Id"] = m.MessageId, ["Nats-Expected-Stream"] = _options.StreamName };
                 if (m.ContentType is not null) headers["Content-Type"] = m.ContentType;
                 foreach (var (k, v) in m.Headers) headers[k] = v;
-                if (_rollup && m.Kind == SinkMessageKind.Heartbeat) headers["Nats-Rollup"] = "sub"; // the stream keeps the newest of its subject
+                if (m.Kind == SinkMessageKind.Heartbeat && _sink._rollup) (headers["Nats-Rollup"], item.RolledUp) = ("sub", true); // the stream keeps the newest of its subject
                 await Nats.PublishAsync(m.Destination, m.Payload.ToArray(), headers: headers, replyTo: $"{_inbox}.{id}", cancellationToken: _end.Token);
             }
             catch (Exception ex) when (ex is NatsPayloadTooLargeException or ArgumentException or FormatException or InvalidOperationException)
@@ -480,7 +508,12 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
                         }
                         Acknowledged(item);
                     }
-                    else if (_awaiting.TryRemove(id, out _)) Fail(item.Lane, new NatsJSException(problem));
+                    else if (_awaiting.TryRemove(id, out _))
+                    {
+                        // the stream was edited not to allow roll-ups any more: read it again, and the next heartbeats go without one
+                        if (item.RolledUp && problem.Contains("rollup", StringComparison.OrdinalIgnoreCase)) _sink.Reread(this);
+                        Fail(item.Lane, new NatsJSException(problem));
+                    }
                 }
             }
             catch (OperationCanceledException) when (_end.IsCancellationRequested) { return; }
