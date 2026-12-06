@@ -75,7 +75,8 @@ public sealed class JetStreamSinkTests(ITestOutputHelper output) : IDisposable
         try { Directory.Delete(_dir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
 
-    private JetStreamSink Sink(double ackTimeout = 2, double duplicateWindow = 120) => new(new JetStreamSinkOptions { Url = Url, StreamName = "T", AckTimeout = TimeSpan.FromSeconds(ackTimeout), DuplicateWindow = TimeSpan.FromSeconds(duplicateWindow) });
+    private JetStreamSink Sink(double ackTimeout = 2, double duplicateWindow = 120, bool allowRollup = false) =>
+        new(new JetStreamSinkOptions { Url = Url, StreamName = "T", AckTimeout = TimeSpan.FromSeconds(ackTimeout), DuplicateWindow = TimeSpan.FromSeconds(duplicateWindow), AllowRollup = allowRollup });
 
     private static SinkMessage Msg(string id, string key = "db", string? payload = null) => new() { Database = key, Destination = "cdc.s." + new string(key.Where(char.IsAsciiLetterOrDigit).ToArray()), Key = key, MessageId = id, Payload = Encoding.UTF8.GetBytes(payload ?? id) };
 
@@ -287,14 +288,14 @@ public sealed class JetStreamSinkTests(ITestOutputHelper output) : IDisposable
         Assert.Empty(await sink.AuditAsync(["db"], CancellationToken.None));
     }
 
-    /// <summary>Heartbeats of two databases interleaved with their data, on subjects of their own: a stream it creates allows roll-ups, so it keeps the
-    /// newest heartbeat of each subject and every data message; receipts are those of the newest changes, and the audit is clean.</summary>
+    /// <summary>Heartbeats of two databases interleaved with their data, on subjects of their own: a stream it creates with AllowRollup allows roll-ups, so
+    /// it keeps the newest heartbeat of each subject and every data message; receipts are those of the newest changes, and the audit is clean.</summary>
     [Fact]
     public async Task Heartbeats_are_rolled_up_and_receipts_and_the_audit_stay_with_the_data()
     {
         if (Exe is null) return;
         await StartServerAsync();
-        await using var sink = Sink();
+        await using var sink = Sink(allowRollup: true);
         await sink.StartAsync(CancellationToken.None);
         Assert.Null(sink.HeartbeatRetention);
         for (var i = 0; i < 5; i++)
@@ -312,7 +313,7 @@ public sealed class JetStreamSinkTests(ITestOutputHelper output) : IDisposable
         Assert.EndsWith("|b4x", sink.ReceiptOf("db2"), StringComparison.Ordinal);
         Assert.Empty(await sink.AuditAsync(["db1", "db2"], CancellationToken.None));
         // and another process that is shown the receipts finds them
-        await using var next = Sink();
+        await using var next = Sink(allowRollup: true);
         await next.StartAsync(CancellationToken.None);
         var states = await next.VerifyAsync(new Dictionary<string, string> { ["db1"] = sink.ReceiptOf("db1")!, ["db2"] = sink.ReceiptOf("db2")! }, CancellationToken.None);
         Assert.Equal([ReceiptState.Present, ReceiptState.Present], states.OrderBy(s => s.Key).Select(s => s.Value));
@@ -463,6 +464,52 @@ public sealed class JetStreamSinkTests(ITestOutputHelper output) : IDisposable
         Assert.Equal(1, sink.Connections);
     }
 
+    /// <summary>
+    /// A stream it creates allows roll-ups only when asked (AllowRollup): one that allows them lets anybody who may publish to it purge a subject, a table's
+    /// too, with one message. By default heartbeats go without a roll-up, the stream keeps every one and the sink says so, and a roll-up of a table's subject
+    /// is refused. Found by a review: every stream it created allowed them, with heartbeats off as well. Measured besides: what a heartbeat takes in a stream.
+    /// </summary>
+    [Fact]
+    public async Task A_stream_it_creates_allows_roll_ups_only_when_asked()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using var nats = new NatsConnection(new NatsOpts { Url = Url, HeaderEncoding = Encoding.UTF8 });
+        var js = new NatsJSContext(nats);
+        await using (var sink = Sink())
+        {
+            await sink.StartAsync(CancellationToken.None);
+            Assert.False((await js.GetStreamAsync("T")).Info.Config.AllowRollupHdrs);
+            Assert.Contains("nats stream edit T --allow-rollup", sink.HeartbeatRetention, StringComparison.Ordinal);
+            await SendAsync(sink, Msg("a"));
+            // what one takes: as the engine makes it, of a database with a name of a usual length
+            var encoder = new EventEncoder(new EncoderOptions { ServerName = "sql01" });
+            var before = (await js.GetStreamAsync("T")).Info.State.Bytes;
+            for (var i = 0; i < 100; i++)
+                await SendAsync(sink, encoder.EncodeHeartbeat("tenant_0042", "942A93C48466E6D7A2FDBE2C93EAEC2B-2026-12-0610:00:00.000", new Lsn(0x3D, 0x5A0, 3), DateTimeOffset.UtcNow, new Lsn(0x3D, 0x558, 0x46), TimeSpan.FromSeconds(60), 1796552100250 + i));
+            var bytes = ((await js.GetStreamAsync("T")).Info.State.Bytes - before) / 100.0;
+            output.WriteLine(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"one heartbeat takes {bytes:F0} bytes in the stream (file storage, as nats-server counts it)"));
+            var stored = await StoredWithHeadersAsync();
+            Assert.Equal(101, stored.Count); // every one kept
+            Assert.All(stored, s => Assert.DoesNotContain("Nats-Rollup", s.Headers, StringComparison.Ordinal));
+            // and nobody purges a table's subject with one message
+            var ack = await js.PublishAsync("cdc.s.db", "purge"u8.ToArray(), headers: new NatsHeaders { ["Nats-Rollup"] = "sub" });
+            Assert.ThrowsAny<NatsJSException>(() => ack.EnsureSuccess());
+            Assert.Equal(101, (await StoredAsync()).Count);
+        }
+        await js.DeleteStreamAsync("T");
+        await using (var sink = Sink(allowRollup: true))
+        {
+            await sink.StartAsync(CancellationToken.None);
+            Assert.True((await js.GetStreamAsync("T")).Info.Config.AllowRollupHdrs);
+            Assert.Null(sink.HeartbeatRetention);
+            await SendAsync(sink, Msg("a"));
+            await SendAsync(sink, Beat("beat1"));
+            await SendAsync(sink, Beat("beat2"));
+            Assert.Equal(["a", "beat2"], (await StoredAsync()).Select(s => s.Id));
+        }
+    }
+
     /// <summary>A stream that exists is not changed: one that does not allow roll-ups keeps every heartbeat, and the sink says so and how to change it; one
     /// that denies purges cannot allow them (nats-server 2.15 refuses both together, and an edit cannot cancel deny_purge).</summary>
     [Fact]
@@ -476,7 +523,8 @@ public sealed class JetStreamSinkTests(ITestOutputHelper output) : IDisposable
         await using (var sink = Sink())
         {
             await sink.StartAsync(CancellationToken.None);
-            Assert.Equal("the stream T does not allow roll-ups, so it keeps every heartbeat for as long as its limits let it (it has no MaxAge); to keep only the newest of each database: nats stream edit T --allow-rollup", sink.HeartbeatRetention);
+            Assert.Equal("the stream T does not allow roll-ups, so it keeps every heartbeat for as long as its limits let it (it has no MaxAge); to keep only the newest of each database: nats stream edit T --allow-rollup " +
+                         "(AllowRollup for a stream logminer creates), which lets anybody who may publish to it purge it", sink.HeartbeatRetention);
             await SendAsync(sink, Beat("beat1"));
             await SendAsync(sink, Beat("beat2"));
             Assert.Equal(["beat1", "beat2"], (await StoredAsync()).Select(s => s.Id));
@@ -645,7 +693,7 @@ public sealed class JetStreamSinkTests(ITestOutputHelper output) : IDisposable
             var store = new MemoryCheckpointStore();
             async Task<(CaptureEngine Engine, JetStreamSink Sink)> RunAsync()
             {
-                var sink = Sink();
+                var sink = Sink(allowRollup: heartbeats);
                 var engine = new CaptureEngine(new CaptureOptions
                 {
                     ConnectionString = TestServer.ConnectionString(), DatabaseFilter = n => n == db, Workers = 1, CheckpointInterval = TimeSpan.FromMilliseconds(50), ReleaseInterval = TimeSpan.FromSeconds(2),

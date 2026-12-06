@@ -24,6 +24,9 @@ public sealed class JetStreamSinkOptions
     public TimeSpan AckTimeout { get; init; } = TimeSpan.FromSeconds(10);
     /// <summary>Create the stream when it does not exist (disable when the stream is managed elsewhere). A stream that exists is never changed.</summary>
     public bool ManageStream { get; init; } = true;
+    /// <summary>A stream it creates allows roll-ups, so that it keeps only the newest heartbeat of each database. Off by default: a stream that allows them
+    /// lets anybody who may publish to it purge a subject, a table's too, or the whole stream with one message.</summary>
+    public bool AllowRollup { get; init; }
     public string ClientName { get; init; } = $"logminer@{Environment.MachineName}";
 }
 
@@ -127,7 +130,8 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
         var kept = config.MaxAge is { Ticks: > 0 } a ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $"for {a.TotalDays:0.##} days (its MaxAge)") : "for as long as its limits let it (it has no MaxAge)";
         HeartbeatRetention = rollup ? null
             : config.DenyPurge ? $"the stream {options.StreamName} denies purges, which roll-ups need, and that cannot be changed: it keeps every heartbeat {kept}"
-            : $"the stream {options.StreamName} does not allow roll-ups, so it keeps every heartbeat {kept}; to keep only the newest of each database: nats stream edit {options.StreamName} --allow-rollup";
+            : $"the stream {options.StreamName} does not allow roll-ups, so it keeps every heartbeat {kept}; to keep only the newest of each database: nats stream edit {options.StreamName} --allow-rollup " +
+              "(AllowRollup for a stream logminer creates), which lets anybody who may publish to it purge it";
         if (_rollup && !rollup) Note(new NatsJSException($"the stream {options.StreamName} does not allow roll-ups any more: heartbeats go without them, and it keeps every one"));
         _rollup = rollup;
     }
@@ -241,7 +245,7 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
                     DuplicateWindow = options.DuplicateWindow,
                     NumReplicas = options.Replicas,
                     MaxMsgSize = 8 * 1024 * 1024,
-                    AllowRollupHdrs = true, // heartbeats: only the newest of each database is kept
+                    AllowRollupHdrs = options.AllowRollup, // heartbeats: only the newest of each database is kept, if asked (see the option)
                     Description = "logminer change events (SQL Server transaction log)",
                 }, ct);
             }

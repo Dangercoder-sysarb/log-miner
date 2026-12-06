@@ -326,14 +326,18 @@ That is progress, not completeness: what is inside a recorded gap is not publish
   the spool refuses them). A spool that a run with `AckOn=Spooled` left records in keeps them when it is started with `AckOn=Delivered`, and delivers
   them; their streams moved on behind them, so it refuses heartbeats until they are delivered (found by a review: a heartbeat overtook them; *tested*:
   `HeartbeatTests`, and the model, which changes `AckOn` at restarts).
-* **JetStream** keeps the newest of each database: heartbeats carry `Nats-Rollup: sub` when the stream allows roll-ups (read at every connect; a
-  stream logminer creates allows them), on a subject that can never be a table's (it has another number of parts, or the service does not start: a
-  roll-up purges the rest of its subject). A subject the stream does not capture, a roll-up it rejects, or no answer by the deadline (a subject the
-  account may not publish to, or one the stream does not capture while somebody listens on it) fails that heartbeat alone, and the connection stays: a
-  heartbeat's lane is never a change's, and one sent late still says nothing untrue (*tested*). What a
-  stream that allows roll-ups allows everybody who may publish to it (*measured*, nats-server 2.15.3): one message with `Nats-Rollup: sub` purges its
-  subject, a table's too, and one with `Nats-Rollup: all` the whole stream. The audit looks at the newest acknowledged message of each database only, so
-  it notices such a loss only when one of those is among it (`NO LOG IS RELEASED`): nobody but logminer may publish there.
+* **JetStream** keeps the newest heartbeat of each database where the stream allows roll-ups: heartbeats then carry `Nats-Rollup: sub`, on a subject
+  that can never be a table's (it has another number of parts, or the service does not start: a roll-up purges the rest of its subject). Whether the
+  stream allows them is read at every connect, at every audit, about once a minute while heartbeats are sent, and at once when a roll-up is refused, so
+  an edit of the stream either way applies to the next heartbeats over the same connection (found by a review: it was fixed per connection, and an edit
+  that took roll-ups away silenced every database; *tested*). A subject the stream does not capture, a roll-up it rejects, or no answer by the deadline
+  (a subject the account may not publish to, or one the stream does not capture while somebody listens on it) fails that heartbeat alone, and the
+  connection stays: a heartbeat's lane is never a change's, and one sent late still says nothing untrue (*tested*). What a stream that allows roll-ups
+  allows everybody who may publish to it (*measured*, nats-server 2.15.3): one message with `Nats-Rollup: sub` purges its subject, a table's too, and
+  one with `Nats-Rollup: all` the whole stream. The audit looks at the newest acknowledged message of each database only, so it notices such a loss only
+  when one of those is among it (`NO LOG IS RELEASED`). So a stream logminer creates allows roll-ups only when asked (`AllowRollup`, off by default;
+  found by a review: every stream it created allowed them, heartbeats on or off), and then nobody but logminer may publish there. Without roll-ups the
+  stream keeps every heartbeat: about 520 bytes each (*measured*, nats-server 2.15.3, file storage), 0.9 GB a day for 1,200 databases at 60 s.
 * **The action query** (`Heartbeat:ActionQuery`, Debezium's `heartbeat.action.query`) runs a statement in every captured database once per interval, on
   a connection of its own, in the database's context with its identity checked as for every other statement there, with a command timeout. Failures
   are counted and logged once a minute at most, never fatal. It never leaves a transaction open for the next database (found by a review: one that

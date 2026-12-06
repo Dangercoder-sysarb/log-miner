@@ -33,6 +33,7 @@ logminer creates the stream when it is missing (`ManageStream`, default `true`),
 | duplicate window | 10 minutes (`DuplicateWindowMinutes`) |
 | replicas | 1 (`Replicas`; 3 on a three-server cluster) |
 | largest message | 8 MiB, but never more than the server's `max_payload` (1 MiB by default) |
+| roll-ups | not allowed, unless `AllowRollup` (see [heartbeats](#heartbeats)) |
 
 A message's subject is rendered from `LogMiner:Routing:DestinationTemplate`, by default `cdc.{server}.{db}.{schema}.{table}`; `{op}` is
 available too. For example: `cdc.sql01.lm_doc_sample.dbo.orders`. `{server}` is `LogMiner:ServerName`, the same for every instance that captures
@@ -249,13 +250,13 @@ stream, without locking the table, and publishes on the table's subject:
 ## Heartbeats
 
 Off by default. With `LogMiner:Heartbeat:IntervalSeconds` (Debezium's `heartbeat.interval.ms`) every captured database publishes a heartbeat at most
-that often, also when none of its tables changes. Its format, as `HeartbeatTests` pins it (this example is that test's, not a captured message):
+that often, also when none of its tables changes. Its format, as `HeartbeatTests` pins it (this example is that test's, not a captured message; on a
+stream that allows roll-ups it carries `Nats-Rollup: sub` besides):
 
 ```
 Nats-Msg-Id: sql01:tenant_0042:942A93C48466:hb:1796551200250
 lm-db: tenant_0042
 lm-op: h
-Nats-Rollup: sub
 ```
 
 ```json
@@ -283,12 +284,15 @@ Nats-Rollup: sub
   most. A database whose stream is stuck, faulted, behind (a long catch-up) or not captured any more sends none: **their absence is the alarm**. A
   `Latest` start sends none before its start point is saved. A heartbeat that fails, or that nobody answers (a subject the account may not publish to),
   is not repeated before the next interval and changes nothing else: the changes go on as before. A database has at most one heartbeat unanswered.
-- **Kept:** the stream logminer creates allows roll-ups, and heartbeats then carry `Nats-Rollup: sub`: the stream keeps the newest of each subject.
-  A stream that does not allow them keeps every heartbeat until its limits. logminer then says so at start, with an estimate (databases x heartbeats a day
-  x ~400 bytes) and the fix: `nats stream edit LOGMINER --allow-rollup`. A stream with `deny_purge` cannot allow roll-ups (nats-server 2.15 refuses the
-  two together, and an edit cannot cancel `deny_purge`). A stream that allows roll-ups lets anybody who may publish to it purge a subject with one
-  message (`Nats-Rollup: sub`), a table's too, or the whole stream (`Nats-Rollup: all`; measured on nats-server 2.15.3): only logminer should be allowed
-  to publish to it.
+- **Kept:** a stream that does not allow roll-ups keeps every heartbeat until its limits: about 520 bytes each (*measured*, nats-server 2.15.3), so
+  1,200 databases at one a minute take about 0.9 GB a day, 6.3 GB over the 7 days of the stream logminer creates. logminer says so at start, with the
+  estimate for the databases it captures. A stream that allows roll-ups keeps only the newest heartbeat of each subject: heartbeats then carry
+  `Nats-Rollup: sub`. That is a trade-off: a stream that allows roll-ups lets anybody who may publish to it purge a subject with one message
+  (`Nats-Rollup: sub`), a table's too, or the whole stream (`Nats-Rollup: all`; measured on nats-server 2.15.3). So the stream logminer creates
+  allows them only with `LogMiner:Sink:NatsJetStream:AllowRollup=true` (default `false`), and then only logminer may publish to it; a stream that exists
+  is changed with `nats stream edit LOGMINER --allow-rollup` (natscli 0.5.2). logminer reads the stream again at every audit, about once a minute while
+  it sends heartbeats, and when a roll-up is refused, so an edit either way applies to the next heartbeats, without a restart. A stream with
+  `deny_purge` cannot allow roll-ups (nats-server 2.15 refuses the two together, and an edit cannot cancel `deny_purge`).
 - **A subject is not an identity here either:** databases whose names become the same token (`tenant.1` and `tenant_1`) share a heartbeat subject, and a
   roll-up keeps only the newer of their heartbeats, so the one that went silent would not show there. Tell them apart by `source.db` (or `lm-db`);
   logminer's own `logminer_heartbeat_stale_databases` counts each database.

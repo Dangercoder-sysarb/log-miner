@@ -173,9 +173,10 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
             _log.LogInformation("heartbeats: one per database every {Seconds} s when its stream has caught up, on {Template}", s.Heartbeat.IntervalSeconds, s.Heartbeat.DestinationTemplate);
             if (sink.HeartbeatRetention is { } kept)
             {
+                // measured: a heartbeat of a database with a name of a usual length takes 518 bytes in a JetStream stream (file storage, nats-server 2.15.3)
                 var perDay = 86400.0 / s.Heartbeat.IntervalSeconds;
-                _log.LogWarning("heartbeats: {Retention}. With {Databases} databases that is about {Megabytes:F0} MB a day ({PerDay:F0} heartbeats of ~400 bytes per database)",
-                    kept, _engine.Captures.Count, _engine.Captures.Count * perDay * 400 / 1e6, perDay);
+                _log.LogWarning("heartbeats: {Retention}. With {Databases} databases that is about {Megabytes:F0} MB a day ({PerDay:F0} heartbeats of ~520 bytes per database)",
+                    kept, _engine.Captures.Count, _engine.Captures.Count * perDay * 520 / 1e6, perDay);
             }
         }
         if (actionQuery is not null) _log.LogInformation("heartbeat action query: run in every captured database every {Seconds} s", s.Heartbeat.IntervalSeconds);

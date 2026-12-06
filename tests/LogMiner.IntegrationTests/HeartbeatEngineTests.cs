@@ -67,7 +67,8 @@ public sealed class HeartbeatEngineTests(ITestOutputHelper output) : IAsyncLifet
         return db;
     }
 
-    private JetStreamSink Sink() => new(new JetStreamSinkOptions { Url = Url, StreamName = "HB", AckTimeout = TimeSpan.FromSeconds(5) });
+    /// <summary>A stream it creates keeps the newest heartbeat of each database (asked to allow roll-ups).</summary>
+    private JetStreamSink Sink() => new(new JetStreamSinkOptions { Url = Url, StreamName = "HB", AckTimeout = TimeSpan.FromSeconds(5), AllowRollup = true });
 
     private static CaptureEngine Engine(ISet<string> databases, ISink sink, ICheckpointStore store, TimeSpan heartbeats, long maxBufferedBytes = 1L << 30, string? actionQuery = null) => new(new CaptureOptions
     {

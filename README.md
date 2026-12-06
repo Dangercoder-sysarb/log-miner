@@ -123,8 +123,10 @@ stream has built. `--follow` keeps watching, `--strict` also fails for tables th
 Off by default. `LogMiner__Heartbeat__IntervalSeconds=60` makes every captured database publish a heartbeat at most every 60 s on
 `cdc.<server>.<db>._heartbeat`, also when nothing of it changes: its log was read through an LSN, and every change up to there that is published at all is
 in the stream before it. A database whose stream is stuck or faulted sends none, so their absence is the alarm (per database, or per server with
-`cdc.<server>.*._heartbeat`). The stream keeps the newest of each database. `LogMiner__Heartbeat__ActionQuery` runs a statement in every captured
-database once per interval, so that quiet databases have changes too. Details: [docs/nats.md](docs/nats.md#heartbeats).
+`cdc.<server>.*._heartbeat`). The stream keeps every heartbeat until its limits (about 520 bytes each), or only the newest of each database where it
+allows roll-ups: the stream logminer creates does that with `LogMiner__Sink__NatsJetStream__AllowRollup=true`, at the price that anybody who may publish
+to it can then purge it. `LogMiner__Heartbeat__ActionQuery` runs a statement in every captured database once per interval, so that quiet databases
+have changes too. Details: [docs/nats.md](docs/nats.md#heartbeats).
 
 ## Historical loads
 

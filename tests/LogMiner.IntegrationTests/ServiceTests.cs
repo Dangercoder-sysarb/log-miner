@@ -160,7 +160,7 @@ public sealed class ServiceTests : IAsyncLifetime, IDisposable
         return list;
     }
 
-    /// <summary>The heartbeats the stream holds (the newest of each database: the stream the service creates allows roll-ups).</summary>
+    /// <summary>The heartbeats the stream holds (all of them, or the newest of each database where the stream allows roll-ups).</summary>
     private async Task<List<(string Subject, JsonElement Body)>> HeartbeatsAsync()
     {
         await using var nats = new NatsConnection(new NatsOpts { Url = $"nats://127.0.0.1:{_port}" });
@@ -173,7 +173,8 @@ public sealed class ServiceTests : IAsyncLifetime, IDisposable
 
     /// <summary>
     /// The real service with LogMiner__Heartbeat__IntervalSeconds: every database's heartbeat on its own subject, after its changes, counted in /metrics;
-    /// a database whose stream faults (a transaction larger than it may buffer) goes silent, is counted stale, and the health line says so, while the
+    /// the stream it creates does not allow roll-ups unless asked, so it keeps every heartbeat, and the log says so with an estimate and the fix; a
+    /// database whose stream faults (a transaction larger than it may buffer) goes silent, is counted stale, and the health line says so, while the
     /// others go on.
     /// </summary>
     [Fact]
@@ -196,6 +197,9 @@ public sealed class ServiceTests : IAsyncLifetime, IDisposable
         Assert.Equal((0.0, 0.0, 0.0), (Metric(metrics, "logminer_heartbeat_failures_total"), Metric(metrics, "logminer_heartbeat_stale_databases"), Metric(metrics, "logminer_heartbeat_action_failures_total")));
         Assert.InRange(Metric(metrics, "logminer_heartbeat_last_success_timestamp_seconds"), DateTimeOffset.UtcNow.AddMinutes(-1).ToUnixTimeSeconds(), DateTimeOffset.UtcNow.AddMinutes(1).ToUnixTimeSeconds());
         Assert.Equal(0, Metric(metrics, "logminer_events_published_total") - 3); // heartbeats are no events
+        // every heartbeat kept: no roll-ups unless asked (Sink:NatsJetStream:AllowRollup), and the log says what that costs and how to change it
+        await UntilHeartbeatsAsync(beats => _databases.All(db => beats.Count(b => b.Subject == Subject(db)) >= 2), "every heartbeat kept");
+        Assert.Contains($"heartbeats: the stream SVC does not allow roll-ups, so it keeps every heartbeat for 7 days (its MaxAge); to keep only the newest of each database: nats stream edit SVC --allow-rollup", Output, StringComparison.Ordinal);
 
         // more than 1 MB of row images in one transaction: that stream faults for good, the others go on
         await TestServer.ExecAsync("INSERT dbo.t SELECT TOP (150000) 1000 + ROW_NUMBER() OVER (ORDER BY (SELECT 1)), 1 FROM sys.all_objects a CROSS JOIN sys.all_objects b;", _databases[0]);
@@ -246,7 +250,8 @@ public sealed class ServiceTests : IAsyncLifetime, IDisposable
         Assert.Contains("heartbeat action query: run in every captured database every 1 s", Output, StringComparison.Ordinal);
     }
 
-    /// <summary>Behind a spool: with AckOn=Delivered heartbeats pass it on to NATS; with AckOn=Spooled (positions in a file) they are off, with a warning.</summary>
+    /// <summary>Behind a spool: with AckOn=Delivered heartbeats pass it on to NATS; with AckOn=Spooled (positions in a file) they are off, with a warning.
+    /// The stream the service creates is asked to allow roll-ups (Sink:NatsJetStream:AllowRollup): it keeps the newest heartbeat of each database.</summary>
     [Theory]
     [InlineData("Delivered")]
     [InlineData("Spooled")]
@@ -255,7 +260,8 @@ public sealed class ServiceTests : IAsyncLifetime, IDisposable
         if (Nats is null) return;
         StartNats();
         var state = ackOn == "Spooled" ? new[] { ("State__Type", "File"), ("State__File", Path.Combine(_dir, "state", "checkpoints.lmc")) } : [];
-        StartService([("Heartbeat__IntervalSeconds", "1"), ("Sink__Spool__Enabled", "true"), ("Sink__Spool__AckOn", ackOn), ("Sink__Spool__Directory", Path.Combine(_dir, "spool")), .. state]);
+        StartService([("Heartbeat__IntervalSeconds", "1"), ("Sink__Spool__Enabled", "true"), ("Sink__Spool__AckOn", ackOn), ("Sink__Spool__Directory", Path.Combine(_dir, "spool")),
+            ("Sink__NatsJetStream__AllowRollup", "true"), .. state]);
         await InsertAsync(1); await InsertAsync(2); await InsertAsync(3);
         await ArrivedAsync(3);
         if (ackOn == "Delivered") await UntilHeartbeatsAsync(beats => beats.Count == 3, "a heartbeat of every database");
