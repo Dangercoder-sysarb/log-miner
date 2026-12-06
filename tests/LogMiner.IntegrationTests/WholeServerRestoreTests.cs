@@ -103,9 +103,14 @@ public sealed class WholeServerRestoreTests(ITestOutputHelper output)
             var restoredRows = Convert.ToInt32(await ThrowawayLab.ScalarAsync("SELECT COUNT(*) FROM dbo.t", db), CultureInfo.InvariantCulture);
             Note($"{(rollBack ? "restored to T0" : "restarted as it was")}: dbo.t has {restoredRows} rows; the server's log ends at {(await ThrowawayLab.LogAsync(db)).End}");
 
-            // after the restore: less than before it (at or below what was published), then more (beyond it)
+            // after the restore: less than before it (at or below what was published), then more (beyond it). In between, what an operator who knows of
+            // the restore does today (README): a load of every database (and consumers forget their positions, below)
             var afterRestore = made.Count;
-            for (var i = 201; i <= 230; i++) await WriteAsync("c", i, $"p2-{i}", i);
+            for (var i = 201; i <= 210; i++) await WriteAsync("c", i, $"p2-{i}", i);
+            await CaughtUpAsync(rig, db);
+            await rig.LoadAsync(db);
+            var afterOperatorLoad = made.Count;
+            for (var i = 211; i <= 230; i++) await WriteAsync("c", i, $"p2-{i}", i);
             for (var i = 16; i <= 18; i++) await WriteAsync("u", i, $"p2u-{i}", i + 2000);
             for (var i = 19; i <= 20; i++) await WriteAsync("d", i, null, 0);
             for (var i = 231; i <= 300; i++) await WriteAsync("c", i, $"p2-{i}", i);
@@ -117,7 +122,15 @@ public sealed class WholeServerRestoreTests(ITestOutputHelper output)
             var messages = await rig.MessagesAsync();
             var consumer = new DocsConsumer();
             consumer.Apply(messages);
-            var diffs = TableOracle.Diff(consumer.Rows(db, "dbo.t"), await TableOracle.RowsAsync(db, "dbo.t"));
+            var table = await TableOracle.RowsAsync(db, "dbo.t");
+            var diffs = TableOracle.Diff(consumer.Rows(db, "dbo.t"), table);
+            // the workaround: a consumer that forgot its positions at the restore, with the load the operator requested
+            var forgetting = new DocsConsumer();
+            forgetting.Apply(messages.Take(atT1.Count));
+            forgetting.ForgetPositions();
+            forgetting.Apply(messages.Skip(atT1.Count));
+            var workaround = TableOracle.Diff(forgetting.Rows(db, "dbo.t"), table);
+            var droppedAfterLoad = StreamChecks.NotStored(messages, db, made.Skip(afterOperatorLoad));
             var reused = StreamChecks.ReusedIdentities(messages);
             var notStored = StreamChecks.NotStored(messages, db, made.Skip(afterRestore));
             var gaps = await rig.GapsAsync(db);
@@ -129,6 +142,7 @@ public sealed class WholeServerRestoreTests(ITestOutputHelper output)
             Note($"stream: {messages.Count} messages; incarnations {string.Join(", ", consumer.Incarnations)}; ids or positions used for two changes: {reused.Count}");
             Note($"the docs/nats.md consumer passed over {consumer.PassedOver.Count} changes as repetitions (e.g. {string.Join("; ", consumer.PassedOver.Take(2))}); its copy differs from the table in {diffs.Count} places (e.g. {string.Join("; ", diffs.Take(3))})");
             Note($"gaps recorded: {gaps.Count} {string.Join(" | ", gaps)}; loads requested by them: {string.Join(", ", loads.Select(l => $"{l.Id} {l.Status}"))}");
+            if (rollBack) Note($"the workaround (a load after 10 changes, consumers forget their positions): the copy differs from the table in {workaround.Count} places (e.g. {string.Join("; ", workaround.Take(3))}); {droppedAfterLoad.Count} of the {made.Count - afterOperatorLoad} changes made after that load are in no stored message");
             Note($"SQL Server's oldest unreleased transaction now {oldest?.ToString() ?? "(none)"}; the service ended {rig.Restarts.Count} time(s) on its own (exit codes {string.Join(", ", rig.Restarts)})");
             Note($"logminer-verify before a load: {(before.Clean ? "clean" : "DIFFERENCES")}; after a load: {(afterLoad.Clean ? "clean" : "DIFFERENCES")}\n{afterLoad.ToText()}");
             foreach (var line in rig.Noteworthy("gap", "restored", "earlier state", "MISSING", "NOT RELEASED", "lost").Take(40)) Note("service: " + line);

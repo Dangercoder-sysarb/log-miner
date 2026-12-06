@@ -488,6 +488,9 @@ internal sealed class DocsConsumer
     public Dictionary<string, Dictionary<string, string>> Rows(string db, string table) =>
         _rows.TryGetValue((db, table), out var rows) ? rows : _rows[(db, table)] = [];
 
+    /// <summary>What an operator would have consumers do after a whole-server restore: keep the rows, drop the positions.</summary>
+    public void ForgetPositions() => _position.Clear();
+
     public void Apply(IEnumerable<StreamMessage> messages) { foreach (var m in messages) Apply(m); }
 
     public void Apply(StreamMessage m)

@@ -224,7 +224,9 @@ silently at the oldest record.
   foreign release is logged as an error and counted in health.
 * **Bounded.** When a caught-up stream's bookmark holds more than `MaxHeldLogMb` (64; worst case that times the number of databases) because
   other tables are busy, it is released too (recorded in the checkpoint first); until the next captured change a truncation beyond the
-  position is then reported as `Unknown`.
+  position is then reported as `Unknown`. Only when the log begins in the bookmark's VLF, that is once a log backup (in SIMPLE a checkpoint)
+  has cut it there: SQL Server names one reason for a held log and says REPLICATION also while log backups fail (*measured*), when releasing
+  the bookmark would free nothing. So it goes one log backup later than it used to.
 * **One table.** CDC disabled and enabled again on a table (e.g. to change its column list) leaves no trace of the changes in between. It is
   noticed from `cdc.change_tables.start_lsn`: a table none of whose capture instances was there before was not captured continuously
   (creating a second instance before dropping the first is). A table that is captured later than the database's stream is reported the same
@@ -312,7 +314,7 @@ follows [nats.md](nats.md#writing-a-consumer), and `logminer-verify`.
 | The log full (9002) because nothing was released (the miner or NATS down) | Writes refused; a checkpoint fails (5901); a log backup goes through and frees nothing | Back, it reads, publishes and releases **on the full log**; the next log backup (SIMPLE: checkpoint) frees it. Nothing lost |
 | One database restored, also to a point in time (STOPAT), with or without KEEP_CDC; a database snapshot reverted | A new recovery fork; on the same server under the same name CDC stays enabled either way | A gap and a load; the consumer's copy is the table again, `logminer-verify` clean |
 | A copy restored under another name | A database of its own (CDC only with KEEP_CDC) | Another stream; nothing of it comes under the original's name |
-| A tail-log backup (`BACKUP LOG ... WITH NORECOVERY`) | The database is RESTORING | TAILLOG_RESULT |
+| A tail-log backup (`BACKUP LOG ... WITH NORECOVERY`) | The database is RESTORING until `RESTORE ... WITH RECOVERY`, which keeps its recovery fork | The others go on; it is tried again until it is back, then read on (the same incarnation, no gap). Nothing lost |
 | The state database restored from an older backup | Positions and the lease go back | Read again from the older position (repetitions); a gap with a load where its log is gone. Nothing lost |
 | The state database dropped | - | Retries until it is there again (created empty); resumes from SQL Server's oldest unreleased transaction. Nothing lost |
 | The standby during a freeze; the active process frozen itself | The lease is an application lock: it needs no log; a suspended process keeps its session | Takes over within a second while everything is frozen; waits for a suspended active process until it ends |
@@ -338,7 +340,9 @@ only when the log begins in the bookmark's VLF; otherwise something older holds 
 **One database restored.** The restore changes the recovery fork (point in time with and without KEEP_CDC, snapshot revert): the old position is of
 another incarnation, a `Broken` gap is recorded with a load, and the stream goes on under the new incarnation from SQL Server's oldest unreleased
 transaction. *Measured* end to end: the consumer's copy is the table after the load, `logminer-verify` clean. On the same server under the same name
-CDC stayed enabled without KEEP_CDC as well. COPY_RESULT
+CDC stayed enabled without KEEP_CDC as well. A copy restored under another name is a database of its own: with KEEP_CDC it is captured as another
+stream (its name is in every id and subject; nothing of it came under the original's name) and, like any database captured later, needs a load for
+the rows it already had; without KEEP_CDC, CDC is off in the copy.
 
 **The state database.** Restored from an older backup while the service runs (its lease session ends with the restore): the service starts over from
 the older positions. Where the log behind them is still there it publishes again what it had published (repetitions: JetStream drops them inside its
@@ -347,13 +351,21 @@ a load - the log then says "someone else released the log", although it was the 
 (`Login failed`: the state database is in its connection string) until it is created again, empty; then `StartPosition.Auto` resumes from SQL Server's
 oldest unreleased transaction. Nothing was lost in either case.
 
-TAILLOG_PARAGRAPH
+**A tail-log backup.** `BACKUP LOG ... WITH NORECOVERY` while the service read the database went through at once (in a first run it was refused
+with 3101, "exclusive access could not be obtained", because of the test's own idle pooled connections to the database: an application's open
+connections keep a database from being taken, the miner's do not, since it enters a database only while a read runs). The database was RESTORING;
+the service logged `faulted ... cannot be opened. It is in the middle of a restore` and tried again, and the other database's changes arrived 0.4-0.5 s
+after they were written. `RESTORE DATABASE ... WITH RECOVERY` kept the recovery fork: the same incarnation, read on from the saved position, no gap,
+the consumer's copy was the table.
 
 **Snapshot freezes.** `ALTER SERVER CONFIGURATION SET SUSPEND_FOR_SNAPSHOT_BACKUP = ON` (every database, the state database included, as a VM
 snapshot does) and `ALTER DATABASE ... SET SUSPEND_FOR_SNAPSHOT_BACKUP = ON` (one), for 5 s and for 40 s, with two writers and the service running; then
 `BACKUP SERVER` / `BACKUP DATABASE ... WITH METADATA_ONLY` (2022's snapshot backup: recorded in `msdb` as a full backup, `is_copy_only` 0,
 `is_snapshot` 1, for the state database, too) or thawed without a backup. Writers wait for the thaw; the miner reads only hardened log, so what they
-wrote comes when it is flushed. FREEZE_LATENCY Nothing was lost, no gap was recorded, in any of the four. Frozen for 5 s, or one database for 40 s:
+wrote comes when it is flushed. The frozen databases' writers waited as long as the freeze (5.0-5.2 s, 40.0 s), the others went on
+(16-94 ms). After the thaw every change was published within milliseconds of its insert returning to the writer (p50 1-6 ms, at most 12 ms; at most
+2.1 s after the 40 s freeze of the whole server, which restarted the run), as before the freeze (p50 below 0 - published before the writer heard back
+- at most 8 ms). A change written into the freeze reaches consumers about the freeze's length after its `commit_time`. Nothing was lost, no gap was recorded, in any of the four. Frozen for 5 s, or one database for 40 s:
 the service logged nothing. The whole server frozen for 40 s: the checkpoint save on the lease session ran into its 30 s timeout (`checkpoint flush
 failed ... Execution Timeout Expired`), that connection was given up and with it the lease (`capture stopped (the lease is lost ...)`), and the run started
 over after the thaw from the last saved position: repetitions, nothing lost. (With a standby, it may take over then.)
@@ -389,6 +401,12 @@ published for other changes. *Measured* (`WholeServerRestoreTests`, the lab cont
 The same steps with the server restarted as it was lose nothing (the control). Nothing in SQL Server tells the two histories apart: the
 restored server, its log and the state database are all as they were at the backup. Only the destination still has the first history.
 
+**A position that did not go back** with the server - kept with `State: File` on another host, or in the memory of a capture that outlived the restore
+(*measured*: a capture driven by hand across the restore, faults rewinding it as the engine does) - is beyond the restored log. Its reads are refused,
+`50004` ("the log ends at ..., before ... which was read earlier: the database was put back to an earlier state"), then `9005` ("Invalid parameter
+passed to OpenRowset(DBLog, ...)"), and tried again, until the log has grown past it. Then the read goes through, and every change committed at or
+below the old position is passed over as published: **30 of 60 rows written after the restore were not published**, and no gap was recorded.
+
 **What would fix it** (not done here: it needs a query of the destination, `ISink` and `JetStreamSink`):
 
 * *Detect*, at the start of every run and before anything is sent (in `CaptureEngine.TakeOverAsync`, next to the receipts): the destination's newest
@@ -396,8 +414,8 @@ restored server, its log and the state database are all as they were at the back
   before that `commit_lsn`, or the record there is not a commit of that transaction with that commit time (read forward from the checkpoint, a
   record of this history: a position that is not a record of it is error 9003 or 9004, `experiments/31`), the database went back. With JetStream:
   the last message of each captured table's subject (`last_by_subj`), or the messages after the stored receipt filtered to the database, compared
-  by `source.incarnation` (a subject is not an identity). A position kept outside the server (`State: File` on another host, or a capture that
-  outlived the restore) is beyond the restored log: the read is refused (`50004`, "the log ends ... before ...") - the same finding.
+  by `source.incarnation` (a subject is not an identity). For a position from the future (below) the refused read (`50004`) is an earlier sign,
+  while it lasts.
 * *A new identity*: the incarnation with a suffix that the restored state cannot repeat - from the destination (its last sequence when it is
   noticed) or random - saved in the checkpoint before anything is published under it (the `incarnation` column is `varchar(80)`; the value is 49
   characters now). The message id and `source.incarnation` are hashes of the whole incarnation (`ChangeEvent.IncarnationId`), so both are new, with
@@ -660,7 +678,8 @@ after 60 s; run to run, p99 varies between 7 and 14 ms):
     `MAXSIZE`/`FILEGROWTH` is refused on a full log). **Never** `sp_repldone @reset = 1` and never switching CDC off: both give up what was not read.
   * Restoring one database (also to a point in time, also a snapshot revert): a gap and a load follow by themselves. Under another name or on another
     server CDC stays only with KEEP_CDC; without it, enable CDC again and drop its jobs (until then the health line lists the database as not capturable).
-  * A tail-log backup (`WITH NORECOVERY`) of a captured database: TAILLOG_OPS
+  * A tail-log backup (`WITH NORECOVERY`) of a captured database: it is RESTORING (faults in the log, tried again) until `RESTORE ... WITH RECOVERY`;
+    then it goes on by itself.
   * The state database restored from an older backup: repetitions, or a gap with a load (whose reason says "someone else released the log": it was
     the miner itself, before the restore). Lost: create it again, empty; the service resumes from SQL Server's own replication state.
   * Snapshot freezes (VSS): nothing to do. One that holds the whole server longer than 30 s restarts the service's run (critical lines in its

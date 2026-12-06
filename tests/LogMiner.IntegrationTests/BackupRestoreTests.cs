@@ -280,4 +280,51 @@ public sealed class FailingLogBackupTests(ITestOutputHelper output)
         }
         finally { await engine.DisposeAsync(); }
     }
+
+    /// <summary>The other side of the hold check: log backups work, tables that are not captured are busy, and the bookmark alone holds a large log. It
+    /// is still released (MaxHeldLogMb bounds what a bookmark holds).</summary>
+    [Fact]
+    public async Task A_bookmark_that_alone_holds_a_large_log_is_released()
+    {
+        ThrowawayLab.Require();
+        await using var h = await CaptureHarness.CreateAsync(Backups.Ddl, ["t"]);
+        await using var engine = new CaptureEngine(new CaptureOptions
+        {
+            ConnectionString = TestServer.ConnectionString(), DatabaseFilter = n => n == h.Db, Workers = 1, CheckpointInterval = TimeSpan.FromMilliseconds(100),
+            ReleaseInterval = TimeSpan.Zero, MaxHeldLogMb = 1, HoldCheckInterval = TimeSpan.FromHours(1), Settings = new CaptureSettings { StartPosition = StartPosition.Auto },
+        }, new DmvPollSignal(TestServer.ConnectionString(), TimeSpan.FromMilliseconds(20)), new EventEncoder(new EncoderOptions { ServerName = "it" }), new MemorySink(), new MemoryCheckpointStore());
+        await engine.StartAsync(CancellationToken.None);
+        var capture = engine.Captures.Single();
+        for (var i = 1; i <= 3; i++) { await TestServer.ExecAsync($"INSERT dbo.t (id, v) VALUES ({i}, {i});", h.Db); await Task.Delay(300); }
+        for (var i = 0; i < 100 && (capture.EventsPublished < 3 || capture.Durable is not { Held: true } || capture.ReleasedThrough.IsZero); i++) await Task.Delay(100);
+        for (var i = 0; i < 2; i++) { await Backups.NoiseAsync(h); await TestServer.ExecAsync($"BACKUP LOG [{h.Db}] TO DISK = 'NUL';"); }
+        await Task.Delay(500); // the noise is read: the stream is caught up
+        var log = await ThrowawayLab.LogAsync(h.Db);
+        var bookmark = capture.Durable!.LastBeginLsn;
+        await engine.CheckHoldsAsync(CancellationToken.None);
+        Lsn? oldest = bookmark;
+        for (var i = 0; i < 50 && (oldest = await ThrowawayLab.OldestUnreleasedAsync(h.Db)) is not null; i++) await Task.Delay(100);
+        output.WriteLine(string.Create(CultureInfo.InvariantCulture, $"wait {log.Wait}, {log.ActiveMb:F1} MB active, the log from {log.Min}, the bookmark at {bookmark}; afterwards SQL Server's oldest unreleased transaction: {oldest?.ToString() ?? "none"}"));
+        Assert.Equal("REPLICATION", log.Wait); // the premise
+        Assert.Null(oldest);
+    }
+}
+
+/// <summary>The guard of these scenario tests: without a lab connection string they refuse, before they touch anything.</summary>
+public sealed class ThrowawayLabTests
+{
+    [Fact]
+    public void The_scenarios_refuse_to_run_without_a_lab_connection_string()
+    {
+        var lab = Environment.GetEnvironmentVariable("LOGMINER_IT_CS");
+        try
+        {
+            Environment.SetEnvironmentVariable("LOGMINER_IT_CS", null);
+            var refused = Record.Exception(ThrowawayLab.Require);
+            Assert.Contains("refusing to run", refused?.Message ?? "", StringComparison.Ordinal);
+            Assert.Contains("refusing to run", Record.Exception(() => ThrowawayLab.RequireNats())?.Message ?? "", StringComparison.Ordinal);
+            Assert.Contains("refusing to run", Record.Exception(() => LabContainer.Require())?.Message ?? "", StringComparison.Ordinal);
+        }
+        finally { Environment.SetEnvironmentVariable("LOGMINER_IT_CS", lab); }
+    }
 }
