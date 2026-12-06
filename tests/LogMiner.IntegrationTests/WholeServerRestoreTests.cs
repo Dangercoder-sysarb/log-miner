@@ -78,7 +78,6 @@ public sealed class WholeServerRestoreTests(ITestOutputHelper output)
             Note($"T0: SQL Server shut down (container exit code {exit}), its disks copied to {image}");
 
             // T0 to T1: more than will be written after the restore, published, saved and released
-            var beforeT1 = made.Count;
             for (var i = 101; i <= 160; i++) await WriteAsync("c", i, $"p1-{i}", i);
             for (var i = 1; i <= 10; i++) await WriteAsync("u", i, $"p1u-{i}", i + 1000);
             for (var i = 11; i <= 15; i++) await WriteAsync("d", i, null, 0);
@@ -103,12 +102,13 @@ public sealed class WholeServerRestoreTests(ITestOutputHelper output)
             var restoredRows = Convert.ToInt32(await ThrowawayLab.ScalarAsync("SELECT COUNT(*) FROM dbo.t", db), CultureInfo.InvariantCulture);
             Note($"{(rollBack ? "restored to T0" : "restarted as it was")}: dbo.t has {restoredRows} rows; the server's log ends at {(await ThrowawayLab.LogAsync(db)).End}");
 
-            // after the restore: less than before it (at or below what was published), then more (beyond it). In between, what an operator who knows of
-            // the restore does today (README): a load of every database (and consumers forget their positions, below)
+            // after the restore: less than before it (at or below what was published), then more (beyond it). In between, after a restore, what an
+            // operator who knows of it can do today (README): a load of every database (and consumers forget their positions, below). Not in the
+            // control: a load there would cover what a restart lost
             var afterRestore = made.Count;
             for (var i = 201; i <= 210; i++) await WriteAsync("c", i, $"p2-{i}", i);
             await CaughtUpAsync(rig, db);
-            await rig.LoadAsync(db);
+            if (rollBack) await rig.LoadAsync(db);
             var afterOperatorLoad = made.Count;
             for (var i = 211; i <= 230; i++) await WriteAsync("c", i, $"p2-{i}", i);
             for (var i = 16; i <= 18; i++) await WriteAsync("u", i, $"p2u-{i}", i + 2000);

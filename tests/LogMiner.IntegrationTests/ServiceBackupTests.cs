@@ -288,10 +288,12 @@ public sealed class DatabaseRestoreTests(ITestOutputHelper output)
             await TestServer.ExecAsync($"RESTORE DATABASE [{plain}] FROM DISK = N'{file}.bak' WITH {moves.Replace(copy, plain, StringComparison.Ordinal)};");
             var plainCdc = Convert.ToBoolean(await ThrowawayLab.ScalarAsync($"SELECT is_cdc_enabled FROM sys.databases WHERE name = N'{plain}'"), CultureInfo.InvariantCulture);
             output.WriteLine($"restored under another name without KEEP_CDC: CDC {(plainCdc ? "still enabled" : "disabled")}");
-            for (var i = 21; i <= 30; i++) await Scenario.InsertAsync(a, i);
+            // the same changes in both: their logs go on from the same backup, so the positions can be the same, and only the database and its
+            // incarnation tell the two streams apart
+            for (var i = 21; i <= 30; i++) { await Scenario.InsertAsync(a, i); await Scenario.InsertAsync(copy, i); }
             for (var i = 1001; i <= 1010; i++) await Scenario.InsertAsync(copy, i);
             await Scenario.DeleteAsync(copy, 1);
-            await rig.UntilStoredAsync(m => Scenario.Has(m, copy, 1010) && Scenario.Has(m, a, 30), "both databases' changes", 120);
+            await rig.UntilStoredAsync(m => Scenario.Has(m, copy, 1010) && Scenario.Has(m, copy, 30) && Scenario.Has(m, a, 30), "both databases' changes", 120);
             await rig.LoadAsync(copy); // its rows from before it was captured come with a load, as for any new database
             var outcome = await Scenario.OutcomeAsync(rig, a, copy);
             var mixed = outcome.Messages.Select(m => m.Json()).Count(e => e.GetProperty("source").GetProperty("db").GetString() == a && e.TryGetProperty("after", out var x) && x.ValueKind == System.Text.Json.JsonValueKind.Object

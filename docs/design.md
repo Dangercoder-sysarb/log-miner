@@ -339,7 +339,7 @@ only when the log begins in the bookmark's VLF; otherwise something older holds 
 
 **One database restored.** The restore changes the recovery fork (point in time with and without KEEP_CDC, snapshot revert): the old position is of
 another incarnation, a `Broken` gap is recorded with a load, and the stream goes on under the new incarnation from SQL Server's oldest unreleased
-transaction. *Measured* end to end: the consumer's copy is the table after the load, `logminer-verify` clean. On the same server under the same name
+transaction. *Measured* end to end: the consumer's copy is the table after the load; `logminer-verify` verified a second load. On the same server under the same name
 CDC stayed enabled without KEEP_CDC as well. A copy restored under another name is a database of its own: with KEEP_CDC it is captured as another
 stream (its name is in every id and subject; nothing of it came under the original's name) and, like any database captured later, needs a load for
 the rows it already had; without KEEP_CDC, CDC is off in the copy.
@@ -365,15 +365,16 @@ snapshot does) and `ALTER DATABASE ... SET SUSPEND_FOR_SNAPSHOT_BACKUP = ON` (on
 wrote comes when it is flushed. The frozen databases' writers waited as long as the freeze (5.0-5.2 s, 40.0 s), the others went on
 (16-94 ms). After the thaw every change was published within milliseconds of its insert returning to the writer (p50 1-6 ms, at most 12 ms; at most
 2.1 s after the 40 s freeze of the whole server, which restarted the run), as before the freeze (p50 below 0 - published before the writer heard back
-- at most 8 ms). A change written into the freeze reaches consumers about the freeze's length after its `commit_time`. Nothing was lost, no gap was recorded, in any of the four. Frozen for 5 s, or one database for 40 s:
-the service logged nothing. The whole server frozen for 40 s: the checkpoint save on the lease session ran into its 30 s timeout (`checkpoint flush
+- at most 8 ms). Seen from its `commit_time`, a change written into the freeze arrives about the freeze's length later (41-44 s for the 40 s freezes;
+the server's clock ran 1.5-2.5 s apart from this host's). Nothing was lost and no gap was recorded in any of the four. Frozen for 5 s, or one database
+for 40 s: the service logged nothing. The whole server frozen for 40 s: the checkpoint save on the lease session ran into its 30 s timeout (`checkpoint flush
 failed ... Execution Timeout Expired`), that connection was given up and with it the lease (`capture stopped (the lease is lost ...)`), and the run started
 over after the thaw from the last saved position: repetitions, nothing lost. (With a standby, it may take over then.)
 
-**The standby.** The active instance killed while the whole server was frozen: the standby was active 0.7 s later (`sp_getapplock` writes no log),
+**The standby.** The active instance killed while the whole server was frozen: the standby was active 0.5-0.7 s later (the lease is an application lock),
 and started its run during the freeze. An active process that is *suspended* (its host is not: a debugger, a frozen container) keeps its sessions,
 whose TCP keep-alives the kernel answers: the standby did not take over within 45 s. Resumed, the process went on as the active one; killed while
-suspended, the standby was active 0.9 s later. Nothing was lost. Liveness probes (`/livez`, section 7) or a watchdog end such a process; SQL Server
+suspended, the standby was active 0.8-0.9 s later. Nothing was lost. Liveness probes (`/livez`, section 7) or a watchdog end such a process; SQL Server
 does not. (A host that is gone or paused as a whole is another matter: its keep-alives go unanswered, section 7.)
 
 #### A whole-server restore: changes are lost without a recorded gap (open)
@@ -524,7 +525,7 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
 | `StreamVerificationTests` (integration) | tables against the stream, end to end, with `logminer-verify`: nothing differs, and every event that is taken away is noticed |
 | `StreamVerifierProperties` | the verifier against simulated tables, streams and losses |
 | `SqlStateStoreTests` (integration) | checkpoints round trip; standby takes over when the active instance dies; a fenced instance cannot overwrite |
-| `WholeServerRestoreTests` (integration, docker) | **a whole-server restore** (the lab container committed and run again from that image, the real service, NATS, a docs/nats.md consumer, `logminer-verify`): what is written afterwards is published under ids and positions published before, inside and outside JetStream's duplicate window - **fails: changes are lost without a gap (open)**; the same server restarted as it was loses nothing; a position kept outside the server (`State: File`, a capture in memory) after the restore |
+| `WholeServerRestoreTests` (integration, docker) | **a whole-server restore** (the lab container committed and run again from that image, the real service, NATS, a docs/nats.md consumer, `logminer-verify`): what is written afterwards is published under ids and positions published before, inside and outside JetStream's duplicate window - **fails: changes are lost without a gap (open)**; a position that did not go back with the server (a capture driven across the restore) - **fails the same way**; the same server restarted as it was loses nothing |
 | `LogTruncationTests` (integration) | log backups to NUL and to a file, full backups copy-only or not, SIMPLE / CHECKPOINT / FULL, BULK_LOGGED (a bulk insert into a captured table, too), while the miner runs, lags and is down: the log never begins beyond SQL Server's oldest unreleased transaction; every change once, no gap |
 | `LogFullTests` (integration) | a log full (9002) because nothing was released, in FULL and SIMPLE: the miner reads, publishes and releases on the full log, the next log backup (checkpoint) frees it, writes go on, every change once, no gap |
 | `FailingLogBackupTests` (integration) | log backups failing for a long time: releases go on, the bookmark is not released while LOG_BACKUP holds the log, no gap once they work again |
@@ -555,7 +556,13 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
 * **Doorbell (32 of 33 caught):** audit, decoder, forced dispatch, fallback, restart, session handling, retention mode, repeated reads. The
   survivor (an explicit "nothing is attached any more" check) duplicates the error of the stream itself.
 * **Position (5 of 5 caught):** moved back by re-reading or by a fault during a save; the cut marker not saved, not restored, not stored.
-* **Backups and restores (MUTATION_COUNT):** MUTATION_LIST
+* **Backups and restores (11 of 13 caught):** the bookmark released whatever holds the log, no bookmark at all, a checkpoint of another incarnation
+  applied, truncation taken as harmless, a start without a checkpoint that ignores SQL Server's replication state, message ids without database and
+  incarnation (by the tail-log test, whose two databases have the same history; the copy's positions never lined up with the original's), a standby
+  that looks for the lease every ten minutes, nothing released, a lost lease that ends the work, the first transaction after a restart passed over,
+  a fault that waits an hour. Not caught, because none of these scenarios goes that way: a failed release that is never tried again (nothing becomes
+  durable while a database is frozen, and a restored database gets a new capture), a database that went away and is not captured again (a RESTORING
+  database does not go away: it faults and is tried again).
 * Five of these survived the first run and were only caught after the tests were strengthened (a model that tolerated self-healing faults, no
   `DROP COLUMN` inside a transaction, no real mid-page split, no second capture instance created while down).
 
