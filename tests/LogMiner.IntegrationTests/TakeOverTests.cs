@@ -91,8 +91,10 @@ public sealed class TakeOverTests
                 await TestServer.ExecAsync($"ALTER DATABASE [{b}] SET MULTI_USER;");
                 var sw = Stopwatch.StartNew();
                 while (engine.Captures.All(c => c.Name != b) && sw.Elapsed < TimeSpan.FromSeconds(60)) await Task.Delay(100);
-                Assert.Equal([a, b], engine.Captures.Select(c => c.Name).Order());
-                Assert.Equal([(a, LogContinuity.Unknown), (b, LogContinuity.Unknown)], Lost().Select(g => (g.Database, g.Continuity)).Order());
+                // the names are random: both sides in one order
+                Assert.Equal(new[] { a, b }.Order(StringComparer.Ordinal), engine.Captures.Select(c => c.Name).Order(StringComparer.Ordinal));
+                Assert.Equal(new[] { a, b }.Order(StringComparer.Ordinal).Select(db => (db, LogContinuity.Unknown)),
+                             Lost().Select(g => (g.Database, g.Continuity)).OrderBy(g => g.Database, StringComparer.Ordinal));
                 Assert.DoesNotContain(engine.NotOpened, n => n.Database == b);
             }
             finally { await engine.DisposeAsync(); }
