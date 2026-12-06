@@ -269,6 +269,31 @@ public sealed class JetStreamSinkTests(ITestOutputHelper output) : IDisposable
         Assert.Empty(await sink.AuditAsync(["db"], CancellationToken.None));
     }
 
+    /// <summary>An audit while acknowledgements come in: what was acknowledged is taken before the stream is read, so one that comes in between is not taken
+    /// for a message the stream lost. Found in the logs of service runs ("the stream ends at 20, but acknowledged 21"): a false CRITICAL that held back
+    /// every release.</summary>
+    [Fact]
+    public async Task An_audit_while_acknowledgements_come_in_finds_nothing_missing()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using var sink = Sink();
+        await sink.StartAsync(CancellationToken.None);
+        var databases = Enumerable.Range(0, 8).Select(i => $"db{i}").ToArray();
+        using var stop = new CancellationTokenSource();
+        var sending = databases.Select(db => Task.Run(async () =>
+        {
+            for (var i = 0; !stop.IsCancellationRequested; i++) await SendAsync(sink, Msg($"{db}-{i}", db));
+        })).ToArray();
+        var (problems, audits) = (new List<string>(), 0);
+        for (var sw = Stopwatch.StartNew(); sw.Elapsed < TimeSpan.FromSeconds(5); audits++)
+            foreach (var (db, why) in await sink.AuditAsync(databases, CancellationToken.None)) problems.Add($"{db}: {why}");
+        await stop.CancelAsync();
+        await Task.WhenAll(sending);
+        output.WriteLine($"{audits} audits while {databases.Length} databases were sent to; {problems.Count} problem(s), e.g. {problems.FirstOrDefault()}");
+        Assert.True(problems.Count == 0, $"{problems.Count} problem(s) in {audits} audits, e.g. {problems.FirstOrDefault()}");
+    }
+
     /// <summary>A heartbeat is acknowledged like any message but is no message of its stream (ISink): the receipt, and what the audit looks for,
     /// stay with the newest change, so a heartbeat the stream does not keep is not missing.</summary>
     [Fact]
@@ -589,7 +614,10 @@ public sealed class JetStreamSinkTests(ITestOutputHelper output) : IDisposable
         }
         Assert.Equal((ReceiptState.Present, ReceiptState.Present), (await StateAsync(a), await StateAsync(b)));
         Assert.Equal(ReceiptState.OtherDestination, await StateAsync(a, "OTHER"));
-        Assert.Equal(ReceiptState.Unknown, await StateAsync("something else"));
+        // another kind of sink's receipt: another destination (a recorded gap and a load); one of this kind that cannot be read: it cannot tell
+        Assert.Equal(ReceiptState.OtherDestination, await StateAsync("pg|lm|1|2|x"));
+        Assert.Equal(ReceiptState.OtherDestination, await StateAsync("something else"));
+        Assert.Equal(ReceiptState.Unknown, await StateAsync("js|T|not a time|2|x"));
         StopServer();
         Directory.Delete(_dir, recursive: true);
         Directory.Move(copy, _dir);

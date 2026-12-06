@@ -156,13 +156,16 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
         if (_failed is { } why) return All(why);
         var c = _current;
         if (c is null or { Broken: true }) return All($"not connected to the stream {options.StreamName}");
+        // what was acknowledged is taken before the stream is read: one acknowledged in between is in the stream, but not in what was read of it, and would
+        // look lost (found in the logs of service runs: "ends at 20, but acknowledged 21", a CRITICAL that held back every release)
+        var acknowledged = new List<(string Db, (ulong Seq, string Id, DateTimeOffset At) Last)>();
+        foreach (var db in databases) if (_acked.TryGetValue(db, out var last)) acknowledged.Add((db, last));
         var stream = await new NatsJSContext(c.Nats).GetStreamAsync(options.StreamName, cancellationToken: ct);
         Observe(stream.Info.Config); // it is read anyway
         if (_streamCreated is { } created && stream.Info.Created != created) return All($"the stream {options.StreamName} was deleted and created again ({stream.Info.Created:O}); what was published before is gone");
         var problems = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var db in databases)
+        foreach (var (db, last) in acknowledged)
         {
-            if (!_acked.TryGetValue(db, out var last)) continue;
             if (stream.Info.Config.MaxAge is { Ticks: > 0 } age && DateTimeOffset.UtcNow - last.At > age) continue;
             switch (await StateAsync(stream, last.Seq, last.Id, ct))
             {
@@ -201,7 +204,9 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
         await Parallel.ForEachAsync(receipts, new ParallelOptions { MaxDegreeOfParallelism = 16, CancellationToken = ct }, async (receipt, token) =>
         {
             var p = receipt.Value.Split('|', 5);
-            if (p.Length != 5 || p[0] != "js" || !long.TryParse(p[2], out var created) || !ulong.TryParse(p[3], out var seq)) { states[receipt.Key] = ReceiptState.Unknown; return; }
+            // another kind of sink's receipt (pg|...; this sink only ever wrote js|...): another destination, which has none of what was published there
+            if (p[0] != "js") { states[receipt.Key] = ReceiptState.OtherDestination; return; }
+            if (p.Length != 5 || !long.TryParse(p[2], out var created) || !ulong.TryParse(p[3], out var seq)) { states[receipt.Key] = ReceiptState.Unknown; return; }
             if (p[1] != Uri.EscapeDataString(options.StreamName) || created != stream.Info.Created.UtcTicks) { states[receipt.Key] = ReceiptState.OtherDestination; return; }
             states[receipt.Key] = await StateAsync(stream, seq, p[4], token) switch
             {

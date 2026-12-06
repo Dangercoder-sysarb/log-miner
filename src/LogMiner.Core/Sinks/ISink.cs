@@ -119,6 +119,7 @@ public enum ReceiptState
     Unknown,
     /// <summary>The destination is the same and does not have what it acknowledged: it went back.</summary>
     Lost,
-    /// <summary>It is another destination (created again, or configured differently): nothing that was published is there.</summary>
+    /// <summary>It is another destination (created again, configured differently, or another kind of sink, whose receipt this is): nothing that was
+    /// published is there.</summary>
     OtherDestination,
 }
