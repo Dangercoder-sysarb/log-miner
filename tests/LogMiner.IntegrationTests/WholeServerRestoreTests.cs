@@ -146,6 +146,96 @@ public sealed class WholeServerRestoreTests(ITestOutputHelper output)
         }
     }
 
+    private sealed class Recorder(List<LogMiner.Capture.CaptureGap> gaps) : LogMiner.Capture.IGapLog
+    {
+        public Task RecordAsync(LogMiner.Capture.CaptureGap gap, bool resync, CancellationToken ct) { lock (gaps) gaps.Add(gap); return Task.CompletedTask; }
+    }
+
+    /// <summary>
+    /// The same restore, but the position does not go back with the server: it is kept elsewhere (<c>State: File</c> on another host), or in the memory of a
+    /// capture that outlived the restore. It is then beyond the server's log. The capture is driven by hand here, as the engine drives it: every failure
+    /// rewinds it to its durable position, and it is tried again.
+    /// </summary>
+    [Fact]
+    public async Task A_position_that_did_not_go_back_with_the_server_loses_no_change_silently()
+    {
+        var lab = LabContainer.Require();
+        var host = await lab.InspectAsync();
+        var image = $"{lab.Name}-snapshot:{Guid.NewGuid().ToString("N")[..8]}";
+        var db = await TestServer.CreateDatabaseAsync(Backups.Ddl, "t");
+        var notes = new StringBuilder();
+        void Note(string line) { notes.AppendLine(line); output.WriteLine(line); }
+        try
+        {
+            var (id, incarnation) = await TestServer.IdentityAsync(db);
+            var capture = new LogMiner.Capture.DatabaseCapture(id, db, incarnation, null, LogMiner.Capture.StartPosition.Earliest);
+            var settings = new LogMiner.Capture.CaptureSettings { StartPosition = LogMiner.Capture.StartPosition.Earliest };
+            var encoder = new LogMiner.Sinks.EventEncoder(new LogMiner.Sinks.EncoderOptions { ServerName = "it" });
+            var sink = new LogMiner.Sinks.MemorySink();
+            var store = new LogMiner.Pipeline.MemoryCheckpointStore();
+            var gaps = new List<LogMiner.Capture.CaptureGap>();
+            var cs = TestServer.ConnectionString();
+            async Task<string> PumpAllAsync()
+            {
+                var errors = new List<string>();
+                for (var attempt = 0; attempt < 30; attempt++)
+                {
+                    try
+                    {
+                        await using var conn = new Microsoft.Data.SqlClient.SqlConnection(cs);
+                        await conn.OpenAsync();
+                        while (await capture.PumpAsync(new LogMiner.SqlServer.EngineLogSource(conn, cs, LogMiner.SqlServer.CaptureScope.CdcTrackedTables), encoder, sink, settings, CancellationToken.None, null, new Recorder(gaps))) { }
+                        await using var releaser = new LogMiner.SqlServer.SqlLogReleaser(cs);
+                        await LogMiner.Capture.CheckpointCoordinator.FlushAsync([capture], store, releaser, TimeSpan.Zero, (_, ex) => throw ex, CancellationToken.None);
+                        return errors.Count == 0 ? "read" : $"read after {errors.Count} failure(s): {errors.Distinct().First()}";
+                    }
+                    catch (Exception ex) when (ex is Microsoft.Data.SqlClient.SqlException or InvalidOperationException or LogMiner.Capture.DatabaseChangedException)
+                    {
+                        errors.Add($"{(ex as Microsoft.Data.SqlClient.SqlException)?.Number} {ex.Message}");
+                        capture.SetFault(ex);
+                        Microsoft.Data.SqlClient.SqlConnection.ClearAllPools();
+                        if (errors.Count >= 3) return $"refused {errors.Count} times: {errors.Distinct().First()}";
+                        await Task.Delay(500);
+                    }
+                }
+                return "?";
+            }
+            for (var i = 1; i <= 10; i++) await TestServer.ExecAsync($"INSERT dbo.t (id, v) VALUES ({i}, {i});", db);
+            Note($"before T0: {await PumpAllAsync()}");
+            await lab.ShutdownAsync();
+            await lab.CommitAsync(image);
+            await lab.StartAsync();
+            await LabContainer.UntilUpAsync([db], TimeSpan.FromMinutes(3));
+            for (var i = 11; i <= 40; i++) await TestServer.ExecAsync($"INSERT dbo.t (id, v) VALUES ({i}, {i});", db);
+            Note($"T0 to T1: {await PumpAllAsync()}; position {capture.Durable?.LastCommitLsn}");
+            var published = sink.Snapshot().Count;
+            await lab.KillAsync();
+            await lab.RunFromAsync(image, host);
+            await LabContainer.UntilUpAsync([db], TimeSpan.FromMinutes(3));
+            Note($"restored to T0: the log ends at {(await ThrowawayLab.LogAsync(db)).End}; the capture: {await PumpAllAsync()}");
+            for (var i = 41; i <= 60; i++) await TestServer.ExecAsync($"INSERT dbo.t (id, v) VALUES ({i}, {i});", db);
+            Note($"20 rows later (the log ends at {(await ThrowawayLab.LogAsync(db)).End}): {await PumpAllAsync()}");
+            for (var i = 61; i <= 100; i++) await TestServer.ExecAsync($"INSERT dbo.t (id, v) VALUES ({i}, {i});", db);
+            Note($"40 rows later (the log ends at {(await ThrowawayLab.LogAsync(db)).End}): {await PumpAllAsync()}");
+
+            var after = sink.Snapshot().Skip(published).ToList();
+            var messages = sink.Snapshot().Select((m, i) => new StreamMessage((ulong)i + 1, m.Destination, m.MessageId, m.Payload.ToArray())).ToList();
+            var consumer = new DocsConsumer();
+            consumer.Apply(messages);
+            var diffs = TableOracle.Diff(consumer.Rows(db, "dbo.t"), await TableOracle.RowsAsync(db, "dbo.t"));
+            var errorlog = await ThrowawayLab.ScalarAsync("CREATE TABLE #l (d datetime, p nvarchar(60), t nvarchar(max)); INSERT #l EXEC sys.xp_readerrorlog 0, 1; SELECT COUNT(*) FROM #l WHERE t LIKE N'%9003%' OR t LIKE N'%9004%' OR t LIKE N'%log scan number%'");
+            Note($"published after the restore: {after.Count} messages for 60 rows written; the consumer passed over {consumer.PassedOver.Count}; its copy differs from the table in {diffs.Count} places (e.g. {string.Join("; ", diffs.Take(3))})");
+            Note($"gaps recorded: {gaps.Count} {string.Join(" | ", gaps.Select(g => $"{g.Continuity}: {g.Reason}"))}; errorlog lines about invalid log scans since the restore: {errorlog}");
+            Assert.True(diffs.Count == 0 || gaps.Count > 0, $"changes went missing without a recorded gap:\n{notes}");
+        }
+        finally
+        {
+            await lab.EnsureRunningAsync(image, host);
+            await LabContainer.UntilUpAsync(["master"], TimeSpan.FromMinutes(3));
+            await TestServer.DropDatabaseAsync(db);
+        }
+    }
+
     private static VerificationReport Verify(IReadOnlyList<StreamMessage> messages)
     {
         var v = new StreamVerifier();

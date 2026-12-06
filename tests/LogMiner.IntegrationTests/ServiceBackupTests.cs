@@ -87,7 +87,10 @@ internal static class Scenario
 /// </summary>
 public sealed class SnapshotFreezeTests(ITestOutputHelper output)
 {
-    private static async Task WriteAsync(string db, CancellationToken stop)
+    /// <summary>When each insert returned to the writer and how long it took, on this machine's clock (the server's runs seconds apart).</summary>
+    private sealed record Written(string Db, int Id, DateTime Returned, double Milliseconds);
+
+    private static async Task WriteAsync(string db, System.Collections.Concurrent.ConcurrentBag<Written> written, CancellationToken stop)
     {
         var id = 0;
         await using var conn = new SqlConnection(TestServer.ConnectionString(db) + ";Pooling=false");
@@ -97,7 +100,9 @@ public sealed class SnapshotFreezeTests(ITestOutputHelper output)
             id++;
             // no timeout, and not cancelled: the statement waits out the freeze, as an application would retry it
             await using var cmd = new SqlCommand($"INSERT dbo.t (id, v, n) VALUES ({id}, N'w', {id}); UPDATE dbo.t SET n = n + 1 WHERE id = {Math.Max(1, id / 2)};", conn) { CommandTimeout = 0 };
+            var sw = Stopwatch.StartNew();
             await cmd.ExecuteNonQueryAsync(CancellationToken.None);
+            written.Add(new Written(db, id, DateTime.UtcNow, sw.Elapsed.TotalMilliseconds));
             await Task.Delay(50, CancellationToken.None);
         }
     }
@@ -118,7 +123,8 @@ public sealed class SnapshotFreezeTests(ITestOutputHelper output)
             var b = await rig.CreateDatabaseAsync(Scenario.Ddl, "t", "tick");
             await Scenario.StartedAsync(rig, a, b);
             using var stop = new CancellationTokenSource();
-            var writers = new[] { a, b }.Select(db => Task.Run(() => WriteAsync(db, stop.Token))).ToArray();
+            var written = new System.Collections.Concurrent.ConcurrentBag<Written>();
+            var writers = new[] { a, b }.Select(db => Task.Run(() => WriteAsync(db, written, stop.Token))).ToArray();
             await Task.Delay(3000);
 
             await using var freezer = new SqlConnection(TestServer.ConnectionString() + ";Pooling=false");
@@ -147,18 +153,18 @@ public sealed class SnapshotFreezeTests(ITestOutputHelper output)
             foreach (var db in new[] { a, b }) await WholeServerRestoreTests.ReleasedAsync(rig, db, "after the thaw");
             var outcome = await Scenario.OutcomeAsync(rig, a, b);
 
-            // how late changes arrived: when logminer encoded them, against when they committed
-            var latencies = outcome.Messages.Select(m => m.Json()).Where(e => e.GetProperty("op").GetString() is "c" or "u" or "d")
-                .Select(e => (Commit: DateTime.Parse(e.GetProperty("source").GetProperty("commit_time").GetString()!, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal),
-                              Encoded: DateTimeOffset.FromUnixTimeMilliseconds(e.GetProperty("ts_ms").GetInt64()).UtcDateTime, Db: e.GetProperty("source").GetProperty("db").GetString()!)).ToList();
+            // how late changes arrived: when logminer encoded an insert, against when it returned to the writer (both on this machine's clock)
+            var encoded = outcome.Messages.Select(m => m.Json()).Where(e => e.GetProperty("op").GetString() == "c" && e.GetProperty("source").GetProperty("table").GetString() == "t")
+                .GroupBy(e => (e.GetProperty("source").GetProperty("db").GetString()!, e.GetProperty("after").GetProperty("id").GetInt32()))
+                .ToDictionary(g => g.Key, g => DateTimeOffset.FromUnixTimeMilliseconds(g.Min(e => e.GetProperty("ts_ms").GetInt64())).UtcDateTime);
             string Stats(IEnumerable<double> ms) { var l = ms.Order().ToList(); return l.Count == 0 ? "-" : string.Create(CultureInfo.InvariantCulture, $"p50 {l[l.Count / 2]:F0} ms, max {l[^1]:F0} ms ({l.Count})"); }
-            var before = Stats(latencies.Where(x => x.Commit < frozen.AddSeconds(-1)).Select(x => (x.Encoded - x.Commit).TotalMilliseconds));
-            var during = Stats(latencies.Where(x => x.Commit >= frozen && x.Commit <= thawed && x.Db == a).Select(x => (x.Encoded - x.Commit).TotalMilliseconds));
-            var other = Stats(latencies.Where(x => x.Commit >= frozen && x.Commit <= thawed && x.Db == b).Select(x => (x.Encoded - x.Commit).TotalMilliseconds));
-            var after = Stats(latencies.Where(x => x.Commit > thawed && x.Commit < thawed.AddSeconds(5)).Select(x => (x.Encoded - x.Commit).TotalMilliseconds));
+            string Latency(Func<Written, bool> which) => Stats(written.Where(w => which(w) && encoded.ContainsKey((w.Db, w.Id))).Select(w => (encoded[(w.Db, w.Id)] - w.Returned).TotalMilliseconds));
+            var before = Latency(w => w.Returned < frozen);
+            var stalled = written.Where(w => w.Returned > frozen && w.Returned < thawed.AddSeconds(2)).GroupBy(w => w.Db).Select(g => string.Create(CultureInfo.InvariantCulture, $"{g.Key}: {g.Max(w => w.Milliseconds):F0} ms")).ToList();
+            var after = Latency(w => w.Returned >= thawed.AddSeconds(-1) && w.Returned < thawed.AddSeconds(5));
             var recorded = await ThrowawayLab.RowsAsync($"SELECT database_name, type, is_copy_only, is_snapshot FROM msdb.dbo.backupset WHERE database_name IN (N'{a}', N'{b}', N'{rig.State}') AND backup_start_date >= DATEADD(second, -5, CONVERT(datetime, '{serverFrozen:yyyy-MM-ddTHH:mm:ss}'))");
             output.WriteLine($"{scope} frozen {seconds} s, then {(backup ? "a METADATA_ONLY backup" : "thawed")}{(thawError is null ? "" : $" (the backup failed: {thawError}; thawed)")}");
-            output.WriteLine($"latency (encoded - committed): before {before}; committed during the freeze in {a}: {during}, in {b}: {other}; in the 5 s after the thaw: {after}");
+            output.WriteLine($"the longest insert around the freeze: {string.Join(", ", stalled)}; published after the insert returned: before the freeze {before}, in the 5 s after the thaw {after}");
             output.WriteLine($"backups recorded: {string.Join("; ", recorded.Select(r => $"{r[0]} type {r[1]} copy_only {r[2]} snapshot {r[3]}"))}");
             output.WriteLine(outcome.Text);
             foreach (var line in ServiceRig.Entries(rig.Output[logBefore..]).Where(e => e.Level is "warn" or "fail" or "crit").Select(e => $"{e.Level}: {e.Message}").Distinct().Take(30))
@@ -238,14 +244,18 @@ public sealed class DatabaseRestoreTests(ITestOutputHelper output)
             await Scenario.UpdateAsync(a, 10);
             await rig.UntilStoredAsync(m => Scenario.Has(m, a, 120), "the changes after the restore", 120);
             var outcome = await Scenario.OutcomeAsync(rig, a);
-            var verify = Scenario.Verify(outcome.Messages);
+            // the gap's load is logminer-verify's baseline after the new incarnation; a second load is compared with what the stream built
+            for (var i = 121; i <= 125; i++) await Scenario.InsertAsync(a, i);
+            await rig.LoadAsync(a);
+            var verify = Scenario.Verify(await rig.MessagesAsync());
             output.WriteLine($"{kind}: recovery fork {forkBefore} -> {forkAfter}; CDC enabled after the restore: {cdc}{(reported is null ? "" : $" (the service said: {reported})")}; {rowsAfter} rows after the restore");
             output.WriteLine(outcome.Text);
-            output.WriteLine($"logminer-verify: {(verify.Clean ? "clean" : "DIFFERENCES")}\n{verify.ToText()}");
+            output.WriteLine($"logminer-verify: {(verify.Clean ? "clean" : "DIFFERENCES")}, {verify.Count(Verdict.Verified)} table(s) verified\n{verify.ToText()}");
             Assert.NotEqual(forkBefore, forkAfter);
             Assert.NotEmpty(outcome.Gaps[a]);
             Assert.True(outcome.Converged, outcome.Text);
             Assert.True(verify.Clean, verify.ToText());
+            Assert.True(verify.Count(Verdict.Verified) >= 1, verify.ToText());
         }
         finally
         {
@@ -272,6 +282,12 @@ public sealed class DatabaseRestoreTests(ITestOutputHelper output)
             var moves = string.Join(", ", files.Select(f => $"MOVE N'{f[0]}' TO N'{path}{copy}_{f[0]}.{(Convert.ToInt32(f[1], CultureInfo.InvariantCulture) == 1 ? "ldf" : "mdf")}'"));
             await TestServer.ExecAsync($"RESTORE DATABASE [{copy}] FROM DISK = N'{file}.bak' WITH {moves}, KEEP_CDC;");
             rig.Databases.Add(copy);
+            // without KEEP_CDC, under another name: is CDC still on? (outside the service's filter)
+            var plain = $"lm_it_cpx_{rig.Tag}";
+            rig.Databases.Add(plain);
+            await TestServer.ExecAsync($"RESTORE DATABASE [{plain}] FROM DISK = N'{file}.bak' WITH {moves.Replace(copy, plain, StringComparison.Ordinal)};");
+            var plainCdc = Convert.ToBoolean(await ThrowawayLab.ScalarAsync($"SELECT is_cdc_enabled FROM sys.databases WHERE name = N'{plain}'"), CultureInfo.InvariantCulture);
+            output.WriteLine($"restored under another name without KEEP_CDC: CDC {(plainCdc ? "still enabled" : "disabled")}");
             for (var i = 21; i <= 30; i++) await Scenario.InsertAsync(a, i);
             for (var i = 1001; i <= 1010; i++) await Scenario.InsertAsync(copy, i);
             await Scenario.DeleteAsync(copy, 1);
@@ -387,6 +403,7 @@ public sealed class TailLogBackupTests(ITestOutputHelper output)
             for (var i = 1; i <= 20; i++) { await Scenario.InsertAsync(a, i); await Scenario.InsertAsync(b, i); }
             var forkBefore = await Scenario.ForkAsync(a);
             string? exclusive = null;
+            SqlConnection.ClearAllPools(); // this test's own idle connections to the database would keep it from being taken, too
             try { await TestServer.ExecAsync($"BACKUP LOG [{a}] TO DISK = N'{file}.trn' WITH NORECOVERY, INIT;"); }
             catch (SqlException ex)
             {
@@ -455,6 +472,7 @@ public sealed class StandbyDuringBackupTests(ITestOutputHelper output)
         {
             rig.StopService(); // the active instance dies while everything is frozen
             takeover = await UntilActiveAsync(rig, TimeSpan.FromSeconds(30));
+            await Task.Delay(TimeSpan.FromSeconds(10)); // and the new one starts while it still is
         }
         finally { await using var thaw = new SqlCommand("ALTER SERVER CONFIGURATION SET SUSPEND_FOR_SNAPSHOT_BACKUP = OFF;", freezer); await thaw.ExecuteNonQueryAsync(); }
         takeover ??= await UntilActiveAsync(rig, TimeSpan.FromSeconds(60)) is { } late ? late + TimeSpan.FromSeconds(30) : null;
@@ -463,7 +481,7 @@ public sealed class StandbyDuringBackupTests(ITestOutputHelper output)
         while (!Scenario.Has(await rig.MessagesAsync(), a, Enumerable.Range(1, 20).ToArray()) && sw.Elapsed < TimeSpan.FromSeconds(90)) await Task.Delay(250);
         string standbyLog;
         lock (rig.StandbyOutput) standbyLog = rig.StandbyOutput.ToString();
-        output.WriteLine($"the standby was active {(takeover is { } t ? $"{t.TotalSeconds:F1} s after the active instance died (the freeze held for 30 s of that)" : "NOT within 90 s")}");
+        output.WriteLine($"the standby was active {(takeover is { } t ? $"{t.TotalSeconds:F1} s after the active instance died{(t < TimeSpan.FromSeconds(30) ? ", while every database was still frozen" : ", after the thaw")}" : "NOT within 90 s")}");
         foreach (var line in ServiceRig.Entries(standbyLog).Where(e => !e.Message.StartsWith("health:", StringComparison.Ordinal)).Select(e => $"{e.Level}: {e.Message}").Distinct().Take(25)) output.WriteLine("standby: " + line);
         Assert.NotNull(takeover);
         var outcome = await Scenario.OutcomeAsync(rig, a);

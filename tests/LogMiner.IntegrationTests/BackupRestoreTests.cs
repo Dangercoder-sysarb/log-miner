@@ -162,7 +162,7 @@ public sealed class LogFullTests(ITestOutputHelper output)
         var logFile = (string)(await ThrowawayLab.ScalarAsync("SELECT name FROM sys.database_files WHERE type = 1", h.Db))!;
         await h.SqlAsync($"DBCC SHRINKFILE (N'{logFile}', 2) WITH NO_INFOMSGS;");
         var mb = Convert.ToInt32(await ThrowawayLab.ScalarAsync("SELECT (size * 8 + 1023) / 1024 FROM sys.database_files WHERE type = 1", h.Db), CultureInfo.InvariantCulture);
-        await TestServer.ExecAsync($"ALTER DATABASE [{h.Db}] MODIFY FILE (NAME = N'{logFile}', MAXSIZE = {mb}MB, FILEGROWTH = 0);");
+        await TestServer.ExecAsync($"ALTER DATABASE [{h.Db}] MODIFY FILE (NAME = N'{logFile}', FILEGROWTH = 0);");
 
         // the miner is down: writers until the log is full, with the log backups (checkpoints) that would free it if anything was released
         var free = recovery == "SIMPLE" ? "CHECKPOINT;" : $"BACKUP LOG [{h.Db}] TO DISK = ''NUL'';";
@@ -180,7 +180,8 @@ public sealed class LogFullTests(ITestOutputHelper output)
             SELECT @i - 2, @err, @msg;
             """, h.Db)).Single();
         var rows = Convert.ToInt32(filled[0], CultureInfo.InvariantCulture);
-        await FreeAsync(h, recovery);
+        // what frees a log before the release: a log backup goes through (and frees nothing); a checkpoint cannot even write its own record (5901, 9002)
+        var freeBefore = await Record.ExceptionAsync(() => FreeAsync(h, recovery));
         var full = await ThrowawayLab.LogAsync(h.Db);
         Assert.Equal(9002, Convert.ToInt32(filled[1], CultureInfo.InvariantCulture));
         Assert.Equal("REPLICATION", full.Wait);
@@ -196,7 +197,7 @@ public sealed class LogFullTests(ITestOutputHelper output)
         await FreeAsync(h, recovery);
         var after = await ThrowawayLab.LogAsync(h.Db);
         output.WriteLine(string.Create(CultureInfo.InvariantCulture,
-            $"{recovery}: a {mb} MB log was full after {rows} rows ({(string)filled[2]!}); wait {full.Wait}, {full.UsedPercent:F0} % used. The miner released through {released} on the full log ({releaseError?.Message ?? "no error"}); before the {(recovery == "SIMPLE" ? "checkpoint" : "log backup")} {beforeFree.UsedPercent:F0} % used, after it {after.UsedPercent:F0} % ({after.ActiveMb:F2} MB active), wait {after.Wait}"));
+            $"{recovery}: a {mb} MB log was full after {rows} rows ({(string)filled[2]!}); wait {full.Wait}, {full.UsedPercent:F0} % used; a {(recovery == "SIMPLE" ? "checkpoint" : "log backup")} then: {(freeBefore is SqlException fe ? $"error {fe.Number}" : "went through")}. The miner released through {released} on the full log ({releaseError?.Message ?? "no error"}); before the {(recovery == "SIMPLE" ? "checkpoint" : "log backup")} {beforeFree.UsedPercent:F0} % used, after it {after.UsedPercent:F0} % ({after.ActiveMb:F2} MB active), wait {after.Wait}"));
         Assert.Null(releaseError);
         Assert.True(after.UsedPercent < 50, $"the log is still {after.UsedPercent:F0} % used after the release and the {(recovery == "SIMPLE" ? "checkpoint" : "log backup")}");
 
@@ -254,7 +255,7 @@ public sealed class FailingLogBackupTests(ITestOutputHelper output)
                 for (var i = 0; i < 100 && (capture.EventsPublished < rows || capture.Durable?.LastCommitLsn != capture.AcknowledgedCommit || capture.ReleasedThrough.IsZero); i++) await Task.Delay(100);
                 await Task.Delay(500); // what was acknowledged is saved and released
                 var log = await ThrowawayLab.LogAsync(h.Db);
-                waits.Add(string.Create(CultureInfo.InvariantCulture, $"{log.Wait} ({log.ActiveMb:F1} MB active)"));
+                waits.Add(string.Create(CultureInfo.InvariantCulture, $"{log.Wait} ({log.ActiveMb:F1} MB active, the log from {log.Min}, the bookmark at {capture.Durable?.LastBeginLsn})"));
                 await engine.CheckHoldsAsync(CancellationToken.None);
                 await Task.Delay(500);
                 if (await ThrowawayLab.OldestUnreleasedAsync(h.Db) is null) fullReleases++; // the bookmark was released, too
