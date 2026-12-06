@@ -31,11 +31,15 @@ public sealed class SqlServerSourceProvider : ISourceProvider
         return null;
     }
 
+    public const int MaxHeartbeatIntervalSeconds = 3600;
+
     /// <summary>Only what is used is checked: with heartbeats off (the default) a template of four parts for tables is as good as before.</summary>
     private static string? HeartbeatProblem(SqlServerSourceSettings s)
     {
         var h = s.Heartbeat;
         if (h.IntervalSeconds < 0) return "Heartbeat:IntervalSeconds must not be negative (0: no heartbeats)";
+        // more than a dead man's switch can use; and the action query's timer would end the engine above 49 days
+        if (h.IntervalSeconds > MaxHeartbeatIntervalSeconds) return $"Heartbeat:IntervalSeconds must be at most {MaxHeartbeatIntervalSeconds} (an hour)";
         if (h.IntervalSeconds == 0)
             return string.IsNullOrWhiteSpace(h.ActionQuery) ? null : "Heartbeat:ActionQuery runs once per Heartbeat:IntervalSeconds, which is 0 (off): set an interval, or remove the query";
         if (h.ActionQueryTimeoutSeconds < 1) return "Heartbeat:ActionQueryTimeoutSeconds must be at least 1";

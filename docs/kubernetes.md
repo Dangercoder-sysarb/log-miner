@@ -298,7 +298,7 @@ silent ([nats.md](nats.md#heartbeats)). Off by default.
 
 | Variable | Default | |
 |---|---|---|
-| `LogMiner__Heartbeat__IntervalSeconds` | 0 | a heartbeat per database at most this often, when its stream has caught up; 0: none |
+| `LogMiner__Heartbeat__IntervalSeconds` | 0 | a heartbeat per database at most this often, when its stream has caught up; 0: none; at most 3600 |
 | `LogMiner__Heartbeat__DestinationTemplate` | `cdc.{server}.{db}._heartbeat` | their subject: `{server}` and `{db}` (required); another number of parts than `Routing__DestinationTemplate` |
 | `LogMiner__Heartbeat__ActionQuery` | | a statement run in **every captured database** once per interval, e.g. `UPDATE dbo.lm_heartbeat SET beat = SYSUTCDATETIME() WHERE id = 1`; the table must exist there and be CDC-enabled for it to publish changes; failures are counted, never fatal |
 | `LogMiner__Heartbeat__ActionQueryTimeoutSeconds` | 10 | how long it may take in one database |

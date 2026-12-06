@@ -470,6 +470,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
         var tick = TimeSpan.FromMilliseconds(250);
         var sweepIndex = 0;
         var sweepDue = 0.0; // databases due since the last tick that swept one (fractions add up)
+        var heartbeats = new HeartbeatSchedule();
         using var timer = new PeriodicTimer(tick);
         try
         {
@@ -478,11 +479,11 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
                 var now = DateTimeOffset.UtcNow;
                 foreach (var c in _captures.Values)
                     if (c.State == CaptureState.Faulted && now >= c.RetryAt) MarkDirty(c);
-                    // a quiet database is read when its heartbeat is due, not only at the sweep (an incremental read costs ~0.09 ms)
-                    else if (c.HeartbeatDue(options.Settings)) MarkDirty(c);
+                var all = _captures.Values.ToArray();
+                // a quiet database is read when its heartbeat is due, not only at the sweep (an incremental read costs ~0.09 ms), spread as the sweep is
+                foreach (var c in heartbeats.Due(all, options.Settings, tick)) MarkDirty(c);
                 // Safety-net sweep, spread over the interval: a few databases per tick, so it never parks real changes behind
                 // a queue of 1,200 no-op reads (measured: an all-at-once sweep pushed p99 latency from ~130 ms to ~420 ms).
-                var all = _captures.Values.ToArray();
                 sweepDue += all.Length * tick.TotalMilliseconds / Math.Max(tick.TotalMilliseconds, options.SweepInterval.TotalMilliseconds);
                 for (; sweepDue >= 1 && all.Length > 0; sweepDue--) MarkDirty(all[sweepIndex = (sweepIndex + 1) % all.Length]);
                 // sooner when one is known to have changed, or could not be opened

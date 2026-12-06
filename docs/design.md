@@ -306,7 +306,9 @@ That is progress, not completeness: what is inside a recorded gap is not publish
   nothing ready or being prepared, not during a `Latest` catch-up and not while that holds for its start point (nothing is promised before it is
   durable), and at most once per interval. The interval is counted from the last try, not the last success, so a destination that refuses heartbeats is
   not asked at every pump. The engine reads a database whose heartbeat is due even if its log was not written (the sweep comes every 30 s; an
-  incremental read costs 0.09 ms). A transaction whose commit had completed before a heartbeat's read began is at or before its LSN (*tested* on the lab,
+  incremental read costs 0.09 ms), spread over the interval as the sweep is: no more per tick than twice the number that reaches every database
+  once per interval, so databases that are due together (at a start, after an outage) are reached within half an interval, not queued in one tick
+  (*tested*: `HeartbeatScheduleTests`). The interval is at most an hour. A transaction whose commit had completed before a heartbeat's read began is at or before its LSN (*tested* on the lab,
   `HeartbeatEngineTests`).
 * **Made once its data is acknowledged, on a key of its own, and not waited for.** It is stored behind every change it speaks of because it is made
   only after those are acknowledged. Its key (`<db>/_heartbeat`) is no change's, and the pump hands it over and goes on: a heartbeat that is refused, or

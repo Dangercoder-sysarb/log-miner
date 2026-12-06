@@ -192,6 +192,7 @@ public sealed class ConfigurationTests : IDisposable
     [InlineData("LogMiner__Sql__Host=h|LogMiner__Heartbeat__IntervalSeconds=60|LogMiner__Heartbeat__DestinationTemplate=cdc.{server}._heartbeat", "has no {db}")]
     [InlineData("LogMiner__Sql__Host=h|LogMiner__Heartbeat__ActionQuery=UPDATE dbo.lm_heartbeat SET beat = 1", "Heartbeat:ActionQuery runs once per Heartbeat:IntervalSeconds, which is 0")]
     [InlineData("LogMiner__Sql__Host=h|LogMiner__Heartbeat__IntervalSeconds=-1", "Heartbeat:IntervalSeconds must not be negative")]
+    [InlineData("LogMiner__Sql__Host=h|LogMiner__Heartbeat__IntervalSeconds=5000000|LogMiner__Heartbeat__ActionQuery=UPDATE dbo.lm_heartbeat SET beat = 1", "Heartbeat:IntervalSeconds must be at most 3600")]
     public async Task The_service_exits_with_2_and_names_the_setting(string environment, string expected)
     {
         var info = new ProcessStartInfo(Executables.Service) { UseShellExecute = false, RedirectStandardError = true, RedirectStandardOutput = true, CreateNoWindow = true, WorkingDirectory = _dir };
@@ -228,6 +229,9 @@ public sealed class ConfigurationTests : IDisposable
         Assert.Null(Problem(("Routing:DestinationTemplate", four), ("Heartbeat:IntervalSeconds", "60"), ("Heartbeat:DestinationTemplate", "hb.{server}.{db}")));
         Assert.Null(Problem(("Heartbeat:IntervalSeconds", "60"), ("Heartbeat:ActionQuery", "UPDATE dbo.lm_heartbeat SET beat = SYSUTCDATETIME()")));
         Assert.Contains("ActionQueryTimeoutSeconds", Problem(("Heartbeat:IntervalSeconds", "60"), ("Heartbeat:ActionQueryTimeoutSeconds", "0")), StringComparison.Ordinal);
+        // an hour at most (found by a review: 5,000,000 s with an action query ended the engine, whose timer refuses more than 49 days)
+        Assert.Null(Problem(("Heartbeat:IntervalSeconds", "3600")));
+        Assert.Contains("at most 3600", Problem(("Heartbeat:IntervalSeconds", "3601")), StringComparison.Ordinal);
     }
 
     [Fact]
