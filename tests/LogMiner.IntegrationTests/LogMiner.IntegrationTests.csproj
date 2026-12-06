@@ -18,6 +18,7 @@
     <ProjectReference Include="..\..\src\LogMiner.Nats\LogMiner.Nats.csproj" />
     <ProjectReference Include="..\..\src\LogMiner.Service\LogMiner.Service.csproj" />
     <ProjectReference Include="..\..\src\LogMiner.Verify\LogMiner.Verify.csproj" />
+    <ProjectReference Include="..\LogMiner.TestPlugins\LogMiner.TestPlugins.csproj" />
   </ItemGroup>
   <ItemGroup>
     <Compile Include="..\Shared\*.cs" LinkBase="Shared" />

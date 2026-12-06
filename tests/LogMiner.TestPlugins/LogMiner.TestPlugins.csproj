@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- A source and a sink of their own project, as docs/extending.md describes one: built against LogMiner.Abstractions alone, so they show that
+       nothing else is needed. PluginTests runs them in the service's host. -->
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\LogMiner.Abstractions\LogMiner.Abstractions.csproj" />
+  </ItemGroup>
+</Project>

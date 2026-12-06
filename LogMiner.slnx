@@ -11,6 +11,7 @@
   <Folder Name="/tests/">
     <Project Path="tests/LogMiner.Core.Tests/LogMiner.Core.Tests.csproj" />
     <Project Path="tests/LogMiner.IntegrationTests/LogMiner.IntegrationTests.csproj" />
+    <Project Path="tests/LogMiner.TestPlugins/LogMiner.TestPlugins.csproj" />
     <Project Path="tests/LogMiner.Verify.Tests/LogMiner.Verify.Tests.csproj" />
   </Folder>
   <Folder Name="/tools/">
