@@ -475,14 +475,15 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
   at the end of a silent `Latest` catch-up, not marked as a heartbeat (a destination takes it for a receipt), a failed heartbeat faulting the stream.
 * **Heartbeats, `JetStreamSink` on a real server (4 of 4 caught):** a heartbeat taken for the receipt and what the audit looks for, taken for the
   newest message a new connection is checked against, sent without a roll-up, sent with a roll-up to a stream that does not allow it.
-* **After a review of heartbeats (17 of 17 caught):** the pump waiting for a heartbeat's acknowledgement (the model: a pump waited 20 s for one nobody
+* **After a review of heartbeats (18 of 18 caught):** the pump waiting for a heartbeat's acknowledgement (the model: a pump waited 20 s for one nobody
   answers; the engine: changes waited 9 to 12 s behind such heartbeats although JetStream failed them alone), a heartbeat on its changes' key, a second
   heartbeat while one is unanswered, a database due for its heartbeat while one is unanswered (read 28 times in 10 s instead of 3), an unanswered
   heartbeat giving up the connection, one lane for a heartbeat and a change of the same key, `read_at` stamped when sent, `last_commit_lsn` set once,
   or taken from the position, due databases queued all at once, a spool that passes heartbeats while a `Spooled` run's records are undelivered (also
   found by the random model, with `AckOn` changed at restarts), every stream it creates allowing roll-ups, a refused roll-up not read again, an audit
   that does not read whether roll-ups are allowed, an audit that reads the stream before the acknowledgements (3,835 false losses in 3,223 audits),
-  another sink's receipt taken for one nobody can tell about, the verifier calling replaced heartbeats gone. Every other test added with them failed on
+  another sink's receipt taken for one nobody can tell about, the verifier calling replaced heartbeats gone, a database that a take-over left out (its
+  log_min_lsn could not be read) captured all the same from its position. Every other test added with them failed on
   the code before its fix: the stream edited, the take-over with a database in single-user mode, the action query, the password in a connection
   string, the interval's bound.
 * Five of these survived the first run and were only caught after the tests were strengthened (a model that tolerated self-healing faults, no
