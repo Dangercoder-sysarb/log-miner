@@ -253,7 +253,8 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
             var actions = settings.Heartbeat.IntervalSeconds > 0 && !string.IsNullOrWhiteSpace(settings.Heartbeat.ActionQuery);
             var heartbeats = beats <= TimeSpan.Zero && !actions ? null
                 : new HeartbeatStatus(beats, engine.HeartbeatActionRuns, engine.HeartbeatActionFailures, engine.HeartbeatActionError, engine.HeartbeatActionErrorAt);
-            return new SourceStatus(streams, metrics, heartbeats);
+            var totals = engine.Totals;
+            return new SourceStatus(streams, metrics, heartbeats, new StreamTotals(totals.EventsPublished, totals.Gaps, totals.HeartbeatsSent, totals.HeartbeatFailures));
         }
     }
 
@@ -265,7 +266,7 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
         if (engine.LongestPump is { } pump && pump.Since > TimeSpan.FromSeconds(60)) _log.LogError("health: {Database} has been waiting for the destination or the server for {Seconds:F0} s", pump.Database, pump.Since.TotalSeconds);
         if (_signal is { Pushing: true } d) _log.LogInformation("health: doorbell pushing, {Pushed} log flushes, {Audit} found by the audit, {Retries} early reads repeated, {GivenUp} given up", d.Pushed, d.FoundByAudit, engine.BellRetries, captures.Sum(c => c.BellsGivenUp));
         else if (_signal is { PushProblem: { } why }) _log.LogWarning("health: doorbell POLLING (higher latency and CPU): {Problem}", why);
-        if (captures.Sum(c => c.Gaps) is > 0 and var gapCount) _log.LogCritical("health: {Gaps} gap(s) detected since start, see logminer.dbo.gaps", gapCount);
+        if (engine.Totals.Gaps is > 0 and var gapCount) _log.LogCritical("health: {Gaps} gap(s) detected since start, see logminer.dbo.gaps", gapCount);
         if (engine.ForeignReleases is { Count: > 0 } foreign) _log.LogError("health: someone else releases the log of {Count} database(s), e.g. {Db}", foreign.Count, foreign.First());
         if (engine.NotCapturable is { Count: > 0 } no) _log.LogWarning("health: {Count} database(s) are included but cannot be captured as they are, e.g. {Db}: {Reason}", no.Count, no.First().Database, no.First().Reason);
         if (engine.NotOpened is { Count: > 0 } closed) _log.LogError("health: {Count} database(s) cannot be opened and are NOT captured, e.g. {Db}: {Reason}", closed.Count, closed.First().Database, closed.First().Reason);

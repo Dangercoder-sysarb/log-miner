@@ -45,8 +45,8 @@ public sealed class LogMinerMetrics : IDisposable
         Gauge("logminer_databases", "{database}", "captured databases", s => s.Active ? [s.Streams.Count] : []);
         Gauge("logminer_databases_faulted", "{database}", "captured databases whose stream has failed and is tried again", s => s.Active ? [s.Streams.Count(x => x.State == StreamState.Faulted)] : []);
         Place(MetricPlace.Streams);
-        Counter("logminer_events_published_total", "{event}", "events acknowledged by the destination since this run began", s => s.Active ? [s.Streams.Sum(x => x.EventsPublished)] : []);
-        Counter("logminer_gaps_total", "{gap}", "gaps recorded since this run began (see logminer.dbo.gaps)", s => s.Active ? [s.Streams.Sum(x => x.Gaps)] : []);
+        Counter("logminer_events_published_total", "{event}", "events acknowledged by the destination since this run began", s => s.Active ? [s.Totals.EventsPublished] : []);
+        Counter("logminer_gaps_total", "{gap}", "gaps recorded since this run began (see logminer.dbo.gaps)", s => s.Active ? [s.Totals.Gaps] : []);
         Gauge("logminer_open_transactions", "{transaction}", "transactions read and not yet committed", s => s.Active ? [s.Streams.Sum(x => x.OpenTransactions)] : []);
         Place(MetricPlace.Publishing);
         // with nothing published yet the time is 0001-01-01, as it always was; without a stream there is no time
@@ -54,9 +54,9 @@ public sealed class LogMinerMetrics : IDisposable
             s => s.Active && s.Streams.Count > 0 ? [(s.Streams.Max(x => x.LastPublishedAt) ?? default).ToUnixTimeMilliseconds() / 1000.0] : []);
         // only when the source sends them: with heartbeats off, /metrics is what it was (zero interval: only the action query runs, with spooled acknowledgements)
         Counter("logminer_heartbeats_total", "{heartbeat}", "heartbeats the destination acknowledged since this run began (none of them is an event)",
-            s => s.Beating ? [s.Streams.Sum(x => x.HeartbeatsSent)] : []);
+            s => s.Beating ? [s.Totals.HeartbeatsSent] : []);
         Counter("logminer_heartbeat_failures_total", "{heartbeat}", "heartbeats that failed since this run began (the data is not affected)",
-            s => s.Beating ? [s.Streams.Sum(x => x.HeartbeatFailures)] : []);
+            s => s.Beating ? [s.Totals.HeartbeatFailures] : []);
         Gauge("logminer_heartbeat_last_success_timestamp_seconds", "s", "when the newest heartbeat was acknowledged (0: none yet)",
             s => s.Beating ? [(s.Streams.Max(x => x.LastHeartbeatAt) is { } last ? last.ToUnixTimeMilliseconds() : 0) / 1000.0] : []);
         Gauge("logminer_heartbeat_stale_databases", "{database}", "databases without a heartbeat for three intervals: stuck, faulted or not caught up",
@@ -169,6 +169,9 @@ public sealed class LogMinerMetrics : IDisposable
         /// <summary>Capturing, with a source to say what.</summary>
         public bool Active => Phase == WorkerPhase.Active && Status is not null;
         public IReadOnlyList<StreamStatus> Streams => Status?.Streams ?? [];
+        /// <summary>The run's totals: the source's, or the sums of its streams.</summary>
+        public StreamTotals Totals => Status?.Totals ?? new StreamTotals(Streams.Sum(x => x.EventsPublished), Streams.Sum(x => x.Gaps), Streams.Sum(x => x.HeartbeatsSent),
+                                                                         Streams.Sum(x => x.HeartbeatFailures));
         /// <summary>The source sends heartbeats (a zero interval: it sends none, only the action query runs).</summary>
         public bool Beating => Active && Status!.Heartbeats is { Interval.Ticks: > 0 };
     }

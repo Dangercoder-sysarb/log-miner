@@ -11,6 +11,24 @@ namespace LogMiner.Capture;
 public enum CaptureState { Idle, Running, Faulted }
 
 /// <summary>
+/// What the captures of one engine published, failed and recorded, counted where it happens. A capture that ends (its database was dropped, renamed or
+/// restored) takes its own counts with it; these stay, so what is counted here never goes back. The engine counts here the gaps it records itself, too.
+/// </summary>
+public sealed class CaptureTotals
+{
+    private long _events, _gaps, _heartbeats, _heartbeatFailures;
+    public long EventsPublished => Interlocked.Read(ref _events);
+    /// <summary>Gaps recorded (each durably, before its stream went on).</summary>
+    public long Gaps => Interlocked.Read(ref _gaps);
+    public long HeartbeatsSent => Interlocked.Read(ref _heartbeats);
+    public long HeartbeatFailures => Interlocked.Read(ref _heartbeatFailures);
+    internal void Published(long events) => Interlocked.Add(ref _events, events);
+    /// <summary>A gap was recorded: by a capture, or by the engine (a restored database, a destination that lost what it acknowledged).</summary>
+    public void GapRecorded() => Interlocked.Increment(ref _gaps);
+    internal void Heartbeat(bool sent) => Interlocked.Increment(ref sent ? ref _heartbeats : ref _heartbeatFailures);
+}
+
+/// <summary>
 /// Capture state of one database. Pumped by at most one worker at a time.
 /// <para>Correctness rests on three rules, all exercised by the pipeline model test:</para>
 /// <list type="number">
@@ -165,6 +183,8 @@ public sealed class DatabaseCapture
     public int DatabaseId => Database.Id;
     public string Name => Database.Name;
     public string Incarnation => Database.Incarnation;
+    /// <summary>Where what this capture publishes, fails and records is counted besides its own numbers (those end with it).</summary>
+    public CaptureTotals? Totals { get; init; }
     /// <summary>The database was renamed, dropped, taken offline or restored: this capture is over, a new one starts from the durable state.</summary>
     public bool Superseded { get; private set; }
     /// <summary>A stored checkpoint that was ignored because it belongs to another incarnation of the database.</summary>
@@ -512,6 +532,7 @@ public sealed class DatabaseCapture
             var gap = new CaptureGap(Name, Incarnation, position.LastCommitLsn, truncated.Oldest, continuity, detail, DateTimeOffset.UtcNow);
             if (gaps is not null) await gaps.RecordAsync(gap, settings.OnGap == GapPolicy.Resync, ct);
             Gaps++;
+            Totals?.GapRecorded();
             _unreported.Enqueue(gap);
         }
         lock (_gate)
@@ -660,11 +681,13 @@ public sealed class DatabaseCapture
             var ack = await sink.SendAsync([message], ct).AsTask().WaitAsync(ct);
             await ack.WaitAsync(ct);
             HeartbeatsSent++;
+            Totals?.Heartbeat(sent: true);
             LastHeartbeatAt = settings.Time.GetUtcNow();
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             HeartbeatFailures++;
+            Totals?.Heartbeat(sent: false);
             (HeartbeatError, HeartbeatErrorAt) = ($"{ex.GetType().Name}: {ex.Message}", settings.Time.GetUtcNow());
         }
     }
@@ -727,6 +750,7 @@ public sealed class DatabaseCapture
     {
         if (_gapLog is not null) await _gapLog.RecordAsync(gap, _onGap == GapPolicy.Resync, ct);
         Gaps++;
+        Totals?.GapRecorded();
         _unreported.Enqueue(gap);
     }
 
@@ -859,6 +883,7 @@ public sealed class DatabaseCapture
             var ack = await sink.SendAsync(encoder.Encode(events, sink.MaxPayloadBytes), ct).AsTask().WaitAsync(ct);
             await ack.WaitAsync(ct);
             EventsPublished += events.Length;
+            Totals?.Published(events.Length);
             LastCommitTime = events[^1].CommitTime ?? LastCommitTime;
             LastPublishedAt = DateTimeOffset.UtcNow;
         }

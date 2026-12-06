@@ -93,7 +93,9 @@ Implement `ISource` and an `ISourceProvider` (both in `LogMiner.Abstractions`). 
 - **A lease** when two instances may run: only the holder saves positions and publishes, and every save checks that it still holds it.
 - **What the host shows.** `Status` lists the streams (name, state, fault, events published, last published time, gaps, open transactions, and its
   heartbeats: sent, failed, the last one, the last error, stale) and the source's own numbers (`SourceMetric`, each printed in a place of `/metrics`
-  it chooses). A source that sends heartbeats says so with `SourceStatus.Heartbeats` (their interval, and runs and failures of an action that makes
+  it chooses). A source whose streams can end within a run (SQL Server: a database dropped, renamed or restored) gives the run's totals as well
+  (`SourceStatus.Totals`: events, gaps, heartbeats, also of streams no longer listed and gaps it recorded outside a stream); the host's counters read
+  them instead of the sums of the streams listed, which would go back. A source that sends heartbeats says so with `SourceStatus.Heartbeats` (their interval, and runs and failures of an action that makes
   every stream change); the host then prints the `logminer_heartbeat*` metrics and logs what is wrong with them. Only then: without heartbeats,
   `/metrics` is what it was. `LogHealth` logs what operators should know at every
   health interval. Lines operators know from the service (where it reads from, the lease, the self-test) go to `SourceContext.Log`, the host's log.

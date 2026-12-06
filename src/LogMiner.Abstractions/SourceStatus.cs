@@ -57,9 +57,18 @@ public enum MetricPlace
 /// <param name="Place">Where it is printed (the end by default).</param>
 public sealed record SourceMetric(string Name, MetricType Type, string Help, double Value, MetricPlace Place = MetricPlace.End);
 
+/// <summary>What a run's streams published, failed and recorded in all, also streams that are not listed any more (SQL Server: a database dropped, renamed or
+/// restored within the run), and what the source recorded besides (a gap of a database it found restored). The host's counters read these when a source gives
+/// them; otherwise the sums of the streams listed, which go back when a stream ends.</summary>
+/// <param name="EventsPublished">Events the destination acknowledged since this run began.</param>
+/// <param name="Gaps">Gaps recorded since this run began.</param>
+/// <param name="HeartbeatsSent">Heartbeats the destination acknowledged since this run began.</param>
+/// <param name="HeartbeatFailures">Heartbeats that failed since this run began.</param>
+public sealed record StreamTotals(long EventsPublished, long Gaps, long HeartbeatsSent, long HeartbeatFailures);
+
 /// <summary>What the host serves of a source besides its phase: the streams (counted, summed and listed by the host the same for every source), the
-/// source's own numbers, and its heartbeats (null: it sends none).</summary>
-public sealed record SourceStatus(IReadOnlyList<StreamStatus> Streams, IReadOnlyList<SourceMetric> Metrics, HeartbeatStatus? Heartbeats = null)
+/// source's own numbers, its heartbeats (null: it sends none), and the run's totals (null: the sums of the streams).</summary>
+public sealed record SourceStatus(IReadOnlyList<StreamStatus> Streams, IReadOnlyList<SourceMetric> Metrics, HeartbeatStatus? Heartbeats = null, StreamTotals? Totals = null)
 {
     public static SourceStatus None { get; } = new([], []);
 }

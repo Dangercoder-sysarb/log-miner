@@ -62,6 +62,8 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
     private volatile bool _refreshWanted;
 
     public IReadOnlyCollection<DatabaseCapture> Captures => _captures.Values.ToArray();
+    /// <summary>What this engine's captures published, failed and recorded, also those that ended; and the gaps the engine records itself.</summary>
+    public CaptureTotals Totals { get; } = new();
     public long SignalFailures { get; private set; }
     /// <summary>Reads that did not reach the log block they were started for (and were repeated).</summary>
     public long BellRetries { get; private set; }
@@ -687,6 +689,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
                 _log.LogCritical("{Database}: {Why}", name, why);
                 if (options.Gaps is not null)
                     await options.Gaps.RecordAsync(new CaptureGap(name, cp.Incarnation, cp.LastCommitLsn, cp.Safe?.CommitLsn ?? cp.LastCommitLsn, LogContinuity.Broken, why, DateTimeOffset.UtcNow), options.Settings.OnGap == GapPolicy.Resync, ct);
+                Totals.GapRecorded();
             }
             if (cp.Rewound() is { } earlier)
             {
@@ -703,6 +706,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
                 if (options.Gaps is not null)
                     await options.Gaps.RecordAsync(new CaptureGap(name, cp.Incarnation, default, oldest, LogContinuity.Unknown, $"the destination ({sink.Name}) lost what it had acknowledged before there was a position to go back to", DateTimeOffset.UtcNow),
                         options.Settings.OnGap == GapPolicy.Resync, ct);
+                Totals.GapRecorded();
                 positions[name] = cp.StartingOver(oldest);
                 back.Add(positions[name]);
             }
@@ -821,7 +825,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
             }
             if (_notOpened.TryRemove(name, out _)) _log.LogInformation("{Database}: opened", name);
             if (published) _log.LogError("{Database} is published for replication: its log is the Log Reader Agent's to release, so the miner does not release it and cannot keep it either", name);
-            var c = new DatabaseCapture(id, name, incarnation, cp, start, holdFrom) { ReleasedByOthers = published };
+            var c = new DatabaseCapture(id, name, incarnation, cp, start, holdFrom) { ReleasedByOthers = published, Totals = Totals };
             if (c.DiscardedCheckpoint is { } old)
             {
                 _log.LogCritical("{Database}: ignoring checkpoint of incarnation {Old} (now {New}): the database was restored or re-created, its contents no longer follow from the published events. " +
@@ -829,6 +833,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
                 if (options.Gaps is not null)
                     await options.Gaps.RecordAsync(new CaptureGap(name, incarnation, old.LastCommitLsn, default, LogContinuity.Broken,
                         $"the database was restored or re-created (was {old.Incarnation})", DateTimeOffset.UtcNow), options.Settings.OnGap == GapPolicy.Resync, ct);
+                Totals.GapRecorded(); // (counted in no capture: /metrics and the health line read the totals)
             }
             _captures[id] = c;
             _missing.TryRemove(name, out _);

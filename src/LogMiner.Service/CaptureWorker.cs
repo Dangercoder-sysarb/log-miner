@@ -200,21 +200,21 @@ public sealed class CaptureWorker(IOptions<LogMinerSettings> settings, IConfigur
         var h = sink.Health;
         if (h.LastError is not null && h.LastErrorAt > DateTimeOffset.UtcNow - TimeSpan.FromMinutes(5)) log.LogWarning("health: sink error at {At:O}: {Error}", h.LastErrorAt, h.LastError);
         log.LogInformation("health: {Dbs} databases, {Events} events, {Open} open txns, {Faulted} faulted; sink {Sink} healthy={Healthy} pending={Pending} oldest={Oldest}",
-            streams.Count, streams.Sum(s => s.EventsPublished), streams.Sum(s => s.OpenTransactions), faulted.Count, h.Sink, h.Healthy, h.PendingMessages, h.OldestPendingAge);
-        if (status.Heartbeats is { } beats) LogHeartbeats(streams, beats);
+            streams.Count, status.Totals?.EventsPublished ?? streams.Sum(s => s.EventsPublished), streams.Sum(s => s.OpenTransactions), faulted.Count, h.Sink, h.Healthy, h.PendingMessages, h.OldestPendingAge);
+        if (status.Heartbeats is { } beats) LogHeartbeats(streams, beats, status.Totals);
         source.LogHealth();
         foreach (var f in faulted.Take(5)) log.LogWarning("faulted: {Database}: {Fault} (retry at {Retry:O})", f.Name, f.Fault, f.RetryAt);
     }
 
     /// <summary>Only what is wrong: databases that went silent, heartbeats that failed lately, an action query that fails.</summary>
-    private void LogHeartbeats(IReadOnlyList<StreamStatus> streams, HeartbeatStatus beats)
+    private void LogHeartbeats(IReadOnlyList<StreamStatus> streams, HeartbeatStatus beats, StreamTotals? totals)
     {
         var recently = DateTimeOffset.UtcNow - TimeSpan.FromMinutes(5);
         var stale = streams.Where(s => s.HeartbeatStale).ToList();
         if (stale.Count > 0)
             log.LogWarning("health: {Count} database(s) have sent no heartbeat for {Seconds:F0} s (stuck, faulted or not caught up), e.g. {Db}", stale.Count, 3 * beats.Interval.TotalSeconds, stale[0].Name);
         if (streams.Where(s => s.HeartbeatErrorAt > recently).MaxBy(s => s.HeartbeatErrorAt) is { } failing)
-            log.LogWarning("health: heartbeats failed {Failures} time(s) since the start, the newest of {Db} at {At:O}: {Error}", streams.Sum(s => s.HeartbeatFailures), failing.Name, failing.HeartbeatErrorAt, failing.HeartbeatError);
+            log.LogWarning("health: heartbeats failed {Failures} time(s) since the start, the newest of {Db} at {At:O}: {Error}", totals?.HeartbeatFailures ?? streams.Sum(s => s.HeartbeatFailures), failing.Name, failing.HeartbeatErrorAt, failing.HeartbeatError);
         if (beats.ActionErrorAt > recently)
             log.LogWarning("health: the heartbeat action query failed {Failures} of {Runs} time(s) since the start, the newest at {At:O}: {Error}", beats.ActionFailures, beats.ActionRuns, beats.ActionErrorAt, beats.ActionError);
     }
