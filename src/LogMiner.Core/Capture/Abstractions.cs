@@ -125,4 +125,9 @@ public sealed class CaptureSettings
     public GapPolicy OnGap { get; init; } = GapPolicy.Resync;
     /// <summary>Upper bound for buffered (uncommitted) row images per database before the stream faults loudly.</summary>
     public long MaxBufferedBytes { get; init; } = 1L * 1024 * 1024 * 1024;
+    /// <summary>A heartbeat per database at most this often, at the end of a pump that caught up (zero: none; see
+    /// <see cref="DatabaseCapture.PumpAsync"/>). The sink chain must acknowledge only what the destination has.</summary>
+    public TimeSpan HeartbeatInterval { get; init; }
+    /// <summary>The clock of heartbeats: when one is due, and the times it carries.</summary>
+    public TimeProvider Time { get; init; } = TimeProvider.System;
 }
