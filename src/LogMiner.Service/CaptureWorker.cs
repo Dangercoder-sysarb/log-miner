@@ -48,7 +48,7 @@ public sealed class CaptureWorker(IOptions<LogMinerSettings> settings, IConfigur
             var sink = providers.FirstOrDefault(p => string.Equals(p.Type, s.Sink.Type, StringComparison.OrdinalIgnoreCase));
             var from = sources.FirstOrDefault(p => string.Equals(p.Type, s.Source.Type, StringComparison.OrdinalIgnoreCase));
             context = Context(s);
-            if ((Problem(s, from, sink, context) ?? sink!.Problem(SinkSection(s))) is { } problem) throw new ArgumentException(problem);
+            if ((Problem(s, from, sink, context) ?? sink!.Problem(SinkSection(s)) ?? Telemetry.Problem(configuration)) is { } problem) throw new ArgumentException(problem);
             (source, provider) = (from!, sink!);
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) // InvalidOperationException: a value the binder cannot convert
