@@ -14,10 +14,11 @@ groups:
   - name: logminer
     rules:
       - alert: LogMinerMetricsAbsent
-        # nothing reports at all; or an SQL Server instance whose logminer reported within the last day reports nothing now, while others report (one
-        # namespace's pods gone: the rule is the same in every namespace, so another instance's logminer would answer a plain absent())
+        # an SQL Server instance whose logminer reported within the last day reports nothing now (one namespace's pods gone: the rule is the same in
+        # every namespace, so another instance's logminer would answer a plain absent()); without labels, when nothing reported within the day either
         expr: >-
-          absent(logminer_active) or (group by (namespace, logminer_server) (present_over_time(logminer_active[1d]))
+          (absent(logminer_active) unless on () group(present_over_time(logminer_active[1d])))
+          or (group by (namespace, logminer_server) (present_over_time(logminer_active[1d]))
           unless group by (namespace, logminer_server) (present_over_time(logminer_active[5m])))
         for: 5m
         labels: { severity: critical }
@@ -165,11 +166,12 @@ groups:
   - name: logminer-log
     rules:
       - alert: LogMinerLogHeldTooLong
-        # set: the window. More than MaxHeldLogMb held by REPLICATION in some database at every sample of the last hour, of which 55 minutes have samples:
-        # from Prometheus' history, which a restart of both pods (a rollout, a crash loop) does not start over, as it does the age a process reports
+        # set: the window. More than MaxHeldLogMb held by REPLICATION in some database at every sample of the last hour, with a sample in its first 10
+        # minutes (a younger series does not count yet): from Prometheus' history, which restarts of both pods (a rollout, a crash loop) do not start over,
+        # as they do the age a process reports; minutes without a sample are no break
         expr: >-
           min_over_time((max by (namespace, logminer_server) (logminer_log_held_over_limit_databases))[1h:1m]) > 0
-          and count_over_time((max by (namespace, logminer_server) (logminer_log_held_over_limit_databases))[1h:1m]) >= 55
+          and max by (namespace, logminer_server) (present_over_time(logminer_log_held_over_limit_databases[10m] offset 50m))
         for: 5m
         labels: { severity: warning }
         annotations:

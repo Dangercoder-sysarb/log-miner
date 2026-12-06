@@ -274,11 +274,13 @@ How they are built:
   stays, so a run that ends is reported 3 minutes after the first 0, not 10 (both tested).
 * **One instance gone among several**: the rules are the same in every namespace, so a plain `absent(logminer_active)` is answered by any other
   instance's logminer. `LogMinerMetricsAbsent` also remembers, for a day (`present_over_time(logminer_active[1d])`), every `(namespace,
-  logminer_server)` that reported, and fires for one that has reported nothing for 5 minutes (tested). An instance taken away on purpose alerts until it
-  has been gone for a day: silence it.
+  logminer_server)` that reported, and fires for one that has reported nothing for 5 minutes (tested). The plain `absent()` fires only when nothing
+  reported within the day either, so one instance gone is one alert, by its labels. An instance taken away on purpose alerts until it has been gone for a
+  day: silence it.
 * **How long the log is held** comes from Prometheus' history, not from the age a process reports (that starts over when both pods are new):
-  `LogMinerLogHeldTooLong` wants `logminer_log_held_over_limit_databases` above 0 at every sample of the last hour, 55 of whose minutes have samples, so a
-  rollout or a crash loop that loses a few minutes is no break (tested). It says *some* database at every sample, not necessarily the same one.
+  `LogMinerLogHeldTooLong` wants `logminer_log_held_over_limit_databases` above 0 at every sample of the last hour, with a sample in its first 10 minutes
+  (a younger series does not count yet). Minutes without a sample are no break: a rollout, both pods restarting every 20 minutes, and processes that
+  live for one scrape at a time all fire it (tested). It says *some* database at every sample, not necessarily the same one.
 * **A counter that is born above zero** fires as well: a gap recorded while an instance takes over is in its first sample, where `increase()` sees
   nothing. `LogMinerGapRecorded` is `increase(logminer_gaps_total[1h]) > 0 or (logminer_gaps_total > 0 unless present_over_time(logminer_gaps_total[1h]
   offset 1h))`: a series with samples in the hour before the last is not new, also after a hole in the samples (a Prometheus restart; with an instant an
