@@ -141,6 +141,7 @@ public sealed class ContainerSettingsTests : IAsyncLifetime, IDisposable
         ["LogMiner__ReleaseIntervalMs"] = "500",
         ["LogMiner__CheckpointIntervalMs"] = "200",
         ["LogMiner__HealthPort"] = _health.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        ["LogMiner__HealthAddress"] = "127.0.0.1", // here a process on this host; in a pod it listens on every interface (the default)
         ["LogMiner__Sink__NatsJetStream__Url"] = $"nats://127.0.0.1:{_port}",
         ["LogMiner__Sink__NatsJetStream__Stream"] = "POD",
         ["LogMiner__Sink__NatsJetStream__User"] = "lm",

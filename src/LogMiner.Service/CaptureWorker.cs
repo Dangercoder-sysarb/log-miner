@@ -132,6 +132,7 @@ public sealed class CaptureWorker(IOptions<LogMinerSettings> settings, IConfigur
         if (source is null) return $"unknown source type '{s.Source.Type}'";
         if (source.Problem(context) is { } problem) return problem;
         if (s.Sink.Spool is { Enabled: true } spool && spool.MaxBytes < 2 * spool.SegmentBytes) return "Spool.MaxBytes must be at least twice Spool.SegmentBytes";
+        if (s.HealthListenAddress is null) return $"HealthAddress '{s.HealthAddress}' is not an IP address (empty: every interface; 127.0.0.1: this host only)";
         return null;
     }
 

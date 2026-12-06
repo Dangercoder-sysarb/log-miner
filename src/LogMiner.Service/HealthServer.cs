@@ -19,16 +19,17 @@ public sealed class HealthServer(IOptions<LogMinerSettings> settings, CaptureWor
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         int port;
-        try { port = settings.Value.HealthPort; }
+        IPAddress? address;
+        try { (port, address) = (settings.Value.HealthPort, settings.Value.HealthListenAddress); }
         catch (InvalidOperationException) { return; } // a value that cannot be read: the worker says which, and the process ends with exit code 2
-        if (port <= 0) return;
+        if (port <= 0 || address is null) return; // not an address: the same
         var delay = TimeSpan.FromSeconds(1);
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
-                using var listener = new TcpListener(Socket.OSSupportsIPv6 ? IPAddress.IPv6Any : IPAddress.Any, port);
-                if (Socket.OSSupportsIPv6) listener.Server.DualMode = true;
+                using var listener = new TcpListener(address, port);
+                if (address.Equals(IPAddress.IPv6Any)) listener.Server.DualMode = true;
                 listener.Start();
                 log.LogInformation("probes and metrics on port {Port}: /livez, /readyz, /metrics", port);
                 while (true)

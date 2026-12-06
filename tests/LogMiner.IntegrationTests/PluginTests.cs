@@ -52,6 +52,7 @@ public sealed class PluginTests
         {
             ("LogMiner:Source:Type", "synthetic"), ("LogMiner:Sink:Type", "collecting"), ("LogMiner:Sink:Collecting:Name", "seam"),
             ("LogMiner:HealthPort", port.ToString(System.Globalization.CultureInfo.InvariantCulture)), ("LogMiner:HealthLogIntervalSeconds", "1"),
+            ("LogMiner:HealthAddress", "127.0.0.1"), // this host only: Windows' firewall asks about every test host that listens on every interface
         }.Concat(more).Select(kv => new KeyValuePair<string, string?>(kv.Key, kv.Value)));
         builder.Logging.SetMinimumLevel(LogLevel.Information);
         builder.Logging.AddProvider(lines);

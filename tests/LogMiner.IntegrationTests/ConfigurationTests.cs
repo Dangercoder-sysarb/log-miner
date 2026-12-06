@@ -164,6 +164,7 @@ public sealed class ConfigurationTests : IDisposable
     [InlineData("LogMiner__ServerName= |LogMiner__Sql__Host=h", "ServerName is not set: set LogMiner__ServerName")]
     [InlineData("LogMiner__Sql__Host=h|LogMiner__Sink__Spool__Enabled=true|LogMiner__Sink__Spool__AckOn=Spooled", "State=SqlServer with Spool.AckOn=Spooled would release SQL Server's log behind a local-only copy")]
     [InlineData("LogMiner__Sql__Host=h|LogMiner__Sink__Spool__Enabled=true|LogMiner__Sink__Spool__MaxBytes=1000|LogMiner__Sink__Spool__SegmentBytes=1000", "Spool.MaxBytes must be at least twice Spool.SegmentBytes")]
+    [InlineData("LogMiner__Sql__Host=h|LogMiner__HealthPort=8080|LogMiner__HealthAddress=localhost", "HealthAddress 'localhost' is not an IP address")]
     [InlineData("LogMiner__Sql__Host=h|LogMiner__Source__Type=oracle", "unknown source type 'oracle'")]
     [InlineData("LogMiner__Sql__Host=h|LogMiner__Sink__Type=kafka", "unknown sink type 'kafka'")]
     public async Task The_service_exits_with_2_and_names_the_setting(string environment, string expected)
