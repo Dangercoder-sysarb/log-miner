@@ -4,7 +4,7 @@ Low-footprint, low-latency change data capture for SQL Server (TDE supported) th
 engine instead of running CDC capture jobs, built for instances with ~1,000+ databases, publishing to pluggable sinks
 (NATS JetStream included). Design, measurements and guarantees: [docs/design.md](docs/design.md). What a consumer gets (subjects, message
 format, ordering, delivery guarantees, how to apply the changes): [docs/nats.md](docs/nats.md). How to add a sink or a source:
-[docs/extending.md](docs/extending.md).
+[docs/extending.md](docs/extending.md). Metrics, alert rules and a runbook: [docs/monitoring.md](docs/monitoring.md).
 
 ## Layout
 
@@ -19,7 +19,7 @@ format, ordering, delivery guarantees, how to apply the changes): [docs/nats.md]
 | `src/LogMiner.Verify` | compares the stream with the tables (`logminer-verify`) |
 | `tests/` | Hegel property tests (unit, stateful models, real-engine integration); `tests/LogMiner.TestPlugins`: a source and a sink of their own project |
 | `tools/LogMiner.Lab` | experiments and benchmarks (`lab service`, `lab e2e`, `lab xe…`, `lab sql <file>`) |
-| `infra/` | SQL Server install/config scripts (state database, login), tenant generator, NATS config, Kubernetes manifests (`infra/k8s`, kustomize) |
+| `infra/` | SQL Server install/config scripts (state database, login), tenant generator, NATS config, Kubernetes manifests (`infra/k8s`, kustomize), alert rules (`infra/monitoring`) |
 | `experiments/` | the log-format experiments the design rests on, with outputs |
 
 ## Prepare a SQL Server
@@ -135,6 +135,14 @@ Off by default. `LogMiner__Heartbeat__IntervalSeconds=60` makes every captured d
 in the stream before it. A database whose stream is stuck or faulted sends none, so their absence is the alarm (per database, or per server with
 `cdc.<server>.*._heartbeat`). The stream keeps the newest of each database. `LogMiner__Heartbeat__ActionQuery` runs a statement in every captured
 database once per interval, so that quiet databases have changes too. Details: [docs/nats.md](docs/nats.md#heartbeats).
+
+## Monitoring
+
+`/metrics` (Prometheus text, on `HealthPort`) on both instances, and the same metrics over OTLP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set: the phase, the
+streams, what was published, the sink, heartbeats, and who holds the log of the instance's databases, how much and for how long (the standby says so too,
+while the active instance is gone or stuck). The alerting is the monitoring stack's: example rules in `infra/monitoring/prometheus-rules.yaml` (also as a
+`PrometheusRule`, `infra/k8s/components/monitoring`) for no active instance, a gap, log held too long or too large, release blocked, heartbeats and more,
+each with a runbook: [docs/monitoring.md](docs/monitoring.md).
 
 ## Historical loads
 

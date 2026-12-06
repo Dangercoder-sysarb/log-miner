@@ -95,7 +95,11 @@ Implement `ISource` and an `ISourceProvider` (both in `LogMiner.Abstractions`). 
   heartbeats: sent, failed, the last one, the last error, stale) and the source's own numbers (`SourceMetric`, each printed in a place of `/metrics`
   it chooses). A source whose streams can end within a run (SQL Server: a database dropped, renamed or restored) gives the run's totals as well
   (`SourceStatus.Totals`: events, gaps, heartbeats, also of streams no longer listed and gaps it recorded outside a stream); the host's counters read
-  them instead of the sums of the streams listed, which would go back. A source that sends heartbeats says so with `SourceStatus.Heartbeats` (their interval, and runs and failures of an action that makes
+  them instead of the sums of the streams listed, which would go back. A source metric may have a unit (UCUM, for OTLP) and labels (a small fixed set,
+  never one value per stream); a counter counts from zero in every run, and the host adds the runs that ended. The source's metrics are served in the
+  standby too: what it says while it waits (the SQL Server source: the log of the databases). A source that knows when a change was committed reports the
+  newest batch's publish lag per stream (`StreamStatus.PublishLag`) and every batch's to `ISourceHost.Published` (the host's histogram; free while nobody
+  collects it). All of it goes out as `/metrics` and, when configured, over OTLP: [monitoring.md](monitoring.md). A source that sends heartbeats says so with `SourceStatus.Heartbeats` (their interval, and runs and failures of an action that makes
   every stream change); the host then prints the `logminer_heartbeat*` metrics and logs what is wrong with them. Only then: without heartbeats,
   `/metrics` is what it was. `LogHealth` logs what operators should know at every
   health interval. Lines operators know from the service (where it reads from, the lease, the self-test) go to `SourceContext.Log`, the host's log.
