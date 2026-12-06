@@ -780,7 +780,7 @@ public sealed class JetStreamSinkTests : IDisposable
 
     /// <summary>
     /// The newest change of each database the stream holds: across its tables, past its heartbeats (a subject of another number of parts), past rows and
-    /// markers of loads (looked for further back than the first window: 300 rows), and none for a database of which it holds no change.
+    /// markers of loads (looked for further back than the first two windows: 5,000 rows), and none for a database of which it holds no change.
     /// </summary>
     [Fact]
     public async Task The_newest_change_of_each_database_is_found()
@@ -791,7 +791,7 @@ public sealed class JetStreamSinkTests : IDisposable
         await sink.StartAsync(CancellationToken.None);
         foreach (var m in new[] { Change("a1", "a", "t1"), Change("b1", "b", "t1"), Change("a2", "a", "t2", "u"), Change("b2", "b", "t2", "d") }) await SendAsync(sink, m);
         await SendAsync(sink, Beat("hb", "a"));
-        await SendAsync(sink, [Change("a-begin", "a", "t1", "l"), .. Enumerable.Range(0, 300).Select(i => Change($"a-r{i}", "a", i % 2 == 0 ? "t1" : "t2", "r")), Change("a-end", "a", "t1", "l")]);
+        await SendAsync(sink, [Change("a-begin", "a", "t1", "l"), .. Enumerable.Range(0, 5000).Select(i => Change($"a-r{i}", "a", i % 2 == 0 ? "t1" : "t2", "r")), Change("a-end", "a", "t1", "l")]);
         await SendAsync(sink, Beat("hb2", "a"));
         await SendAsync(sink, Change("c-r", "c", "t1", "r"));
         var held = await sink.NewestChangesAsync(new[] { "a", "b", "c", "d" }.ToDictionary(d => d, Destinations), CancellationToken.None);
