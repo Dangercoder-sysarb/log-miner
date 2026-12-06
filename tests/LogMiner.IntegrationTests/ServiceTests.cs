@@ -62,6 +62,7 @@ public sealed class ServiceTests : IAsyncLifetime, IDisposable
         [
             ("ServerName", "svc-" + _tag), ("ConnectionString", TestServer.ConnectionString()), ("Databases__0", $"lm_it_svc_{_tag}_*"), ("State__Database", State), ("SelfTest", "Off"),
             ("ReleaseIntervalMs", "500"), ("CheckpointIntervalMs", "200"), ("HealthLogIntervalSeconds", "1"), ("StartPosition", "Earliest"),
+            ("HealthAddress", "127.0.0.1"), // this host only: a test build listening on every interface makes Windows' firewall ask, per build directory
             ("Sink__NatsJetStream__Url", $"nats://127.0.0.1:{_port}"), ("Sink__NatsJetStream__Stream", "SVC"), ("Sink__NatsJetStream__AckTimeoutSeconds", "2"), .. more,
         ];
         foreach (var (k, v) in settings) info.Environment["LogMiner__" + k] = v;

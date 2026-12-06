@@ -14,6 +14,15 @@ public sealed class LogMinerSettings
     public int HealthLogIntervalSeconds { get; set; } = 30;
     /// <summary>Port for probes and metrics over HTTP (/livez, /readyz, /metrics), e.g. in a pod; 0: none.</summary>
     public int HealthPort { get; set; }
+    /// <summary>Address the probe port listens on: empty, every interface (what a pod needs: the kubelet and Prometheus come from outside); an IP
+    /// address, that one only (127.0.0.1: this host alone, which Windows' firewall does not ask about).</summary>
+    public string HealthAddress { get; set; } = "";
+
+    /// <summary>Where the probe port listens: every interface (IPv6 with IPv4 mapped, where the system has it), or the address set; null when it is not
+    /// an address.</summary>
+    internal System.Net.IPAddress? HealthListenAddress =>
+        string.IsNullOrWhiteSpace(HealthAddress) ? (System.Net.Sockets.Socket.OSSupportsIPv6 ? System.Net.IPAddress.IPv6Any : System.Net.IPAddress.Any)
+        : System.Net.IPAddress.TryParse(HealthAddress.Trim(), out var address) ? address : null;
 }
 
 public sealed class SourceSettings
