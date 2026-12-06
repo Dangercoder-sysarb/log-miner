@@ -368,7 +368,7 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
         metrics.Add(new("log_used_max_ratio", MetricType.Gauge, "the largest part of its log files an included database's active log fills (of their size now, not of what they may grow to)",
             log.FullestRatio, Unit: "1"));
         if (log.OldestBackupDb is not null)
-            metrics.Add(new("log_backup_age_max_seconds", MetricType.Gauge, "since the oldest last log backup of an included database in FULL or BULK_LOGGED recovery (since its creation if it never had one)",
+            metrics.Add(new("log_backup_age_max_seconds", MetricType.Gauge, "since the oldest last log backup of an included database in FULL or BULK_LOGGED recovery (a full backup counts; one without a backup since its creation needs none)",
                 log.OldestBackupSeconds, Unit: "s"));
         metrics.Add(new("log_held_over_limit_max_seconds", MetricType.Gauge, "the longest an included database has held more than MaxHeldLogMb of active log waiting on REPLICATION, sampled without a break",
             log.HeldLongest.TotalSeconds, Unit: "s"));

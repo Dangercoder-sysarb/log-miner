@@ -11,9 +11,11 @@ namespace LogMiner.SqlServer;
 /// <param name="Recovery">SIMPLE, FULL or BULK_LOGGED.</param>
 /// <param name="ActiveMb">The active log: what cannot be truncated now.</param>
 /// <param name="TotalMb">The size of its log files now (not what they may grow to).</param>
-/// <param name="BackupAgeSeconds">Since its last log backup, or since it was created if it never had one (the server's clock against itself).</param>
+/// <param name="BackupAgeSeconds">Since its last log backup (a full backup and a restore set that time too; the server's clock against itself). Null: none since it
+/// was created. In FULL recovery such a database is in auto-truncate mode: SQL Server truncates its log at checkpoints and no log backup is possible
+/// (measured: log_backup_time 1900-01-01, log_reuse_wait NOTHING after writes and a checkpoint; a restored copy had a log_backup_time after its create_date).</param>
 /// <param name="Min">Where its log begins (log_min_lsn).</param>
-public sealed record LogStats(int DatabaseId, string Name, int Wait, bool CdcEnabled, string Recovery, double ActiveMb, double TotalMb, long BackupAgeSeconds, Lsn? Min);
+public sealed record LogStats(int DatabaseId, string Name, int Wait, bool CdcEnabled, string Recovery, double ActiveMb, double TotalMb, long? BackupAgeSeconds, Lsn? Min);
 
 /// <summary>The log of the included databases at one sample: numbers over all of them (never one per database), and the database each worst one is of.</summary>
 /// <param name="At">When it was sampled.</param>
@@ -24,9 +26,10 @@ public sealed record LogStats(int DatabaseId, string Name, int Wait, bool CdcEna
 /// <param name="MostReplicationMb">Its active log.</param>
 /// <param name="FullestDb">The one whose active log fills the largest part of its log files.</param>
 /// <param name="FullestRatio">That part (0 to 1).</param>
-/// <param name="OldestBackupDb">The FULL or BULK_LOGGED one whose last log backup is the oldest (null: none of them is).</param>
+/// <param name="OldestBackupDb">The FULL or BULK_LOGGED one whose last log backup is the oldest, of those that had a backup since they were created (null: none).</param>
 /// <param name="OldestBackupSeconds">How old.</param>
-/// <param name="HeldLongestDb">The one that has held more than MaxHeldLogMb while waiting on REPLICATION for the longest, without a break between samples.</param>
+/// <param name="HeldLongestDb">The one that has held more than MaxHeldLogMb while waiting on REPLICATION for the longest, without a break (one or two samples that
+/// do not see it are no break: <see cref="LogHolds.MissesForgiven"/>).</param>
 /// <param name="HeldLongest">For how long (from the first sample that saw it).</param>
 public sealed record LogHoldSample(DateTimeOffset At, int Databases, IReadOnlyDictionary<string, int> ByWait, double ReplicationMb, string? MostReplicationDb, double MostReplicationMb,
                                    string? FullestDb, double FullestRatio, string? OldestBackupDb, long OldestBackupSeconds, string? HeldLongestDb, TimeSpan HeldLongest);
@@ -45,8 +48,13 @@ public sealed class LogHolds(int maxHeldLogMb, Func<string, bool>? included)
     /// <summary>What the log waits on, as /metrics labels it: a small fixed set.</summary>
     public static IReadOnlyList<string> Reasons { get; } = ["replication", "log_backup", "active_transaction", "other", "nothing"];
 
+    /// <summary>Samples in a row that may not see a database held over the limit before its age starts over: SQL Server names one wait reason only, and
+    /// that of a held log can change for a sample (measured: REPLICATION, then LOG_BACKUP, while log backups failed).</summary>
+    public const int MissesForgiven = 2;
+
     private readonly Lock _gate = new();
-    private readonly Dictionary<string, DateTimeOffset> _heldSince = new(StringComparer.Ordinal);
+    /// <summary>Databases held over the limit: since when, and how many samples in a row have not seen it since.</summary>
+    private readonly Dictionary<string, (DateTimeOffset Since, int Misses)> _heldSince = new(StringComparer.Ordinal);
     private LogHoldSample? _latest;
 
     /// <summary>The newest sample (null: none yet).</summary>
@@ -54,21 +62,28 @@ public sealed class LogHolds(int maxHeldLogMb, Func<string, bool>? included)
 
     public static string Reason(int logReuseWait) => logReuseWait switch { 6 => "replication", 2 => "log_backup", 4 => "active_transaction", 0 => "nothing", _ => "other" };
 
-    /// <summary>Every online user database's log, in one statement of master (what the hold check has always asked, with more columns).</summary>
+    /// <summary>
+    /// The log of every online CDC-enabled user database, in one statement of master (what the hold check has always asked, with more columns). Database
+    /// snapshots are left out: they are online and have no log of their own (no sizes), and one of them anywhere on the instance must not fail the statement
+    /// for all (it did). Nor does a row without sizes for any other reason: it is skipped.
+    /// </summary>
     public static async Task<List<LogStats>> QueryAsync(SqlConnection conn, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(conn);
         await using var cmd = new SqlCommand("""
             SELECT d.database_id, d.name, d.log_reuse_wait, d.is_cdc_enabled, s.recovery_model, s.active_log_size_mb, s.total_log_size_mb,
-                   DATEDIFF_BIG(second, CASE WHEN s.log_backup_time > d.create_date THEN s.log_backup_time ELSE d.create_date END, SYSDATETIME()), s.log_min_lsn
+                   CASE WHEN s.log_backup_time > d.create_date THEN DATEDIFF_BIG(second, s.log_backup_time, SYSDATETIME()) END, s.log_min_lsn
             FROM sys.databases d CROSS APPLY sys.dm_db_log_stats(d.database_id) s
-            WHERE d.state = 0 AND d.database_id > 4
+            WHERE d.state = 0 AND d.database_id > 4 AND d.source_database_id IS NULL AND d.is_cdc_enabled = 1
             """, conn) { CommandTimeout = 60 };
         var rows = new List<LogStats>();
         await using var r = await cmd.ExecuteReaderAsync(ct);
         while (await r.ReadAsync(ct))
+        {
+            if (r.IsDBNull(5) || r.IsDBNull(6)) continue; // no log of its own to speak of
             rows.Add(new LogStats(r.GetInt32(0), r.GetString(1), r.GetByte(2), r.GetBoolean(3), r.IsDBNull(4) ? "" : r.GetString(4), r.GetDouble(5), r.GetDouble(6),
-                r.IsDBNull(7) ? 0 : r.GetInt64(7), r.IsDBNull(8) ? null : Lsn.Parse(r.GetString(8))));
+                r.IsDBNull(7) ? null : r.GetInt64(7), r.IsDBNull(8) ? null : Lsn.Parse(r.GetString(8))));
+        }
         return rows;
     }
 
@@ -82,17 +97,23 @@ public sealed class LogHolds(int maxHeldLogMb, Func<string, bool>? included)
         var replication = mine.Where(r => r.Wait == 6).ToList();
         var most = replication.MaxBy(r => r.ActiveMb);
         var fullest = mine.Where(r => r.TotalMb > 0).MaxBy(r => r.ActiveMb / r.TotalMb);
-        var oldest = mine.Where(r => r.Recovery is "FULL" or "BULK_LOGGED").MaxBy(r => r.BackupAgeSeconds);
+        // (one without a backup since it was created needs none: in FULL recovery its log is truncated at checkpoints until its first full backup)
+        var oldest = mine.Where(r => r.Recovery is "FULL" or "BULK_LOGGED" && r.BackupAgeSeconds is not null).MaxBy(r => r.BackupAgeSeconds);
         LogHoldSample sample;
         lock (_gate)
         {
-            // held, by sampling: from the first sample that saw it over the limit, as long as every sample after it did
+            // held, by sampling: from the first sample that saw it over the limit, as long as no more than MissesForgiven samples in a row did not
             var over = mine.Where(r => r.Wait == 6 && r.ActiveMb > maxHeldLogMb).Select(r => r.Name).ToHashSet(StringComparer.Ordinal);
-            foreach (var name in _heldSince.Keys.Where(n => !over.Contains(n)).ToList()) _heldSince.Remove(name);
-            foreach (var name in over) _heldSince.TryAdd(name, now);
-            var longest = _heldSince.Count == 0 ? (KeyValuePair<string, DateTimeOffset>?)null : _heldSince.MinBy(h => h.Value);
+            foreach (var (name, held) in _heldSince.ToList())
+            {
+                if (over.Contains(name)) _heldSince[name] = (held.Since, 0);
+                else if (held.Misses >= MissesForgiven) _heldSince.Remove(name);
+                else _heldSince[name] = (held.Since, held.Misses + 1);
+            }
+            foreach (var name in over) _heldSince.TryAdd(name, (now, 0));
+            var longest = _heldSince.Count == 0 ? ((string Name, DateTimeOffset Since)?)null : _heldSince.Select(h => (h.Key, h.Value.Since)).MinBy(h => h.Since);
             sample = new LogHoldSample(now, mine.Count, byWait, replication.Sum(r => r.ActiveMb), most?.Name, most?.ActiveMb ?? 0, fullest?.Name, fullest is null ? 0 : fullest.ActiveMb / fullest.TotalMb,
-                oldest?.Name, oldest?.BackupAgeSeconds ?? 0, longest?.Key, longest is { } l ? now - l.Value : TimeSpan.Zero);
+                oldest?.Name, oldest?.BackupAgeSeconds ?? 0, longest?.Name, longest is { } l ? now - l.Since : TimeSpan.Zero);
         }
         Volatile.Write(ref _latest, sample);
         return sample;
