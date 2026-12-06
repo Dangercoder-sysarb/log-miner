@@ -222,8 +222,8 @@ public sealed class ServiceTests : IAsyncLifetime, IDisposable
             // msdb's job metadata deadlocks when databases are set up concurrently (TestServer): what is retried has to be repeatable
             await TestServer.RetryOnDeadlockAsync(() => TestServer.ExecAsync(
                 "IF NOT EXISTS (SELECT 1 FROM cdc.change_tables WHERE source_object_id = OBJECT_ID(N'dbo.lm_heartbeat')) EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'lm_heartbeat', @role_name = NULL;", db));
-            await TestServer.RetryOnDeadlockAsync(() => TestServer.ExecAsync("IF EXISTS (SELECT 1 FROM msdb.dbo.cdc_jobs WHERE database_id = DB_ID() AND job_type = N'capture') EXEC sys.sp_cdc_drop_job @job_type = N'capture';", db));
-            await TestServer.RetryOnDeadlockAsync(() => TestServer.ExecAsync("IF EXISTS (SELECT 1 FROM msdb.dbo.cdc_jobs WHERE database_id = DB_ID() AND job_type = N'cleanup') EXEC sys.sp_cdc_drop_job @job_type = N'cleanup';", db));
+            await TestServer.RetryOnDeadlockAsync(() => TestServer.ExecAsync(TestServer.DropCdcJob("capture"), db));
+            await TestServer.RetryOnDeadlockAsync(() => TestServer.ExecAsync(TestServer.DropCdcJob("cleanup"), db));
         }
         var port = FreePort();
         StartNats();

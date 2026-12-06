@@ -301,6 +301,18 @@ public class GapTests
 
     private static string Disable(string instance) => $"EXEC sys.sp_cdc_disable_table @source_schema = N'dbo', @source_name = N't', @capture_instance = N'{instance}';";
 
+    /// <summary>msdb.dbo.cdc_jobs is not there on a fresh server (nor while SQL Server Agent is off), so setting up the first test database failed where the
+    /// statement that drops its CDC jobs named it unguarded (TestServer.CreateDatabaseAsync). Shown with a table of msdb that is never there.</summary>
+    [Fact]
+    public async Task Dropping_cdc_jobs_works_where_msdb_has_no_table_of_them()
+    {
+        const string missing = "msdb.dbo.lm_no_such_table";
+        foreach (var type in new[] { "capture", "cleanup" }) await TestServer.ExecAsync(TestServer.DropCdcJob(type).Replace("msdb.dbo.cdc_jobs", missing, StringComparison.Ordinal));
+        var unguarded = await Assert.ThrowsAsync<SqlException>(() => TestServer.ExecAsync(
+            $"IF EXISTS (SELECT 1 FROM {missing} WHERE database_id = DB_ID() AND job_type = N'capture') EXEC sys.sp_cdc_drop_job @job_type = N'capture';"));
+        Assert.Equal(208, unguarded.Number); // invalid object name: what CreateDatabaseAsync ran into
+    }
+
     /// <summary>CDC disabled on one table and enabled again (e.g. to change its column list): changes in between leave no trace in the log.</summary>
     [Theory]
     [InlineData(true)]

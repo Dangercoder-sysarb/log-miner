@@ -31,11 +31,17 @@ public static class TestServer
         var enable = string.Join("\n", cdcTables.Select(t => $"EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'{t}', @role_name = NULL;"));
         await RetryOnDeadlockAsync(() => ExecAsync($"EXEC sys.sp_cdc_enable_db; {enable}", db));
         // msdb job metadata deadlocks when databases are set up concurrently: retry the victim
-        await RetryOnDeadlockAsync(() => ExecAsync("IF EXISTS (SELECT 1 FROM msdb.dbo.cdc_jobs WHERE database_id = DB_ID() AND job_type = N'capture') EXEC sys.sp_cdc_drop_job @job_type = N'capture';", db));
-        await RetryOnDeadlockAsync(() => ExecAsync("IF EXISTS (SELECT 1 FROM msdb.dbo.cdc_jobs WHERE database_id = DB_ID() AND job_type = N'cleanup') EXEC sys.sp_cdc_drop_job @job_type = N'cleanup';", db));
+        await RetryOnDeadlockAsync(() => ExecAsync(DropCdcJob("capture"), db));
+        await RetryOnDeadlockAsync(() => ExecAsync(DropCdcJob("cleanup"), db));
         await ExecAsync($"ALTER DATABASE [{db}] SET ENCRYPTION ON; BACKUP DATABASE [{db}] TO DISK = 'NUL';");
         return db;
     }
+
+    /// <summary>Drops the database's CDC job of that type, if it has one. msdb.dbo.cdc_jobs exists only once some database has had CDC jobs (not on a fresh
+    /// server, nor where SQL Server Agent is off), and a statement that names it fails to compile without it: hence the guard, and the text in EXEC.</summary>
+    internal static string DropCdcJob(string type) =>
+        "IF OBJECT_ID(N'msdb.dbo.cdc_jobs') IS NOT NULL EXEC(N'" +
+        $"IF EXISTS (SELECT 1 FROM msdb.dbo.cdc_jobs WHERE database_id = DB_ID() AND job_type = N''{type}'') EXEC sys.sp_cdc_drop_job @job_type = N''{type}'';');";
 
     public static async Task RetryOnDeadlockAsync(Func<Task> action)
     {
