@@ -90,6 +90,20 @@ public class CapturePipelineProperties
         m.Settle();
     }
 
+    /// <summary>A state restored from before a generation was made (the state database went back with the server) counts the same generations again: what
+    /// it makes from the same stored identity is another identity every time, so the ids of a history published under the first are never those of the
+    /// next. (The model uses a backup once; a fixed suffix survived it as a mutant.)</summary>
+    [Fact]
+    public void A_server_that_went_back_twice_from_the_same_state_comes_to_another_identity()
+    {
+        var once = Incarnations.Next("inc1");
+        var again = Incarnations.Next("inc1");
+        Assert.Equal((2, 2), (Incarnations.Generation(once), Incarnations.Generation(again)));
+        Assert.True(Incarnations.SameDatabase(once, again) && Incarnations.SameDatabase(once, "inc1"));
+        Assert.NotEqual(ChangeEvent.IncarnationId(once), ChangeEvent.IncarnationId(again));
+        Assert.Equal(3, Incarnations.Generation(Incarnations.Next(once)));
+    }
+
     /// <summary>The cases of <see cref="A_server_that_went_back_goes_on_as_a_new_stream_only_once_that_is_durable"/> one by one: three changes saved, a copy of
     /// the disks, four more published and saved, the server back from the copy. Noticed once, every change delivered.</summary>
     [Theory]
