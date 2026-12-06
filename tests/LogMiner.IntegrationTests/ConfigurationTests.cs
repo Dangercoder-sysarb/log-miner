@@ -94,6 +94,25 @@ public sealed class ConfigurationTests : IDisposable
         Assert.DoesNotContain(secret, e.Message, StringComparison.Ordinal);
     }
 
+    /// <summary>SqlClient names a keyword it does not know, and a ';' in a password that is not in quotes makes the rest of it a keyword: its message would
+    /// show a piece of the password. Found by a review ("Pa55;word=SECRET" gave "Keyword not supported: 'word'").</summary>
+    [Theory]
+    [InlineData("connection string")]
+    [InlineData("options")]
+    public void A_connection_string_with_a_password_is_never_quoted(string where)
+    {
+        var s = where == "options"
+            ? Settings(q => { q.Host = "h"; q.Options = "Password=Pa55;word=S3CRET"; })
+            : Settings(_ => { }, connectionString: "Data Source=h;User ID=u;Password=Pa55;word=S3CRET");
+        var e = Assert.Throws<ArgumentException>(() => SqlTarget.Resolve(s, onWindows: false));
+        Assert.Contains($"{(where == "options" ? "LogMiner__Sql__Options" : "LogMiner__ConnectionString")} is not a valid connection string", e.Message, StringComparison.Ordinal);
+        var outsideTheWordPassword = e.Message.Replace("password", "", StringComparison.OrdinalIgnoreCase);
+        foreach (var piece in new[] { "word", "S3CRET", "Pa55" }) Assert.DoesNotContain(piece, outsideTheWordPassword, StringComparison.OrdinalIgnoreCase);
+        Assert.Null(e.InnerException); // nothing that could be logged with it either
+        // without a password, what SqlClient says still helps
+        Assert.Contains("nosuchkeyword", Assert.Throws<ArgumentException>(() => SqlTarget.Resolve(Settings(_ => { }, connectionString: "Data Source=h;NoSuchKeyword=1"), onWindows: false)).Message, StringComparison.OrdinalIgnoreCase);
+    }
+
     [HegelTest]
     public void What_is_logged_never_holds_a_password(TestCase tc)
     {
@@ -158,6 +177,7 @@ public sealed class ConfigurationTests : IDisposable
     /// <summary>The real program: a configuration that cannot work ends it at once with exit code 2 and says why, never with a secret.</summary>
     [Theory]
     [InlineData("LogMiner__ConnectionString=Data Source=h;Password=S3cret-Value|LogMiner__Sql__Host=h", "are both set")]
+    [InlineData("LogMiner__ConnectionString=Data Source=h;User ID=u;Password=Pa55;S3cret-Value=x", "LogMiner__ConnectionString is not a valid connection string")]
     [InlineData("LogMiner__Sql__Host=h|LogMiner__Sql__User=u", "LogMiner__Sql__User and LogMiner__Sql__Password go together")]
     [InlineData("LogMiner__Sql__Host=h|LogMiner__Sql__Port=fourteen|LogMiner__Sql__User=u|LogMiner__Sql__Password=S3cret-Value", "LogMiner:Sql:Port")]
     [InlineData("LogMiner__Sql__Host=h|LogMiner__Sink__NatsJetStream__Password=S3cret-Value", "go together")]
@@ -184,7 +204,7 @@ public sealed class ConfigurationTests : IDisposable
         var text = string.Concat(await output);
         Assert.True(p.ExitCode == 2, $"exit code {p.ExitCode}:\n{text}");
         Assert.Contains(expected, text, StringComparison.Ordinal);
-        Assert.DoesNotContain("S3cret-Value", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("S3cret-Value", text, StringComparison.OrdinalIgnoreCase); // SqlClient may quote a keyword in lower case
     }
 
     /// <summary>With heartbeats off (the default) their settings are not looked at: a destination template of four parts for tables stays as good as it was.</summary>
