@@ -192,7 +192,9 @@ capturing 1200 databases
 
 The other pod says `waiting for the lease logminer:sql01 (another instance may be active)`.
 
-- **Probes and metrics** are served on port 8080: `/livez`, `/readyz` and `/metrics` (Prometheus; the pods carry `prometheus.io/*` annotations).
+- **Probes and metrics** are served on port 8080: `/livez`, `/readyz` and `/metrics` (Prometheus; the pods carry `prometheus.io/*` annotations). With
+  the Prometheus Operator, the overlay can add the alert rules as a `PrometheusRule` and a `PodMonitor` (`components:` in `kustomization.yaml`); OTLP
+  is configured with the variables below. Every metric, the alerts and their runbook: [monitoring.md](monitoring.md).
 - **A changed setting**: edit `logminer.env` or `secret.env`, then `kubectl apply -k` again. The ConfigMap's and Secret's names change with their
   content, so the Deployment rolls.
 - **A new version**: set `newTag` in `kustomization.yaml` and apply. The standby takes over while the other pod is replaced.
@@ -323,6 +325,7 @@ table), and a schema of another miner, are refused when a run starts (the log sa
 | `LogMiner__ReleaseIntervalMs` | 10000 | how long SQL Server keeps a change after it was acknowledged; longer than NATS's `sync_interval` |
 | `LogMiner__ReleaseLog` | `true` | let SQL Server truncate what was published (`sp_repldone`) |
 | `LogMiner__MaxHeldLogMb` | 64 | log a quiet database may hold as a bookmark |
+| `LogMiner__HoldCheckIntervalSeconds` | 60 | how often the log of the databases is sampled (who holds how much, for `/metrics`) and the bookmarks are checked; the standby samples as often |
 | `LogMiner__SweepIntervalSeconds` | 30 | every database is read at least this often, pushed or not (a safety net) |
 | `LogMiner__Routing__DestinationTemplate` | `cdc.{server}.{db}.{schema}.{table}` | the subject of an event |
 | `LogMiner__Routing__PartitionKey` | `Database` | order per `Database`, `Table` or `RowKey` |
@@ -350,7 +353,7 @@ that allows them keeps the newest of each database, and lets anybody who may pub
 
 | Variable | Default | |
 |---|---|---|
-| `LogMiner__Signal__Push` | `true` | SQL Server pushes log flushes through an extended-event session (needs `ALTER ANY EVENT SESSION`); otherwise it polls |
+| `LogMiner__Signal__Push` | `true` | SQL Server pushes log flushes through an extended-event session (needs `ALTER ANY EVENT SESSION`); otherwise it polls (and `logminer_doorbell_pushing` is not reported) |
 | `LogMiner__Signal__EventSession` | `logminer_doorbell_<ServerName>` | |
 | `LogMiner__Signal__DispatchIntervalMs` | 4 | |
 | `LogMiner__Signal__AuditIntervalMs` | 1000 | |
@@ -371,6 +374,21 @@ that allows them keeps the newest of each database, and lets anybody who may pub
 The spool (`LogMiner__Sink__Spool__*`) and file positions (`LogMiner__State__Type=File`) need a durable disk on the host. They are not meant for a
 pod.
 
+### Metrics over OTLP
+
+Off unless an endpoint is set; then the same metrics as `/metrics`, under the same names, and the runtime's. The standard OpenTelemetry variables
+(without the `LogMiner__` prefix); all of them in [monitoring.md](monitoring.md#otlp).
+
+| Variable | Default | |
+|---|---|---|
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | | the collector, e.g. `http://otel-collector.monitoring:4318` (`/v1/metrics` is added) |
+| `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | | instead: the whole address, used as it is given |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` | or `grpc` |
+| `OTEL_EXPORTER_OTLP_HEADERS` | | e.g. an API key (**secret**: put it in `secret.env`) |
+| `OTEL_METRIC_EXPORT_INTERVAL` | 60000 | milliseconds |
+| `OTEL_SERVICE_NAME` | `logminer` | |
+| `OTEL_RESOURCE_ATTRIBUTES` | | more resource attributes; the service adds `logminer.server` (`ServerName`) and `service.instance.id` (the pod's name), and this wins over both |
+
 ## When something is wrong
 
 | The log says | |
@@ -388,7 +406,8 @@ pod.
 | `self-test FAILED` with anything else, exit code 4 | this SQL Server build changed something logminer relies on. It does not capture, and the log is kept. Open an issue with the log |
 | `logminer-verify` does not end | its NATS user may not create or delete a consumer: the read permissions in [3. Prepare NATS](#3-prepare-nats) |
 | `logminer-verify`: `RESULT: nothing to verify` although the stream has messages | its NATS user may not fetch (`$JS.API.CONSUMER.MSG.NEXT...`). The exit code is still 0 |
-| `NO LOG IS RELEASED` | the stream does not hold what it acknowledged; see [the README](../README.md#missing-changes-are-never-silent) |
+| `THE LOG OF <n> DATABASE(S) IS NOT RELEASED` | the stream does not hold what it acknowledged for them; see [the README](../README.md#missing-changes-are-never-silent) |
+| `the OTLP export failed ...` | the collector at the address of the line `metrics over OTLP ... to ...` is not there, or the path is wrong (Prometheus' receiver: `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://<prometheus>:9090/api/v1/otlp/v1/metrics`). Capturing goes on |
 | `heartbeats: the stream LOGMINER does not allow roll-ups, so it keeps every heartbeat ...` | the default, with the storage it takes. To keep only the newest of each database: `AllowRollup` for a stream logminer creates, `nats stream edit LOGMINER --allow-rollup` (natscli 0.5.2) for one that exists (applies to the next heartbeats, no restart); then anybody who may publish to the stream can purge it. One with `deny_purge` cannot, its MaxAge decides |
 | `health: N database(s) have sent no heartbeat for ...` | their streams are stuck, faulted (`faulted:` lines) or behind; or they wait for a destination that does not answer |
 

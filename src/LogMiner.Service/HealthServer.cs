@@ -9,9 +9,10 @@ namespace LogMiner.Service;
 
 /// <summary>
 /// Probes and metrics over HTTP for where nobody reads the log (a pod): <c>/livez</c> (not stuck), <c>/readyz</c> (capturing, or waiting as the standby)
-/// and <c>/metrics</c> (Prometheus text). GET only, one answer per connection, nothing secret, no dependency. Off unless HealthPort is set.
+/// and <c>/metrics</c> (Prometheus text of <see cref="LogMinerMetrics"/>). GET only, one answer per connection, nothing secret, no dependency. Off unless
+/// HealthPort is set.
 /// </summary>
-public sealed class HealthServer(IOptions<LogMinerSettings> settings, CaptureWorker worker, ILogger<HealthServer> log) : BackgroundService
+public sealed class HealthServer(IOptions<LogMinerSettings> settings, CaptureWorker worker, LogMinerMetrics metrics, ILogger<HealthServer> log) : BackgroundService
 {
     private static readonly TimeSpan Patience = TimeSpan.FromSeconds(5);
     private readonly SemaphoreSlim _clients = new(32, 32);
@@ -88,7 +89,7 @@ public sealed class HealthServer(IOptions<LogMinerSettings> settings, CaptureWor
         {
             "/livez" => Probe(worker.Stuck),
             "/readyz" => Probe(worker.NotReady),
-            "/metrics" => ("200 OK", worker.Metrics()),
+            "/metrics" => ("200 OK", metrics.Prometheus()),
             _ => ("404 Not Found", "/livez, /readyz, /metrics\n"),
         };
     }

@@ -4,7 +4,7 @@ Low-footprint, low-latency change data capture for SQL Server (TDE supported) th
 engine instead of running CDC capture jobs, built for instances with ~1,000+ databases, publishing to pluggable sinks
 (NATS JetStream and Postgres included). Design, measurements and guarantees: [docs/design.md](docs/design.md). What a consumer gets (subjects, message
 format, ordering, delivery guarantees, how to apply the changes): [docs/nats.md](docs/nats.md); from the Postgres sink: [docs/postgres.md](docs/postgres.md).
-How to add a sink or a source: [docs/extending.md](docs/extending.md).
+How to add a sink or a source: [docs/extending.md](docs/extending.md). Metrics, alert rules and a runbook: [docs/monitoring.md](docs/monitoring.md).
 
 ## Layout
 
@@ -20,7 +20,7 @@ How to add a sink or a source: [docs/extending.md](docs/extending.md).
 | `src/LogMiner.Verify` | compares the stream with the tables (`logminer-verify`) |
 | `tests/` | Hegel property tests (unit, stateful models, real-engine integration); `tests/LogMiner.TestPlugins`: a source and a sink of their own project |
 | `tools/LogMiner.Lab` | experiments and benchmarks (`lab service`, `lab e2e`, `lab xe…`, `lab sql <file>`) |
-| `infra/` | SQL Server install/config scripts (state database, login), tenant generator, NATS config, Kubernetes manifests (`infra/k8s`, kustomize) |
+| `infra/` | SQL Server install/config scripts (state database, login), tenant generator, NATS config, Kubernetes manifests (`infra/k8s`, kustomize), alert rules (`infra/monitoring`) |
 | `experiments/` | the log-format experiments the design rests on, with outputs |
 
 ## Prepare a SQL Server
@@ -118,9 +118,9 @@ A log that is full (9002) because the miner or NATS is down is freed once they a
 backup frees it. If it cannot wait, give the log room (`ALTER DATABASE ... MODIFY FILE (NAME = ..., SIZE = ...)` or `ADD LOG FILE`). Never free it with
 `sp_repldone`: that gives up what the miner has not read.
 
-If the log says `NO LOG IS RELEASED`, the stream does not hold what it acknowledged (purged, recreated, or the NATS host lost power). What the stream
-*lost* is published again by itself at the next start or reconnect. What was *purged or deleted* on purpose is not: SQL Server keeps everything
-since the last release; load the affected databases again, then restart the service.
+If the log says `THE LOG OF <n> DATABASE(S) IS NOT RELEASED`, the stream does not hold what it acknowledged for them (purged, recreated, or the NATS
+host lost power). What the stream *lost* is published again by itself at the next start or reconnect. What was *purged or deleted* on purpose is not:
+SQL Server keeps everything of those databases since the last release; load them again, then restart the service.
 
 ## Does the stream match the tables?
 
@@ -141,6 +141,14 @@ in the stream before it. A database whose stream is stuck or faulted sends none,
 allows roll-ups: the stream logminer creates does that with `LogMiner__Sink__NatsJetStream__AllowRollup=true`, at the price that anybody who may publish
 to it can then purge it. `LogMiner__Heartbeat__ActionQuery` runs a statement in every captured database once per interval, so that quiet databases
 have changes too. Details: [docs/nats.md](docs/nats.md#heartbeats).
+
+## Monitoring
+
+`/metrics` (Prometheus text, on `HealthPort`) on both instances, and the same metrics over OTLP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set: the phase, the
+streams, what was published, the sink, heartbeats, and who holds the log of the instance's databases, how much and for how long (in every phase: the
+standby says so too while the active instance is gone or stuck, and so does an instance whose runs start over). The alerting is the monitoring stack's: example rules in `infra/monitoring/prometheus-rules.yaml` (also as a
+`PrometheusRule`, `infra/k8s/components/monitoring`) for no active instance, a gap, log held too long or too large, release blocked, heartbeats and more,
+each with a runbook: [docs/monitoring.md](docs/monitoring.md).
 
 ## Historical loads
 

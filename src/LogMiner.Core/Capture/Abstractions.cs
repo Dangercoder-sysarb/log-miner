@@ -130,4 +130,7 @@ public sealed class CaptureSettings
     public TimeSpan HeartbeatInterval { get; init; }
     /// <summary>The clock of heartbeats: when one is due, and the times it carries.</summary>
     public TimeProvider Time { get; init; } = TimeProvider.System;
+    /// <summary>Called after every acknowledged batch of changes with how long after its newest commit it was acknowledged (never below zero: the server's
+    /// clock against this host's). On the way of the stream, so quick. Null: nobody asks.</summary>
+    public Action<TimeSpan>? OnPublished { get; init; }
 }

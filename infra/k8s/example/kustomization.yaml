@@ -27,3 +27,8 @@ secretGenerator:
   #   files: [ nats.creds, nats-ca.pem ]
 # patches:
 #   - path: files.yaml
+# With the Prometheus Operator: the alert rules as a PrometheusRule, and a PodMonitor if Prometheus does not scrape the pods' prometheus.io annotations
+# (docs/monitoring.md). Without the operator, load infra/monitoring/prometheus-rules.yaml into Prometheus yourself.
+# components:
+#   - ../components/monitoring
+#   - ../components/monitoring/podmonitor

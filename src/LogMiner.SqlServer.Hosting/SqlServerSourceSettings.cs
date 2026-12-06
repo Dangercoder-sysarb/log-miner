@@ -37,6 +37,12 @@ public sealed class SqlServerSourceSettings
     /// <summary>Log a database may hold for the newest captured transaction (kept unreleased as a bookmark) before that is released too. The
     /// worst case is this times the number of databases, if all of them are busy with tables that are not captured.</summary>
     public int MaxHeldLogMb { get; set; } = 64;
+    /// <summary>How often the log of the included databases is sampled (who holds how much, how full it is: /metrics) and the bookmarks are checked (one that
+    /// holds more than MaxHeldLogMb, somebody else releasing the log). The standby samples as often while it waits for the lease.</summary>
+    public int HoldCheckIntervalSeconds { get; set; } = 60;
+    /// <summary>The service's health line interval (the same setting): while the source does not capture (standby, starting), it writes the log's part of
+    /// the health line itself, naming the worst databases, as often.</summary>
+    public int HealthLogIntervalSeconds { get; set; } = 30;
     public int SweepIntervalSeconds { get; set; } = 30;
     public StateSettings State { get; set; } = new();
     public SignalSettings Signal { get; set; } = new();

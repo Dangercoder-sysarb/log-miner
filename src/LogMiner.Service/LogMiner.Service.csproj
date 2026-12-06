@@ -10,11 +10,16 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.Hosting" />
     <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" />
+    <PackageReference Include="OpenTelemetry.Extensions.Hosting" />
+    <PackageReference Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" />
     <ProjectReference Include="..\LogMiner.Abstractions\LogMiner.Abstractions.csproj" />
     <ProjectReference Include="..\LogMiner.Core\LogMiner.Core.csproj" />
     <ProjectReference Include="..\LogMiner.SqlServer\LogMiner.SqlServer.csproj" />
     <ProjectReference Include="..\LogMiner.SqlServer.Hosting\LogMiner.SqlServer.Hosting.csproj" />
     <ProjectReference Include="..\LogMiner.Nats\LogMiner.Nats.csproj" />
     <ProjectReference Include="..\LogMiner.Postgres\LogMiner.Postgres.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="LogMiner.IntegrationTests" />
   </ItemGroup>
 </Project>
