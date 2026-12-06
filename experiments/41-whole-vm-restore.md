@@ -7,7 +7,8 @@ and is written to again? Nothing in SQL Server restores anything, so nothing in 
 Steps (`docker` is in WSL; T-SQL with sqlcmd):
 
 1. `41-whole-vm-restore.sql`, part 1: database `lm_vm_probe` (FULL, TDE, CDC on `dbo.t`, jobs dropped), five single-row inserts (phase 0).
-2. `docker stop -t 30 lmlab; docker commit lmlab lmlab-probe:t0; docker start lmlab` - the snapshot (T0). The stop took 28 s.
+2. `docker stop -t 30 lmlab; docker commit lmlab lmlab-probe:t0; docker start lmlab` - the snapshot (T0). The stop took 28 s (its exit code was not
+   looked at; later stops with `-t 60` ended in a kill, exit code 137, so `WholeServerRestoreTests` shuts SQL Server down with `SHUTDOWN` instead).
 3. Part 2: five more single-row inserts, other rows and values (phase 1).
 4. `docker stop -t 60 lmlab; docker rename lmlab lmlab-probe-t1; docker run -d --name lmlab --hostname lmlab -p 127.0.0.1:14333:1433 --memory 6442450944
    --memory-swap 12884901888 --cpus 8 lmlab-probe:t0` - the restore: the same server from the T0 disks (the image keeps the container's environment).
