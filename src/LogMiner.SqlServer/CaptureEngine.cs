@@ -664,16 +664,30 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
     /// <param name="incarnations">Their incarnations now.</param>
     /// <param name="oldestOf">The record a database's log begins with now (log_min_lsn).</param>
     /// <param name="ct">Cancels.</param>
-    private async Task CheckReceiptsAsync(Dictionary<string, Checkpoint> positions, IReadOnlyDictionary<string, string> incarnations, Func<string, Task<Lsn>> oldestOf, CancellationToken ct)
+    /// <returns>Those that cannot be taken over now (name, why): their positions must not be used as they are, and nothing was written for them.</returns>
+    private async Task<Dictionary<string, string>> CheckReceiptsAsync(Dictionary<string, Checkpoint> positions, IReadOnlyDictionary<string, string> incarnations, Func<string, Task<Lsn>> oldestOf, CancellationToken ct)
     {
+        var notNow = new Dictionary<string, string>(StringComparer.Ordinal);
         var receipts = positions.Where(p => p.Value.Receipt is not null && incarnations.GetValueOrDefault(p.Key) == p.Value.Incarnation).ToDictionary(p => p.Key, p => p.Value.Receipt!, StringComparer.Ordinal);
-        if (receipts.Count == 0) return;
+        if (receipts.Count == 0) return notNow;
         var states = await sink.VerifyAsync(receipts, ct);
         var back = new List<Checkpoint>();
         var lastSaved = receipts.Keys.ToDictionary(name => name, name => positions[name].UpdatedAt, StringComparer.Ordinal);
         foreach (var (name, state) in states.Where(s => s.Value is ReceiptState.Lost or ReceiptState.OtherDestination))
         {
             var cp = positions[name];
+            // Where its log begins is read before anything is written for it: a database that cannot be looked at now (single-user, dropped, restored
+            // since it was listed) is left for the next refresh, which writes its gap then, once, and the others are taken over all the same.
+            Lsn oldest = default;
+            if (cp.Rewound() is null)
+            {
+                try { oldest = await oldestOf(name); }
+                catch (Exception ex) when (ex is DatabaseChangedException or SqlException or InvalidOperationException && !ct.IsCancellationRequested)
+                {
+                    notNow[name] = ex.Message;
+                    continue;
+                }
+            }
             if (state == ReceiptState.OtherDestination)
             {
                 var why = $"the destination ({sink.Name}) is not the one this database was published to: what was published before is not there";
@@ -691,7 +705,6 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
             {
                 // what began before the record the log begins with now may be gone (released by somebody else, also behind the position): the gap reaches
                 // up to it, and reading starts there, so that a truncation before the first read is noticed, too
-                var oldest = await oldestOf(name);
                 _log.LogCritical("{Database}: {Sink} does not have what it acknowledged, and there is no safe position yet; publishing everything again that SQL Server still holds, from {Oldest}", name, sink.Name, oldest);
                 if (options.Gaps is not null)
                     await options.Gaps.RecordAsync(new CaptureGap(name, cp.Incarnation, default, oldest, LogContinuity.Unknown, $"the destination ({sink.Name}) lost what it had acknowledged before there was a position to go back to", DateTimeOffset.UtcNow),
@@ -701,7 +714,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
             }
         }
         // the loads first: once the positions are saved nothing says any more that anything was lost
-        var lost = states.Where(s => s.Value == ReceiptState.Lost).Select(s => s.Key).ToList();
+        var lost = states.Where(s => s.Value == ReceiptState.Lost && !notNow.ContainsKey(s.Key)).Select(s => s.Key).ToList();
         if (options.SnapshotRequests is { } requests && lost.Count > 0)
         {
             // what it lost it had got shortly before the last position was saved, or after; how long nothing ran since does not matter
@@ -709,6 +722,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
             await requests.RequestAgainAsync(lost, lost.Min(name => lastSaved[name]) - options.ReleaseInterval * 2 - TimeSpan.FromMinutes(1), ct);
         }
         if (back.Count > 0) await checkpoints.SaveAsync(back, ct);
+        return notNow;
     }
 
     /// <summary>Adds captures for new (e.g. newly created tenant) databases and drops captures of removed ones.
@@ -792,10 +806,17 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
         foreach (var (id, (name, incarnation, _)) in found)
             if (!_captures.ContainsKey(id) && await checkpoints.LoadAsync(name, ct) is { } position) positions[name] = position;
         var refs = found.ToDictionary(f => f.Value.Name, f => new DatabaseRef(f.Key, f.Value.Name, f.Value.Incarnation), StringComparer.Ordinal);
-        await CheckReceiptsAsync(positions, found.Values.ToDictionary(f => f.Name, f => f.Incarnation, StringComparer.Ordinal), async name => await OldestAsync(await openAsync(), refs[name], ct), ct);
+        var notNow = await CheckReceiptsAsync(positions, found.Values.ToDictionary(f => f.Name, f => f.Incarnation, StringComparer.Ordinal), async name => await OldestAsync(await openAsync(), refs[name], ct), ct);
         foreach (var (id, (name, incarnation, published)) in found)
         {
             if (_captures.ContainsKey(id)) continue;
+            if (notNow.TryGetValue(name, out var cannot))
+            {
+                // its destination does not have what its position names, and where to go on from could not be read: not from that position, ever
+                if (_notOpened.TryAdd(name, cannot)) _log.LogError("{Database}: cannot be opened ({Why}), so it is NOT captured yet; trying again (SQL Server keeps its log meanwhile)", name, cannot);
+                _notOpened[name] = cannot;
+                continue;
+            }
             var database = new DatabaseRef(id, name, incarnation);
             var cp = positions.GetValueOrDefault(name);
             StartPosition start;
