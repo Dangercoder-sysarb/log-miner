@@ -169,6 +169,24 @@ public class CapturePipelineProperties
         Assert.Equal(1, m.WentBack);
     }
 
+    /// <summary>
+    /// A copy of the disks while three changes are stored but not acknowledged; three more stored with a resend of the first three (the acknowledgement lost
+    /// again), and a resend that stopped after the first three: the destination stored an older change last (it keeps what it already holds). The server
+    /// back from the copy, the positions not; one write before the miner starts, at the position of the first change the restore took. Found with the
+    /// model's random rules (core3: ReproduceFailure "AXiclU5BCgAhCHRqD4vLvqDP9J3+/4EiLVAKSsHRcZQp1ILRShJ4BTIAXTygnpNgHfeKbzRRgCxYcfTX+3fB/MHpmXURli4Y1wQ88TsrQ6bCCp3ZAuw="):
+    /// the destination's last stored change was in the restored log, so nothing was compared beyond it, and the write was never delivered (its id was the
+    /// lost change's).
+    /// </summary>
+    [Fact]
+    public void An_older_change_stored_last_does_not_hide_newer_ones_from_the_comparison()
+    {
+        using var m = new RestoreMachine(40, 8);
+        m.RestoredWhileAnOlderResendWasStoredLast();
+        m.Settle();
+        m.No_message_id_stands_for_two_changes(null!);
+        Assert.Equal(1, m.WentBack);
+    }
+
     /// <summary>The restore model reaches what it is about: each way of going back, each way of noticing it, and restarts that notice nothing.</summary>
     [Fact]
     public void Restore_model_reaches_the_interesting_scenarios()
@@ -2311,6 +2329,34 @@ public class CapturePipelineProperties
         /// <summary>Three changes, a copy of the disks; activity on tables that are not captured, read; the bookmark released, saved: the restart position is
         /// beyond the copy, the last acknowledged commit before it. The server back from the copy, the positions not; the applications write captured changes
         /// past the restart position before the miner starts.</summary>
+        /// <summary>A copy of the disks while changes are stored but not acknowledged; newer changes stored, then a resend that stops before them; the
+        /// server back from the copy, the positions not; one write before the miner starts.</summary>
+        public void RestoredWhileAnOlderResendWasStoredLast()
+        {
+            Publish(1);
+            _remote.Script([SinkOutcome.FailAfterStore]);
+            for (var i = 0; i < 3; i++) _db.CommitNewInsert();
+            Sends(1);
+            var copy = _db.Snapshot();
+            for (var i = 0; i < 3; i++) _db.CommitNewInsert();
+            _remote.Script([SinkOutcome.FailAfterStore, SinkOutcome.FailHalfStored, .. Enumerable.Repeat(SinkOutcome.Throw, 200)]);
+            Sends(2);
+            var changes = _remote.Stored.Where(s => s.Kind == SinkMessageKind.Change && s.Position is not null).ToList();
+            Assert.True(changes[^1].Position < changes.Max(c => c.Position), "the premise: the destination stored an older change last");
+            _db.Restore(copy);
+            _restores++;
+            _db.CommitNewInsert();
+            Restart();
+        }
+
+        /// <summary>Pumps until <paramref name="n"/> more batches were handed over and the destination did with them what it was told.</summary>
+        private void Sends(int n)
+        {
+            var until = _remote.Sends + n;
+            for (var i = 0; i < 5000 && (_remote.Sends < until || _remote.Pending > 0); i++) { PumpOnce(); Thread.Sleep(1); }
+            Assert.True(_remote.Sends >= until && _remote.Pending == 0, $"the premise: {n} batch(es) handed over and done ({_remote.Sends}, {_remote.Pending} pending)");
+        }
+
         public void RestoredWithAReleasedBookmarkAndTheRestartPositionBeyondTheCopy(int writes)
         {
             Publish(3);

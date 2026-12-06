@@ -85,8 +85,8 @@ public sealed class FaultySink : ISink
             }));
     }
 
-    /// <summary>What it holds of each stream, in the order it stored them: the newest change of the stream's identity (never a heartbeat, never a row or
-    /// marker of a load: they have no position), with its receipt, and the newest message of another identity of the database if it came after every
+    /// <summary>What it holds of each stream: the newest change of the stream's identity it holds (the highest position; never a heartbeat, never a row or
+    /// marker of a load: they have no position), with its receipt, and the newest message of another identity of the database if it was stored after every
     /// message of this one.</summary>
     public ValueTask<IReadOnlyDictionary<string, StreamHolding>> NewestChangesAsync(IReadOnlyDictionary<string, StreamQuery> streams, CancellationToken ct)
     {
@@ -95,7 +95,12 @@ public sealed class FaultySink : ISink
             {
                 bool Of(SinkMessage m) => m.Kind == SinkMessageKind.Change && m.Database == s.Key;
                 bool Own(SinkMessage m) => m.MessageId.StartsWith(s.Value.IdPrefix, StringComparison.Ordinal);
-                var newest = _stored.FindLastIndex(m => Of(m) && Own(m) && m.Position is not null);
+                // the newest change it holds: the highest position (where it was stored first). A destination that drops what it already holds (JetStream
+                // inside its duplicate window, Postgres) stores it last. Not modelled: one whose last message is an older change stored again, after newer
+                // ones (JetStream after its duplicate window): design.md, "Not covered".
+                var newest = -1;
+                for (var i = 0; i < _stored.Count; i++)
+                    if (Of(_stored[i]) && Own(_stored[i]) && _stored[i].Position is { } p && (newest < 0 || p > _stored[newest].Position!.Value)) newest = i;
                 var own = _stored.FindLastIndex(m => Of(m) && Own(m));
                 var later = own < 0 ? -1 : _stored.FindLastIndex(m => Of(m) && !Own(m));
                 return new StreamHolding(newest < 0 ? null : Held(newest), later > own ? Held(later) : null);
