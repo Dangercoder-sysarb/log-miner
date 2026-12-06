@@ -151,6 +151,10 @@ public sealed class WholeServerRestoreTests(ITestOutputHelper output)
             Assert.True(diffs.Count == 0 || gaps.Count > 0, $"changes went missing without a recorded gap:\n{notes}");
             Assert.True(diffs.Count == 0, $"the consumer's copy is not the table, also after the load a gap requested:\n{notes}");
             Assert.True(reused.Count == 0, $"ids or positions were published for two different changes:\n{notes}");
+            // the control: a restart is never taken for a restore (no gap of one, the same identity); a restore is noticed (a gap, a new identity)
+            var noticed = gaps.Count(g => g.Contains("put back to an earlier state", StringComparison.Ordinal));
+            Assert.True(rollBack ? noticed == 1 && consumer.Incarnations.Count == 2 : noticed == 0 && consumer.Incarnations.Count == 1,
+                $"{noticed} gap(s) of a restore and {consumer.Incarnations.Count} incarnation(s) in the stream after a {(rollBack ? "restore" : "restart")}:\n{notes}");
         }
         finally
         {

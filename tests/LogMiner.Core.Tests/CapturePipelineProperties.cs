@@ -1226,19 +1226,18 @@ public class CapturePipelineProperties
         public void DestinationRestoredFromAnOlderBackup(TestCase tc)
         {
             if (!_delayed || _remote.Stored.Count == 0) return;
+            // time passes first: the destination syncs, and two looks move the safe position on to what was acknowledged (and release what is behind it)
+            for (var look = 0; look < 2; look++) { _remote.Sync(); _now += Interval; Flush(); }
             if (tc.Draw(Generators.Booleans(), "log backup first")) { _db.UntrackedTransaction(); _db.Truncate(); }
             var safe = _store.Last?.Safe?.CommitLsn;
             var before = FirstDeliveries();
-            // the backup is of a moment before: it holds a prefix of what was stored, often one from before the safe position (whose log may be released)
+            // the backup is of a moment before: it holds a prefix of what was stored; with a safe position, one from before the first change beyond it (so
+            // that the newest change it holds is not newer than the safe position, whose log may be released and truncated)
             var stored = _remote.Stored;
             var upTo = stored.Count - 1;
-            if (safe is { } older && tc.Draw(Generators.Booleans(), "older than the safe position"))
-            {
-                var last = -1;
+            if (safe is { IsZero: false } older)
                 for (var i = 0; i < stored.Count; i++)
-                    if (stored[i].Position is { } p && SqlServerPosition.TryRead(p, out var commit, out _) && commit <= older) last = i;
-                upTo = Math.Min(upTo, last + 1);
-            }
+                    if (stored[i].Position is { } p && SqlServerPosition.TryRead(p, out var commit, out _) && commit > older) { upTo = Math.Min(upTo, i); break; }
             if (_remote.LoseBeyondSync(stored.Count - tc.Draw(Generators.Integers().Min(0).Max(upTo), "kept by the backup")) == 0) return;
             _powerFailures++;
             if (safe is { } s && before.Any(d => d.Commit <= s && !FirstDeliveries().Any(x => x.Commit == d.Commit && x.Seq == d.Seq))) Cover("destination-lost-before-safe");
