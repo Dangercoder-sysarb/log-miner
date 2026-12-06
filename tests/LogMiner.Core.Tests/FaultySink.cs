@@ -60,6 +60,14 @@ public sealed class FaultySink : ISink
     public SinkHealth Health => new(Name, true);
     public int Sends { get; private set; }
 
+    private volatile bool _paused;
+    /// <summary>The destination is down: nothing handed over is stored or answered until it is up again.</summary>
+    public bool Paused
+    {
+        get => _paused;
+        set { _paused = value; lock (_gate) Monitor.PulseAll(_gate); }
+    }
+
     public IReadOnlyList<SinkMessage> Stored { get { lock (_gate) return [.. _stored]; } }
     public int Pending { get { lock (_gate) return _pending.Count; } }
 
@@ -173,7 +181,7 @@ public sealed class FaultySink : ISink
         {
             lock (_gate)
             {
-                while (_pending.Count == 0 && deferred.Count == 0 && !_stop) Monitor.Wait(_gate, 50);
+                while ((_paused || (_pending.Count == 0 && deferred.Count == 0)) && !_stop) Monitor.Wait(_gate, 50);
             }
             if (_stop) return;
             if (rng.Next(3) == 0) Thread.Sleep(1); // let the producer hand over more: overlapping in-flight batches

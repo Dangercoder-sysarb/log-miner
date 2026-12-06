@@ -321,7 +321,9 @@ That is progress, not completeness: what is inside a recorded gap is not publish
 * **Not through a spool.** A spool forwards strictly in order, so a heartbeat the destination refuses would hold up every database behind it. With
   `AckOn=Delivered` heartbeats go to the destination directly: what came before them was acknowledged because the destination has it. With
   `AckOn=Spooled` an acknowledgement only means "on this disk", the claim would be false at the destination, and heartbeats are off (a warning at start;
-  the spool refuses them).
+  the spool refuses them). A spool that a run with `AckOn=Spooled` left records in keeps them when it is started with `AckOn=Delivered`, and delivers
+  them; their streams moved on behind them, so it refuses heartbeats until they are delivered (found by a review: a heartbeat overtook them; *tested*:
+  `HeartbeatTests`, and the model, which changes `AckOn` at restarts).
 * **JetStream** keeps the newest of each database: heartbeats carry `Nats-Rollup: sub` when the stream allows roll-ups (read at every connect; a
   stream logminer creates allows them), on a subject that can never be a table's (it has another number of parts, or the service does not start: a
   roll-up purges the rest of its subject). A subject the stream does not capture, a roll-up it rejects, or no answer by the deadline (a subject the

@@ -144,6 +144,61 @@ public class HeartbeatTests
         finally { try { Directory.Delete(dir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
     }
 
+    /// <summary>A destination that is down for changes until it is opened, and answers heartbeats at once.</summary>
+    private sealed class HeldDestination : ISink
+    {
+        private readonly Lock _gate = new();
+        private readonly List<string> _arrived = [];
+        private readonly TaskCompletionSource _open = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public void Open() => _open.TrySetResult();
+        public List<string> Arrived { get { lock (_gate) return [.. _arrived]; } }
+        public string Name => "held";
+        public SinkHealth Health => new(Name, true);
+        public Task StartAsync(CancellationToken ct) => Task.CompletedTask;
+        public ValueTask<Task> SendAsync(IReadOnlyList<SinkMessage> messages, CancellationToken ct)
+        {
+            if (messages.Any(m => m.Kind == SinkMessageKind.Heartbeat)) { Add(messages); return ValueTask.FromResult(Task.CompletedTask); }
+            return ValueTask.FromResult(DeliverAsync(messages));
+        }
+        private async Task DeliverAsync(IReadOnlyList<SinkMessage> messages) { await _open.Task; Add(messages); }
+        private void Add(IReadOnlyList<SinkMessage> messages) { lock (_gate) _arrived.AddRange(messages.Select(m => m.MessageId)); }
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    /// <summary>
+    /// AckOn changed from Spooled to Delivered while the spool still holds records it acknowledged because they were on its disk (their sources moved on
+    /// behind them): until those are delivered it takes no heartbeat, which would reach the destination ahead of them. Found by a review: it went to the
+    /// destination at once.
+    /// </summary>
+    [Fact]
+    public async Task After_spooled_acknowledgements_a_heartbeat_waits_for_what_they_left()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "lm-hb-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var down = new HeldDestination();
+            await using (var spool = await SpoolAsync(down, SpoolAck.Spooled, dir))
+                await SendAsync(spool, Change(1), Change(2), Change(3)); // acknowledged: on this disk
+            Assert.Empty(down.Arrived);
+            var slow = new HeldDestination();
+            await using (var spool = await SpoolAsync(slow, SpoolAck.Delivered, dir))
+            {
+                var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => SendAsync(spool, Beat("db")));
+                Assert.Contains("still holds 3 record(s)", refused.Message, StringComparison.Ordinal);
+                Assert.Empty(slow.Arrived);
+                slow.Open();
+                for (var i = 0; i < 500 && spool.DeliveredSeq < 3; i++) await Task.Delay(10);
+                await SendAsync(spool, Beat("db"));
+                Assert.Equal(["m1", "m2", "m3", Beat("db").MessageId], slow.Arrived);
+            }
+            // started again, still with Delivered: nothing of that run is left, so heartbeats pass at once
+            var next = new MemorySink();
+            await using (var spool = await SpoolAsync(next, SpoolAck.Delivered, dir)) await SendAsync(spool, Beat("db"));
+            Assert.Equal([Beat("db").MessageId], next.Snapshot().Select(m => m.MessageId));
+        }
+        finally { try { Directory.Delete(dir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+    }
+
     /// <summary>AckOn=Spooled: an acknowledgement means "on this disk", so a heartbeat would claim more than the destination has. The spool refuses it.</summary>
     [Fact]
     public async Task With_spooled_acknowledgements_a_heartbeat_is_refused()

@@ -40,7 +40,8 @@ public class CapturePipelineProperties
     public void Model_test_reaches_the_interesting_scenarios()
     {
         Coverage.Clear();
-        Property.Test(tc => Every_committed_change_is_delivered_once_in_commit_order(tc), new Settings { TestCases = 160 });
+        // a case takes about 1.5 s; on a busy machine the first ones may take longer than Hegel's check of how fast inputs come allows (30 s for a few)
+        Property.Test(tc => Every_committed_change_is_delivered_once_in_commit_order(tc), new Settings { TestCases = 160, SuppressHealthCheck = HealthCheck.TooSlow });
         string[] required =
         [
             "pump", "settle-with-5+-events", "crash", "crash-with-checkpoint", "crash-with-open-txn", "remote-fails(spool)", "remote-fails(direct)",
@@ -50,8 +51,10 @@ public class CapturePipelineProperties
             "checkpoint-while-preparing", "fault-while-preparing", "crash-while-preparing", "nothing-left-of-it", "power-failure-with-loss", "rewound-to-safe",
             "settled-in-block", "refused-in-block", "load-arrived-whole",
             "heartbeat", "heartbeat(spool)", "heartbeats-fail", "heartbeat-failed, stream on", "latest-silent-catch-up", "pump-while-a-heartbeat-is-unanswered",
+            "spool-spooled-to-delivered", "spool-delivered-to-spooled",
         ];
         var report = string.Join(" | ", Coverage.OrderBy(k => k.Key).Select(k => $"{k.Key}={k.Value}"));
+        File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "model-coverage.txt"), report.Replace(" | ", "\n", StringComparison.Ordinal));
         var missing = required.Where(r => !Coverage.ContainsKey(r)).ToList();
         Assert.True(missing.Count == 0, $"never reached: {string.Join(", ", missing)}; coverage: {report}");
     }
@@ -68,11 +71,24 @@ public class CapturePipelineProperties
         // 0: no heartbeats, 1: at every pump that may send one, 2: once per interval of the model's clock
         var heartbeats = tc.Draw(Generators.Integers().Min(0).Max(2), "heartbeats");
         var delivered = useSpool && tc.Draw(Generators.Booleans(), "spoolAcknowledgesDelivered");
+        // the spool's AckOn changed at restarts, with what it holds
+        var switchSpool = useSpool && tc.Draw(Generators.Booleans(), "spoolModeChanges");
         // a "Latest" start that does not know where the log ends catches up silently first
         var unknownEnd = preexisting > 0 && tc.Draw(Generators.Booleans(), "latestWithoutTheEndOfTheLog");
-        using var m = new PipelineMachine(useSpool, preexisting, finalFailures, maxRows, maxBatch, delayed: tc.Draw(Generators.Booleans(), "delayedRelease"), heartbeats, delivered, unknownEnd);
+        using var m = new PipelineMachine(useSpool, preexisting, finalFailures, maxRows, maxBatch, delayed: tc.Draw(Generators.Booleans(), "delayedRelease"), heartbeats, delivered, unknownEnd, switchSpool);
         Stateful.Run(m, tc, new StatefulOptions { StepCount = 60 });
         m.Settle();
+    }
+
+    /// <summary>Found by a review: AckOn changed from Spooled to Delivered while the spool still held changes it had acknowledged because they were on its
+    /// disk. The stream had moved on behind them, caught up at once, and its heartbeat went to the destination ahead of them.</summary>
+    [Fact]
+    public void A_heartbeat_waits_for_what_a_spool_that_acknowledged_on_its_disk_still_holds()
+    {
+        using var m = new PipelineMachine(useSpool: true, preexistingRows: 0, heartbeats: 1, spoolDelivered: false, switchSpool: true);
+        m.SwitchToDeliveredWithABacklog();
+        m.Settle();
+        m.Heartbeats_say_the_truth(null!);
     }
 
     [Fact]
@@ -946,8 +962,9 @@ public class CapturePipelineProperties
         private DateTimeOffset _now = DateTimeOffset.UnixEpoch + TimeSpan.FromDays(1);
 
         public PipelineMachine(bool useSpool, int preexistingRows, int finalFailures = 0, int maxRows = 7, int maxBatch = 3, bool delayed = false, int heartbeats = 0,
-                               bool spoolDelivered = false, bool latestUnknownEnd = false)
+                               bool spoolDelivered = false, bool latestUnknownEnd = false, bool switchSpool = false)
         {
+            _switchSpool = switchSpool && useSpool;
             _delayed = delayed && !useSpool;
             _heartbeats = heartbeats;
             var (interval, clock) = heartbeats switch { 1 => (TimeSpan.FromTicks(1), TimeProvider.System), 2 => (Interval, (TimeProvider)new ModelClock(this)), _ => (TimeSpan.Zero, TimeProvider.System) };
@@ -1004,8 +1021,47 @@ public class CapturePipelineProperties
             return capture;
         }
 
-        private readonly bool _spoolDelivered, _latestUnknownEnd;
+        private readonly bool _latestUnknownEnd, _switchSpool;
+        private bool _spoolDelivered; // changed at restarts, with _switchSpool
         private readonly int _heartbeats;
+
+        /// <summary>The spool's AckOn is changed at a restart (a clean one, or a crash), with whatever it holds. Records a run with AckOn=Spooled acknowledged
+        /// because they were on its disk stay and are delivered; until they are, no heartbeat may say that the destination has them.</summary>
+        [Rule]
+        public void SpoolModeChanges(TestCase tc)
+        {
+            if (!_switchSpool) return;
+            Cover(_spoolDelivered ? "spool-delivered-to-spooled" : "spool-spooled-to-delivered");
+            if (tc.Draw(Generators.Booleans(), "crashed")) Sync(() => _spool!.SimulateCrashAsync());
+            else Sync(async () => await _spool!.DisposeAsync());
+            _spoolDelivered = !_spoolDelivered;
+            OpenSpool();
+            _remote.NewProducer();
+            _capture = NewCapture();
+        }
+
+        /// <summary>AckOn=Spooled while the destination is down: changes are acknowledged from the spool's disk, and the position moves past them. AckOn is
+        /// changed to Delivered at a restart, with them still in the spool: the stream catches up at once, and a heartbeat must wait until they are delivered.</summary>
+        public void SwitchToDeliveredWithABacklog()
+        {
+            _remote.Paused = true;
+            for (var i = 0; i < 3; i++) _db.CommitNewInsert();
+            for (var i = 0; i < 20 && PumpOnce(); i++) { }
+            Flush();
+            Assert.Equal(_db.LastReplicatedCommit, _capture.AcknowledgedCommit); // on the spool's disk only
+            Sync(async () => await _spool!.DisposeAsync());
+            _spoolDelivered = true;
+            OpenSpool();
+            _remote.NewProducer();
+            _capture = NewCapture();
+            for (var i = 0; i < 3; i++) { PumpOnce(); Flush(); }
+            Assert.True(_capture.HeartbeatsSent == 0 && _capture.HeartbeatError?.Contains("still holds", StringComparison.Ordinal) == true, $"{_capture.HeartbeatsSent} sent, {_capture.HeartbeatError}");
+            _remote.Paused = false;
+            var sw = Stopwatch.StartNew();
+            while (_spool!.DeliveredSeq < _spool.LastSeq && sw.Elapsed < TimeSpan.FromSeconds(10)) Thread.Sleep(5);
+            for (var i = 0; i < 200 && _capture.HeartbeatsSent == 0; i++) { PumpOnce(); Thread.Sleep(5); }
+            Assert.True(_capture.HeartbeatsSent > 0, "no heartbeat once the spool had delivered what it held");
+        }
 
         /// <summary>The model's time: what the release interval is waited for with, and (heartbeats once per interval) when one is due.</summary>
         private sealed class ModelClock(PipelineMachine m) : TimeProvider

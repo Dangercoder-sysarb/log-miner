@@ -301,7 +301,7 @@ Nats-Rollup: sub
   `heartbeat.action.query`) runs a statement in every captured database once per interval: an update of a CDC-enabled table then publishes a change, on
   that table's subject.
 - With a spool that acknowledges what is on its own disk (`Sink:Spool:AckOn=Spooled`) there are no heartbeats: their claim would not be true at the
-  destination.
+  destination. Nor after a switch to `AckOn=Delivered`, until what the spool still holds of the run with `AckOn=Spooled` is delivered.
 
 ## Writing a consumer
 

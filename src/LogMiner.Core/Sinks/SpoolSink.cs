@@ -92,6 +92,9 @@ public sealed class SpoolSink : ISink
     private long _nextSeq = 1;
     private long _queuedBytes, _diskBytes;
     private long _writtenSeq, _durableSeq, _deliveredSeq, _persistedCursor;
+    /// <summary>With <see cref="SpoolAck.Delivered"/> over a directory a run with <see cref="SpoolAck.Spooled"/> left (the marker): the last record that was
+    /// in it. Those may have been acknowledged because they were on this disk, so until they are delivered a heartbeat would claim too much.</summary>
+    private long _spooledThrough;
     private long _oldestPendingAppendedMs;
     private volatile Exception? _fatal;
     private string? _lastError;
@@ -139,7 +142,9 @@ public sealed class SpoolSink : ISink
         var marker = System.IO.Path.Combine(_o.Directory, SpooledMarker);
         if (_o.AckOn == SpoolAck.Spooled) { if (!File.Exists(marker)) File.WriteAllText(marker, ""); }
         else if (!File.Exists(marker)) DiscardUnacknowledged();
+        var spooledBefore = _o.AckOn == SpoolAck.Delivered && File.Exists(marker);
         Recover();
+        if (spooledBefore) _spooledThrough = _nextSeq - 1;
         if (_o.AckOn == SpoolAck.Delivered && _deliveredSeq >= _nextSeq - 1) File.Delete(marker);
         await _inner.StartAsync(ct);
         _cts = new CancellationTokenSource();
@@ -322,13 +327,16 @@ public sealed class SpoolSink : ISink
     /// Heartbeats do not go through the spool: it forwards strictly in order, so one that the destination refuses would hold up every database behind
     /// it. With <see cref="SpoolAck.Delivered"/> what was sent before one was acknowledged because the destination has it, so it goes to the destination
     /// directly, behind it. With <see cref="SpoolAck.Spooled"/> an acknowledgement only means that it is on this disk, and a heartbeat would claim that
-    /// the destination has what it may not have yet: refused.
+    /// the destination has what it may not have yet: refused. So also with <see cref="SpoolAck.Delivered"/> while records that a run with
+    /// <see cref="SpoolAck.Spooled"/> left are not delivered yet: their sources moved on behind them, and a heartbeat would reach the destination before them.
     /// </summary>
     private ValueTask<Task> HeartbeatAsync(IReadOnlyList<SinkMessage> messages, CancellationToken ct)
     {
         if (messages.Any(m => m.Kind != SinkMessageKind.Heartbeat)) throw new ArgumentException("a heartbeat goes alone, not in a call with changes", nameof(messages));
         if (_o.AckOn == SpoolAck.Spooled)
             throw new InvalidOperationException("the spool acknowledges what is on its own disk (AckOn=Spooled), so it takes no heartbeat: it would claim more than the destination has");
+        if (_spooledThrough - DeliveredSeq is > 0 and var left)
+            throw new InvalidOperationException($"the spool still holds {left} record(s) that a run with AckOn=Spooled acknowledged because they were on its own disk: until they are delivered it takes no heartbeat, which would claim more than the destination has");
         return _inner.SendAsync(messages, ct);
     }
 
