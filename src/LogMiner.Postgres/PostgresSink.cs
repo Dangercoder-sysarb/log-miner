@@ -29,6 +29,9 @@ namespace LogMiner.Postgres;
 /// <para><b>Durable acknowledgements.</b> With <c>synchronous_commit</c> or <c>fsync</c> off, Postgres acknowledges commits it may lose in a crash: refused
 /// at the start and in every transaction (role and database defaults apply per session), unless allowed.</para>
 /// <para><b>Heartbeats</b> are upserted in <c>heartbeats</c>, the newest per stream; they are never a receipt and never a row of <c>events</c>.</para>
+/// <para><b>The newest change of each stream</b> (database and incarnation) is kept in <c>streams</c>, in the same transaction as its row, with its payload:
+/// what the miner compares with its source at the start (<see cref="NewestChangesAsync"/>). A consumer's retention does not touch it; a restore takes it back
+/// with the rows.</para>
 /// </summary>
 public sealed class PostgresSink : ISink
 {
@@ -78,7 +81,7 @@ public sealed class PostgresSink : ISink
     private readonly SemaphoreSlim _slots;
     private readonly CancellationTokenSource _stop = new();
     private readonly Lock _gate = new();
-    private readonly string _events, _receipts, _heartbeats, _destination;
+    private readonly string _events, _receipts, _heartbeats, _destination, _streams;
     /// <summary>The newest message acknowledged of each stream by this sink: its receipts.</summary>
     private readonly ConcurrentDictionary<string, Ack> _acked = new(StringComparer.Ordinal);
     /// <summary>What the destination must still have of each stream: what this sink had acknowledged, and receipts of earlier runs it holds.</summary>
@@ -99,7 +102,7 @@ public sealed class PostgresSink : ISink
         _source = NpgsqlDataSource.Create(options.ConnectionString);
         _slots = new SemaphoreSlim(options.MaxConnections, options.MaxConnections);
         var s = Quote(options.Schema);
-        (_events, _receipts, _heartbeats, _destination) = ($"{s}.events", $"{s}.receipts", $"{s}.heartbeats", $"{s}.destination");
+        (_events, _receipts, _heartbeats, _destination, _streams) = ($"{s}.events", $"{s}.receipts", $"{s}.heartbeats", $"{s}.destination", $"{s}.streams");
     }
 
     public string Name => $"postgres({_options.Schema})";
@@ -181,6 +184,13 @@ public sealed class PostgresSink : ISink
                 $"CREATE UNIQUE INDEX IF NOT EXISTS destination_one_row ON {_destination} ((true))",
                 $"CREATE TABLE IF NOT EXISTS {_receipts} (database text PRIMARY KEY, seq bigint NOT NULL, message_id text NOT NULL, stored_at timestamptz NOT NULL DEFAULT now())",
                 $"CREATE TABLE IF NOT EXISTS {_heartbeats} (database text PRIMARY KEY, message_id text NOT NULL, destination text NOT NULL, payload bytea NOT NULL, stored_at timestamptz NOT NULL DEFAULT now())",
+                $"""
+                CREATE TABLE IF NOT EXISTS {_streams} (
+                    stream text PRIMARY KEY, database text NOT NULL, seq bigint NOT NULL, message_id text NOT NULL, position bytea NOT NULL, headers jsonb, payload bytea NOT NULL,
+                    stored_at timestamptz NOT NULL DEFAULT now())
+                """,
+                // the newest stream of a database: another identity's change stored after this one's
+                $"CREATE INDEX IF NOT EXISTS streams_database_seq ON {_streams} (database, seq)",
             }) batch.BatchCommands.Add(new NpgsqlBatchCommand(ddl));
             await batch.ExecuteNonQueryAsync(ct);
         }
@@ -198,6 +208,8 @@ public sealed class PostgresSink : ISink
             ["destination"] = [("id", "uuid"), ("created", "timestamp with time zone")],
             ["receipts"] = [("database", "text"), ("seq", "bigint"), ("message_id", "text"), ("stored_at", "timestamp with time zone")],
             ["heartbeats"] = [("database", "text"), ("message_id", "text"), ("destination", "text"), ("payload", "bytea"), ("stored_at", "timestamp with time zone")],
+            ["streams"] = [("stream", "text"), ("database", "text"), ("seq", "bigint"), ("message_id", "text"), ("position", "bytea"), ("headers", "jsonb"), ("payload", "bytea"),
+                           ("stored_at", "timestamp with time zone")],
         };
         var have = new HashSet<(string, string, string)>();
         await using (var cmd = new NpgsqlCommand("""
@@ -223,7 +235,7 @@ public sealed class PostgresSink : ISink
             """, conn) { Parameters = { new() { Value = _options.Schema } } })
         await using (var r = await cmd.ExecuteReaderAsync(ct))
             while (await r.ReadAsync(ct)) unique.Add((r.GetString(0), r.GetString(1)));
-        foreach (var (table, column) in new[] { ("events", "message_id"), ("receipts", "database"), ("heartbeats", "database") })
+        foreach (var (table, column) in new[] { ("events", "message_id"), ("receipts", "database"), ("heartbeats", "database"), ("streams", "stream") })
             if (!unique.Contains((table, column)))
                 throw new InvalidOperationException($"{Quote(_options.Schema)}.{table} has no unique index on ({column}) alone, which {(table == "events" ? "de-duplication" : "the upsert")} relies on (a partitioned events table cannot have one)");
         await using (var cmd = new NpgsqlCommand($"""
@@ -412,11 +424,17 @@ public sealed class PostgresSink : ISink
             INSERT INTO {_events} (message_id, stream, database, position, destination, key, content_type, headers, payload)
             SELECT message_id, stream, database, position, destination, key, content_type, headers, payload FROM m ORDER BY ord
             ON CONFLICT (message_id) DO NOTHING
-            RETURNING seq, message_id, database),
+            RETURNING seq, message_id, database, stream, position, headers, payload),
         up AS (
             INSERT INTO {_receipts} AS r (database, seq, message_id)
             SELECT DISTINCT ON (database) database, seq, message_id FROM ins WHERE database IS NOT NULL ORDER BY database, seq DESC
-            ON CONFLICT (database) DO UPDATE SET seq = excluded.seq, message_id = excluded.message_id, stored_at = now() WHERE r.seq < excluded.seq)
+            ON CONFLICT (database) DO UPDATE SET seq = excluded.seq, message_id = excluded.message_id, stored_at = now() WHERE r.seq < excluded.seq),
+        st AS (
+            INSERT INTO {_streams} AS t (stream, database, seq, message_id, position, headers, payload)
+            SELECT DISTINCT ON (stream) stream, database, seq, message_id, position, headers, payload FROM ins
+            WHERE stream IS NOT NULL AND database IS NOT NULL AND position IS NOT NULL ORDER BY stream, seq DESC
+            ON CONFLICT (stream) DO UPDATE SET database = excluded.database, seq = excluded.seq, message_id = excluded.message_id, position = excluded.position,
+                headers = excluded.headers, payload = excluded.payload, stored_at = now() WHERE t.seq < excluded.seq)
         SELECT seq, message_id FROM ins
         """)
     {
@@ -563,18 +581,19 @@ public sealed class PostgresSink : ISink
     }
 
     /// <summary>
-    /// The newest change of each stream the destination holds (<see cref="ISink.NewestChangesAsync"/>): the newest row of its database that has a position
-    /// (rows of loads have none, heartbeats are in a table of their own), at or before its receipt, which is the newest row of the database that was ever
-    /// committed (so usually the receipt's row itself). No receipt: it holds nothing of the stream. A receipt without such a row: a consumer's retention
-    /// deleted it, which says nothing about what was acknowledged, so it cannot tell. The destinations are not needed: rows say which database they are of.
+    /// What the destination holds of each stream (<see cref="ISink.NewestChangesAsync"/>), from <c>streams</c>: its newest change (the row kept with its
+    /// payload when it was stored; a consumer's retention does not touch it), and the newest change of another identity of the database stored after it (a
+    /// later seq). No row of the stream: the destination holds nothing of it when it holds nothing of the database (no receipt); otherwise it cannot tell
+    /// (the database's messages are rows of loads only, or were stored before there was <c>streams</c>). The destinations are not needed: rows say which
+    /// database and stream they are of. Two primary key lookups per stream, in one batch for all.
     /// </summary>
-    public async ValueTask<IReadOnlyDictionary<string, HeldChange?>> NewestChangesAsync(IReadOnlyDictionary<string, string> streams, CancellationToken ct)
+    public async ValueTask<IReadOnlyDictionary<string, StreamHolding>> NewestChangesAsync(IReadOnlyDictionary<string, StreamQuery> streams, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(streams);
         if (_id is not { } current) throw new InvalidOperationException("sink not started");
-        var byText = streams.Keys.GroupBy(d => Text(d)!, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
-        var answers = new Dictionary<string, HeldChange?>(StringComparer.Ordinal);
-        if (byText.Count == 0) return answers;
+        var answers = new Dictionary<string, StreamHolding>(StringComparer.Ordinal);
+        if (streams.Count == 0) return answers;
+        var asked = streams.Select(s => (Database: s.Key, Text: Text(s.Key)!, Stream: Text(s.Value.Stream)!)).ToList();
         await using var conn = await _source.OpenConnectionAsync(ct);
         await using var batch = new NpgsqlBatch(conn)
         {
@@ -582,12 +601,13 @@ public sealed class PostgresSink : ISink
             {
                 new NpgsqlBatchCommand($"SELECT (SELECT id FROM {_destination})"),
                 new NpgsqlBatchCommand($"""
-                    SELECT a.database, r.seq IS NOT NULL, e.message_id, e.position, e.headers::text, e.payload, e.seq
-                    FROM unnest($1::text[]) AS a(database)
+                    SELECT a.ord, r.seq IS NOT NULL, s.message_id, s.position, s.headers::text, s.payload, s.seq, o.message_id, o.position, o.headers::text, o.payload, o.seq
+                    FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS a(database, stream, ord)
                     LEFT JOIN {_receipts} r ON r.database = a.database
-                    LEFT JOIN LATERAL (SELECT message_id, position, headers, payload, seq FROM {_events} x
-                                       WHERE x.seq <= r.seq AND x.database = a.database AND x.position IS NOT NULL ORDER BY x.seq DESC LIMIT 1) e ON true
-                    """) { Parameters = { Array(byText.Keys.ToArray(), NpgsqlDbType.Text) } },
+                    LEFT JOIN {_streams} s ON s.stream = a.stream
+                    LEFT JOIN LATERAL (SELECT message_id, position, headers, payload, seq FROM {_streams} x
+                                       WHERE x.database = a.database AND x.stream <> a.stream ORDER BY x.seq DESC LIMIT 1) o ON true
+                    """) { Parameters = { Array(asked.Select(a => a.Text).ToList(), NpgsqlDbType.Text), Array(asked.Select(a => a.Stream).ToList(), NpgsqlDbType.Text) } },
             },
         };
         await using var r = await batch.ExecuteReaderAsync(ct);
@@ -597,22 +617,30 @@ public sealed class PostgresSink : ISink
         await r.NextResultAsync(ct);
         while (await r.ReadAsync(ct))
         {
-            HeldChange? held;
-            if (!r.GetBoolean(1)) held = null;
-            else if (r.IsDBNull(2)) continue; // deleted by a consumer: it cannot tell
-            else
+            var database = asked[(int)r.GetInt64(0) - 1].Database;
+            if (r.IsDBNull(2))
             {
-                var headers = new List<KeyValuePair<string, string>>();
-                if (!r.IsDBNull(4))
-                    using (var doc = JsonDocument.Parse(r.GetString(4)))
-                        foreach (var p in doc.RootElement.EnumerateObject()) headers.Add(new(p.Name, p.Value.ValueKind == JsonValueKind.String ? p.Value.GetString()! : p.Value.GetRawText()));
-                // with the receipt ReceiptOf would give for it
-                held = new HeldChange(r.GetString(2), headers, r.GetFieldValue<byte[]>(5), StreamPosition.FromBytes(r.GetFieldValue<byte[]>(3)),
-                    string.Join('|', "pg", current.ToString("D"), r.GetInt64(6).ToString(CultureInfo.InvariantCulture), r.GetString(2)));
+                if (!r.GetBoolean(1)) answers[database] = new StreamHolding(null); // nothing of the database at all
+                continue; // rows of loads only, or from before there was a table of streams: it cannot tell
             }
-            foreach (var asked in byText[r.GetString(0)]) answers[asked] = held;
+            var newest = Change(r, 2, current);
+            // of another identity, stored after this one's newest change: the stream's position is older than what the destination got
+            answers[database] = new StreamHolding(newest, !r.IsDBNull(7) && r.GetInt64(11) > r.GetInt64(6) ? Change(r, 7, current) : null);
         }
         return answers;
+    }
+
+    /// <summary>A row of <c>streams</c> from column <paramref name="at"/> on (message id, position, headers, payload, seq), with the receipt <see cref="ReceiptOf"/>
+    /// would give for it.</summary>
+    private static HeldChange Change(NpgsqlDataReader r, int at, Guid destination)
+    {
+        var headers = new List<KeyValuePair<string, string>>();
+        if (!r.IsDBNull(at + 2))
+            using (var doc = JsonDocument.Parse(r.GetString(at + 2)))
+                foreach (var p in doc.RootElement.EnumerateObject()) headers.Add(new(p.Name, p.Value.ValueKind == JsonValueKind.String ? p.Value.GetString()! : p.Value.GetRawText()));
+        var messageId = r.GetString(at);
+        return new HeldChange(messageId, headers, r.GetFieldValue<byte[]>(at + 3), StreamPosition.FromBytes(r.GetFieldValue<byte[]>(at + 1)),
+            string.Join('|', "pg", destination.ToString("D"), r.GetInt64(at + 4).ToString(CultureInfo.InvariantCulture), messageId));
     }
 
     private void RaiseFloor(long seq)

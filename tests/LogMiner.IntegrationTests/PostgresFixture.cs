@@ -104,6 +104,7 @@ internal static class TestPostgres
             CREATE TABLE {backup}.events AS TABLE {schema}.events;
             CREATE TABLE {backup}.receipts AS TABLE {schema}.receipts;
             CREATE TABLE {backup}.heartbeats AS TABLE {schema}.heartbeats;
+            CREATE TABLE {backup}.streams AS TABLE {schema}.streams;
             CREATE TABLE {backup}.identity AS SELECT last_value, is_called FROM {schema}.events_seq_seq;
             """);
         return backup;
@@ -115,11 +116,12 @@ internal static class TestPostgres
     /// </summary>
     public static async Task RestoreAsync(string schema, string backup, int identityAhead = 0) => await ExecAsync($"""
         BEGIN;
-        LOCK TABLE {schema}.events, {schema}.receipts, {schema}.heartbeats;
-        TRUNCATE {schema}.events, {schema}.receipts, {schema}.heartbeats;
+        LOCK TABLE {schema}.events, {schema}.receipts, {schema}.heartbeats, {schema}.streams;
+        TRUNCATE {schema}.events, {schema}.receipts, {schema}.heartbeats, {schema}.streams;
         INSERT INTO {schema}.events OVERRIDING SYSTEM VALUE SELECT * FROM {backup}.events;
         INSERT INTO {schema}.receipts SELECT * FROM {backup}.receipts;
         INSERT INTO {schema}.heartbeats SELECT * FROM {backup}.heartbeats;
+        INSERT INTO {schema}.streams SELECT * FROM {backup}.streams;
         SELECT setval('{schema}.events_seq_seq', last_value + {identityAhead}, is_called OR {identityAhead} > 0) FROM {backup}.identity;
         COMMIT;
         """);
@@ -147,9 +149,9 @@ internal static class TestPostgres
         }
     }
 
-    public static SinkMessage Msg(string id, string key = "db", string? payload = null, string? database = null) => new()
+    public static SinkMessage Msg(string id, string key = "db", string? payload = null, string? database = null, string identity = "1") => new()
     {
-        Database = database ?? key, Stream = (database ?? key) + "#1", Position = StreamPosition.FromBytes(Encoding.UTF8.GetBytes(id)), Destination = "cdc.s." + key,
+        Database = database ?? key, Stream = (database ?? key) + "#" + identity, Position = StreamPosition.FromBytes(Encoding.UTF8.GetBytes(id)), Destination = "cdc.s." + key,
         Key = key, MessageId = id, Payload = Encoding.UTF8.GetBytes(payload ?? id), ContentType = "text/plain", Headers = [new("lm-db", key)],
     };
 

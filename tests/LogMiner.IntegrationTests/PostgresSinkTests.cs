@@ -630,11 +630,13 @@ public sealed class PostgresSinkTests(ITestOutputHelper output) : IAsyncLifetime
         Database = db, Destination = "cdc.s." + db, Key = db, MessageId = id, Payload = Encoding.UTF8.GetBytes(id), Headers = [new("lm-db", db), new("lm-op", "r")],
     };
 
+    private static StreamQuery Ask(string db, string identity = "1", string? receipt = null) => new("cdc.s." + db, $"{db}#{identity}", $"{db}:{identity}:", receipt);
+
     /// <summary>
-    /// The newest change of each stream the destination holds: the newest row of its database that has a position (past rows of loads, which have none, and
-    /// heartbeats, which are not rows), with its id, headers, payload and position; none of a database it never stored anything of; and it cannot tell
-    /// (left out) when no row behind its receipt has a position (a consumer may have deleted them). A restore from an older backup takes it back with the
-    /// rows.
+    /// The newest change of each stream the destination holds (in <c>streams</c>, kept with its row): past rows of loads, which have none, and heartbeats,
+    /// which are not rows, with its id, headers, payload and position; none of a database it never stored anything of; it cannot tell (left out) for a
+    /// database of which it holds rows of loads only. A consumer that deleted the rows takes nothing from it (found by a review: the newest change was
+    /// read from the rows, and after a consumer deleted them it could not tell). A restore from an older backup takes it back with the rows.
     /// </summary>
     [Fact]
     public async Task The_newest_change_of_each_stream_is_found()
@@ -647,26 +649,49 @@ public sealed class PostgresSinkTests(ITestOutputHelper output) : IAsyncLifetime
         await SendAsync(sink, Beat("beat", "db"));
         await SendAsync(sink, LoadRow("q-r1", "quiet"));
         await SendAsync(sink, Msg("g1", "gone"));
-        await ExecAsync($"DELETE FROM {_schema}.events WHERE database = 'gone'");
-        var ask = new[] { "db", "other", "quiet", "gone", "none" }.ToDictionary(d => d, d => "cdc.s." + d);
+        await ExecAsync($"DELETE FROM {_schema}.events WHERE database IN ('gone', 'db')"); // a consumer's retention
+        var ask = new[] { "db", "other", "quiet", "gone", "none" }.ToDictionary(d => d, d => Ask(d));
         var held = await sink.NewestChangesAsync(ask, CancellationToken.None);
-        Assert.Equal(("a3", "a3", "db"), (held["db"]!.MessageId, Encoding.UTF8.GetString(held["db"]!.Payload.Span), held["db"]!.Headers.Single(h => h.Key == "lm-db").Value));
-        Assert.Equal("a3", Encoding.UTF8.GetString(held["db"]!.Position!.Value.Bytes));
-        Assert.Equal("x1", held["other"]!.MessageId);
-        Assert.False(held.ContainsKey("quiet"), "of quiet it holds a row of a load only: whether a consumer deleted its changes cannot be told");
-        Assert.True(held.ContainsKey("none") && held["none"] is null, "of none it holds nothing");
-        Assert.False(held.ContainsKey("gone"), "the receipt of gone is there, its rows were deleted: it cannot tell");
+        var db = held["db"].Newest!;
+        Assert.Equal(("a3", "a3", "db"), (db.MessageId, Encoding.UTF8.GetString(db.Payload.Span), db.Headers.Single(h => h.Key == "lm-db").Value));
+        Assert.Equal("a3", Encoding.UTF8.GetString(db.Position!.Value.Bytes));
+        Assert.Equal("x1", held["other"].Newest!.MessageId);
+        Assert.False(held.ContainsKey("quiet"), "of quiet it holds a row of a load only: whether it ever held a change cannot be told");
+        Assert.True(held["none"] is { Newest: null, Later: null }, "of none it holds nothing");
+        Assert.Equal("g1", held["gone"].Newest!.MessageId); // its rows were deleted: what it acknowledged is kept apart from them
+        Assert.All(held.Values, h => Assert.True(h.Later is null && h.Failure is null));
         // each with the receipt ReceiptOf would give for it (x1 is the newest message acknowledged of other), which the destination has
-        Assert.Equal(sink.ReceiptOf("other"), held["other"]!.Receipt);
-        var a3 = held["db"]!.Receipt!;
-        Assert.Equal(ReceiptState.Present, (await sink.VerifyAsync(new Dictionary<string, string> { ["db"] = a3 }, CancellationToken.None))["db"]);
+        Assert.Equal(sink.ReceiptOf("other"), held["other"].Newest!.Receipt);
+        var a3 = db.Receipt!;
+        Assert.Equal(ReceiptState.Unknown, (await sink.VerifyAsync(new Dictionary<string, string> { ["db"] = a3 }, CancellationToken.None))["db"]); // deleted by the consumer
         await RestoreAsync(_schema, backup);
         var restored = await StartedAsync();
         held = await restored.NewestChangesAsync(ask, CancellationToken.None);
-        Assert.Equal(("a2", "x1"), (held["db"]!.MessageId, held["other"]!.MessageId));
+        Assert.Equal(("a2", "x1"), (held["db"].Newest!.MessageId, held["other"].Newest!.MessageId));
         // the receipt of a3, kept with a position that went back to it, says that it went back again; that of a2 that it has it
         Assert.Equal(ReceiptState.Lost, (await restored.VerifyAsync(new Dictionary<string, string> { ["db"] = a3 }, CancellationToken.None))["db"]);
-        Assert.Equal(ReceiptState.Present, (await restored.VerifyAsync(new Dictionary<string, string> { ["db"] = held["db"]!.Receipt! }, CancellationToken.None))["db"]);
+        Assert.Equal(ReceiptState.Present, (await restored.VerifyAsync(new Dictionary<string, string> { ["db"] = held["db"].Newest!.Receipt! }, CancellationToken.None))["db"]);
+    }
+
+    /// <summary>
+    /// A database whose stream has another identity after this one (the source made a new generation, and a state from before it came back): asked for the
+    /// older identity, the destination says that it holds a change of another identity stored after this one's newest (Later); asked for the newer one, its
+    /// newest change and nothing later; asked for one it holds nothing of while it holds the database's: it cannot tell. (Found by a review: only the newest
+    /// change of the database was asked for, and one of another identity said nothing.)
+    /// </summary>
+    [Fact]
+    public async Task A_change_of_another_identity_stored_after_this_one_is_told()
+    {
+        if (Skip()) return;
+        var sink = await StartedAsync();
+        await SendAsync(sink, Msg("a1"), Msg("a2"));
+        await SendAsync(sink, Msg("b1", identity: "2"), Msg("b2", identity: "2"), LoadRow("b-r1", "db"));
+        var held = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["db"] = Ask("db") }, CancellationToken.None);
+        Assert.Equal(("a2", "b2"), (held["db"].Newest?.MessageId, held["db"].Later?.MessageId));
+        held = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["db"] = Ask("db", "2") }, CancellationToken.None);
+        Assert.Equal(("b2", null), (held["db"].Newest?.MessageId, held["db"].Later?.MessageId));
+        held = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["db"] = Ask("db", "3") }, CancellationToken.None);
+        Assert.False(held.ContainsKey("db"));
     }
 
     /// <summary>
