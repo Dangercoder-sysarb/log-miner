@@ -99,6 +99,8 @@ public sealed class SpoolSink : ISink
     private CancellationTokenSource _cts = new();
     private Task? _writer, _forwarder, _persister;
     private FileStream? _lock;
+    /// <summary>AckOn=Spooled: what an earlier run spooled and the destination did not have yet, the newest change of each stream of each database.</summary>
+    private readonly Dictionary<string, Dictionary<string, (long Seq, SinkMessage Message)>> _undelivered = new(StringComparer.Ordinal);
 
     public SpoolSink(ISink inner, SpoolOptions options)
     {
@@ -113,8 +115,37 @@ public sealed class SpoolSink : ISink
     // what was only spooled has no receipt of the destination's yet
     public string? ReceiptOf(string database) => _o.AckOn == SpoolAck.Delivered ? _inner.ReceiptOf(database) : null;
     public ValueTask<IReadOnlyDictionary<string, ReceiptState>> VerifyAsync(IReadOnlyDictionary<string, string> receipts, CancellationToken ct) => _inner.VerifyAsync(receipts, ct);
-    // what the destination holds, not what is spooled (with AckOn=Spooled the position may be ahead of it: then nothing newer is there to compare)
-    public ValueTask<IReadOnlyDictionary<string, HeldChange?>> NewestChangesAsync(IReadOnlyDictionary<string, string> streams, CancellationToken ct) => _inner.NewestChangesAsync(streams, ct);
+
+    /// <summary>
+    /// What the destination holds, and with AckOn=Spooled what an earlier run spooled that it did not have yet when this one began: a position is saved
+    /// when its changes are on this disk, so the newest change of a stream may be here only (the destination unreachable for a while). The spool forwards in
+    /// order, so what it holds of a database comes after everything the destination holds of it: its newest change of the stream is the newest, and a change
+    /// of another identity of the database spooled after it (or after everything the destination holds of the stream) is stored after it, too.
+    /// </summary>
+    public async ValueTask<IReadOnlyDictionary<string, StreamHolding>> NewestChangesAsync(IReadOnlyDictionary<string, StreamQuery> streams, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(streams);
+        var inner = await _inner.NewestChangesAsync(streams, ct);
+        if (_o.AckOn != SpoolAck.Spooled || _undelivered.Count == 0) return inner;
+        var answers = new Dictionary<string, StreamHolding>(inner, StringComparer.Ordinal);
+        foreach (var (database, query) in streams)
+        {
+            if (!_undelivered.TryGetValue(database, out var spooled)) continue;
+            var told = inner.TryGetValue(database, out var held);
+            if (held?.Failure is not null) continue;
+            (long Seq, SinkMessage Message)? own = spooled.TryGetValue(query.Stream, out var o) ? o : null, other = null;
+            foreach (var (stream, s) in spooled)
+                if (stream != query.Stream && (other is null || s.Seq > other.Value.Seq)) other = s;
+            // without its own newest change here, it says no more than the destination (which may hold nothing of the stream, or cannot tell)
+            if (own is null && (!told || held!.Newest is null || other is null)) continue;
+            var newest = own is { } spooledOwn ? Held(spooledOwn.Message) : held!.Newest;
+            var later = other is { } x && (own is not { } mine || x.Seq > mine.Seq) ? Held(x.Message) : own is null ? held?.Later : null;
+            answers[database] = new StreamHolding(newest, later);
+        }
+        return answers;
+    }
+
+    private static HeldChange Held(SinkMessage m) => new(m.MessageId, m.Headers, m.Payload, m.Position);
     public long DurableSeq => Interlocked.Read(ref _durableSeq);
     public long DeliveredSeq => Interlocked.Read(ref _deliveredSeq);
     public long LastSeq { get { lock (_appendLock) return _nextSeq - 1; } }
@@ -210,6 +241,11 @@ public sealed class SpoolSink : ISink
                 if ((rec.Seq - seg.FirstSeq) % IndexEvery == 0) seg.Index.Add((rec.Seq, offset));
                 seg.LastSeq = rec.Seq;
                 Remember(rec.Message.MessageId);
+                if (_o.AckOn == SpoolAck.Spooled && rec.Message is { Kind: SinkMessageKind.Change, Database: { } db, Stream: { } stream, Position: not null })
+                {
+                    if (!_undelivered.TryGetValue(db, out var streams)) _undelivered[db] = streams = new(StringComparer.Ordinal);
+                    streams[stream] = (rec.Seq, rec.Message);
+                }
                 expected = rec.Seq + 1;
                 offset += consumed;
             }
@@ -238,6 +274,12 @@ public sealed class SpoolSink : ISink
         _nextSeq = Math.Max(lastSeq, _persistedCursor) + 1;
         _writtenSeq = _durableSeq = _nextSeq - 1;
         _deliveredSeq = Math.Max(_persistedCursor, firstAvailable - 1);
+        // of each stream only its newest change, which was delivered unless it is beyond the cursor
+        foreach (var (db, streams) in _undelivered.ToArray())
+        {
+            foreach (var (stream, s) in streams.ToArray()) if (s.Seq <= _deliveredSeq) streams.Remove(stream);
+            if (streams.Count == 0) _undelivered.Remove(db);
+        }
         DeleteDeliveredSegments(keepActive: false);
         OpenActive();
     }

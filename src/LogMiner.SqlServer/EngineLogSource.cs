@@ -103,6 +103,26 @@ public sealed class EngineLogHistory(string connectionString) : ILogHistory
 
     private static readonly string CommitBatch = DatabaseIdentity.HeldText(", @at nvarchar(46), @vlf bigint", ", @at, @vlf");
 
+    // From where a record certainly is (the record the log begins with, or the first record of the VLF of @after) up to the first record at or after @through,
+    // or the first commit of a captured transaction after @after, whichever comes first: the scan ends there (the end parameter is never passed, 9003).
+    private const string RangeQuery = """
+        DECLARE @min nvarchar(46), @end nvarchar(46), @from nvarchar(46);
+        SELECT @min = log_min_lsn, @end = log_end_lsn FROM sys.dm_db_log_stats(@dbid);
+        IF @min IS NULL OR @end IS NULL THROW 50001, 'database is not readable (offline or no log stats)', 1;
+        IF @through COLLATE Latin1_General_BIN2 < @min COLLATE Latin1_General_BIN2 OR @through COLLATE Latin1_General_BIN2 >= @end COLLATE Latin1_General_BIN2
+        BEGIN SELECT N'outside', NULL, NULL; RETURN; END
+        SET @from = CASE WHEN @after COLLATE Latin1_General_BIN2 < @min COLLATE Latin1_General_BIN2 OR LEFT(@after, 8) = LEFT(@min, 8) THEN @min
+                         ELSE (SELECT TOP (1) vlf_first_lsn FROM sys.dm_db_log_info(@dbid) WHERE vlf_sequence_number = @vlf AND vlf_active = 1) END;
+        IF @from IS NULL BEGIN SELECT N'unknown', NULL, NULL; RETURN; END
+        SELECT TOP (1) N'record', [Current LSN], CASE WHEN Operation = N'LOP_COMMIT_XACT' AND CONVERT(int, [Flag Bits]) & 4 = 4 THEN 1 ELSE 0 END
+        FROM sys.fn_full_dblog('0x' + @from, NULL, @dbid, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+        WHERE [Current LSN] COLLATE Latin1_General_BIN2 >= @through COLLATE Latin1_General_BIN2
+           OR ([Current LSN] COLLATE Latin1_General_BIN2 > @after COLLATE Latin1_General_BIN2 AND Operation = N'LOP_COMMIT_XACT' AND CONVERT(int, [Flag Bits]) & 4 = 4)
+        OPTION (MAXDOP 1) /*logminer-history*/;
+        """;
+
+    private static readonly string RangeBatch = DatabaseIdentity.HeldText(", @after nvarchar(46), @through nvarchar(46), @vlf bigint", ", @after, @through, @vlf");
+
     public async Task<(Lsn Oldest, Lsn End)> BoundsAsync(DatabaseRef database, CancellationToken ct)
     {
         await using var conn = new SqlConnection(connectionString); // pooled; databases are asked about in parallel
@@ -140,6 +160,30 @@ public sealed class EngineLogHistory(string connectionString) : ILogHistory
             var zone = TimeZoneInfo.FindSystemTimeZoneById(r.GetString(6));
             return new LoggedCommit(position, LogRecord.ParseTransactionId(r.GetString(3)), r.IsDBNull(4) ? default : Lsn.Parse(r.GetString(4)),
                 r.IsDBNull(5) ? null : LogRecord.ParseLogTime(r.GetString(5)) is { } local ? EngineLogReader.ToUtc(local, zone) : null);
+        }
+        catch (SqlException ex) when (DatabaseIdentity.IsChanged(ex)) { throw new DatabaseChangedException(database, ex); }
+    }
+
+    public async Task<LogRange> RangeAsync(DatabaseRef database, Lsn after, Lsn through, CancellationToken ct)
+    {
+        await using var conn = new SqlConnection(connectionString);
+        await conn.OpenAsync(ct);
+        await using var cmd = DatabaseIdentity.Held(conn, database, RangeQuery, RangeBatch);
+        cmd.CommandTimeout = 120;
+        cmd.Parameters.Add(new SqlParameter("@after", System.Data.SqlDbType.NVarChar, 46) { Value = after.ToString() });
+        cmd.Parameters.Add(new SqlParameter("@through", System.Data.SqlDbType.NVarChar, 46) { Value = through.ToString() });
+        cmd.Parameters.Add(new SqlParameter("@vlf", System.Data.SqlDbType.BigInt) { Value = (long)after.Vlf });
+        try
+        {
+            await using var r = await cmd.ExecuteReaderAsync(ct);
+            if (!await r.ReadAsync(ct)) return new LogRange(null, false); // the log has nothing at or after the range's end on disk
+            switch (r.GetString(0))
+            {
+                case "outside": throw new InvalidOperationException($"{database}: {through} is not between the beginning and the end of its log any more");
+                case "unknown": throw new InvalidOperationException($"{database}: the first record of the VLF of {after} is not known");
+            }
+            var at = Lsn.Parse(r.GetString(1));
+            return r.GetInt32(2) == 1 && at <= through ? new LogRange(at, at == through) : new LogRange(null, at == through);
         }
         catch (SqlException ex) when (DatabaseIdentity.IsChanged(ex)) { throw new DatabaseChangedException(database, ex); }
     }

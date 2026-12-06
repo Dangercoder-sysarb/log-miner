@@ -83,7 +83,17 @@ public interface ILogHistory
     /// <summary>The commit at exactly <paramref name="position"/>; null when there is no record there or it is no commit. Only asked for positions that are
     /// on disk and not truncated (from <see cref="BoundsAsync"/>'s oldest to its end).</summary>
     Task<LoggedCommit?> CommitAtAsync(DatabaseRef database, Lsn position, CancellationToken ct);
+
+    /// <summary>What the log has after <paramref name="after"/> up to <paramref name="through"/>: the first commit of a captured transaction (one with
+    /// replicated records) in that range, and whether a record is at exactly <paramref name="through"/>. Only asked for a <paramref name="through"/> that is
+    /// on disk and not truncated; what lies before the oldest record is not looked at.</summary>
+    Task<LogRange> RangeAsync(DatabaseRef database, Lsn after, Lsn through, CancellationToken ct);
 }
+
+/// <summary>What the log has in a range (<see cref="ILogHistory.RangeAsync"/>).</summary>
+/// <param name="CapturedCommit">The first commit of a captured transaction in it (null: none).</param>
+/// <param name="RecordAtEnd">A record is at exactly the end of the range.</param>
+public sealed record LogRange(Lsn? CapturedCommit, bool RecordAtEnd);
 
 /// <summary>A commit as the log has it: its transaction, where that began, and when it committed (converted as the decoder converts it).</summary>
 public sealed record LoggedCommit(Lsn Lsn, ulong TransactionId, Lsn BeginLsn, DateTime? CommitTime);
@@ -93,14 +103,29 @@ public sealed record LoggedCommit(Lsn Lsn, ulong TransactionId, Lsn BeginLsn, Da
 /// <param name="PositionGone">The position itself is beyond the end of the log: reading cannot go on from it.</param>
 public sealed record WentBack(string Why, bool PositionGone);
 
+/// <summary>The databases <see cref="Reconciliation.ReconcileAsync"/> looked at, by what came of it.</summary>
+/// <param name="WentBack">Those that went back, and why (the reason recorded with the gap). Each goes on as a new generation of its stream.</param>
+/// <param name="Unchecked">Those that could not be asked about (the log, or the destination), and why: they must not start before they were, since they may
+/// have gone back.</param>
+/// <param name="NotCompared">Those for which the destination said nothing that could be compared (it cannot tell, or it holds nothing of the stream any more
+/// although it acknowledged something of it), and why: only the log itself was asked whether they went back.</param>
+public sealed record Reconciled(IReadOnlyList<(string Database, string Why)> WentBack, IReadOnlyList<(string Database, Exception Error)> Unchecked,
+                                IReadOnlyList<(string Database, string Why)> NotCompared);
+
+/// <summary>Where a stream goes on after its destination lost what it acknowledged (<see cref="Reconciliation.AfterLoss"/>).</summary>
+/// <param name="Position">The position to go on from (null: from where the log begins now, with a gap: there is nothing to go back to).</param>
+/// <param name="Gap">Why what the destination lost may not all be published again (null: it is): recorded as a gap of unknown extent, with a load.</param>
+public sealed record AfterLossDecision(Checkpoint? Position, string? Gap = null);
+
 /// <summary>
 /// The source and the destination compared, before anything is sent. Two things go back without saying so:
 /// <list type="bullet">
 /// <item><b>The source</b> (a whole-VM restore, Instant Recovery, a snapshot of the disks put back): SQL Server comes back from older disks and nothing in
 /// it changes but the contents. What is written afterwards takes exactly the positions, transaction ids and begin positions of what was written after the
 /// backup the first time; only the rows and the commit time differ (measured, experiments/41). Published under the same identity, those changes would be
-/// dropped as duplicates by the destination or passed over by consumers. Only the destination still has the first history: its newest change of the
-/// stream, compared with the log at that position, tells.</item>
+/// dropped as duplicates by the destination or passed over by consumers. The destination still has the first history: its newest change of the
+/// stream, compared with the log at that position, tells, and so does a message of a later identity of the database stored after it. The position
+/// itself tells when it did not go back with the server (kept elsewhere): it is not of this log.</item>
 /// <item><b>The destination</b>, further back than the safe position (restored from an older backup): its receipt says that it lost what it acknowledged,
 /// not how much. Its newest change of the stream tells.</item>
 /// </list>
@@ -108,18 +133,23 @@ public sealed record WentBack(string Why, bool PositionGone);
 public static class Reconciliation
 {
     /// <summary>
-    /// Whether the database went back without a new incarnation: its position is beyond the end of its log, or the destination holds a change of the stream
-    /// at or after the position's commit that is not in the log at its position (the log ends before it, or the commit there is another transaction's, or the
-    /// same transaction id and begin at another time: after such a restore only the commit time differs). At the position itself, because a position that did
-    /// not go back with the server is in the log again once the log has grown past it. Null: it did not, or it cannot be told (the destination cannot tell,
-    /// holds nothing as new of the stream, or the log has lost that position, too).
+    /// Whether the database went back without a new incarnation. Its position is beyond the end of its log; or the destination stored a message of another
+    /// identity of the database after everything of this one (the position was saved before the source made that identity: the state went back to before
+    /// a generation was made, or to before the database was restored or re-created); or the position is not of this log (a held position's own commit is
+    /// not there, or began elsewhere; between the last acknowledged commit and where reading goes on there is a captured commit, or no record where it
+    /// goes on: none of that can be when the log is the one the position was read in); or the destination's newest change of the stream is not in the
+    /// log at its position (the log ends before it, or the commit there is another transaction's, or the same transaction id and begin at another time:
+    /// after such a restore only the commit time differs). The destination's newest change is compared wherever the log still has it, also below the
+    /// position: a position that did not go back with the server can be in the log again once the log has grown past it, also when the last transaction
+    /// it acknowledged published nothing. Null: it did not, or it cannot be told (the destination cannot tell, or holds nothing of the stream that the
+    /// log still has, and the position is of this log as far as it shows).
     /// </summary>
     /// <param name="database">The database, with the stream's identity.</param>
     /// <param name="position">Its stored position.</param>
-    /// <param name="newest">The destination's newest change of the database (<see cref="ISink.NewestChangesAsync"/>), if it told.</param>
+    /// <param name="held">What the destination holds of the stream (<see cref="ISink.NewestChangesAsync"/>), if it told.</param>
     /// <param name="log">The source's log.</param>
     /// <param name="ct">Cancels.</param>
-    public static async Task<WentBack?> WentBackAsync(DatabaseRef database, Checkpoint position, HeldChange? newest, ILogHistory log, CancellationToken ct)
+    public static async Task<WentBack?> WentBackAsync(DatabaseRef database, Checkpoint position, StreamHolding? held, ILogHistory log, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(position);
         ArgumentNullException.ThrowIfNull(log);
@@ -127,16 +157,61 @@ public static class Reconciliation
         // every position the miner keeps is a record it read, so it is before the end of the log on disk, whatever happens later: unless the log went back
         var read = Lsn.Max(position.RestartLsn, position.LastCommitLsn);
         if (!read.IsZero && read >= end) return new WentBack($"its log ends at {end}, before {read}, which was read earlier", PositionGone: true);
-        if (newest is null || ChangeFacts.Of(newest.Payload) is not { } f || f.Incarnation != ChangeEvent.IncarnationId(position.Incarnation) || f.CommitLsn < position.LastCommitLsn) return null;
+        // a later identity is only made from a durable position, and only published under once it is durable: the position is older than that one
+        if (held?.Later is { } later)
+            return new WentBack($"the destination holds {later.MessageId}, of another identity of the database, stored after everything it holds of this one ({position.Incarnation}): " +
+                                "the position was saved before that identity was made", PositionGone: false);
+        var commits = new Dictionary<Lsn, LoggedCommit?>();
+        async Task<LoggedCommit?> CommitAtAsync(Lsn at)
+        {
+            if (!commits.TryGetValue(at, out var commit)) commits[at] = commit = await log.CommitAtAsync(database, at, ct);
+            return commit;
+        }
+        // the position itself, where reading goes on: is it of this log?
+        if (position.Held && !position.LastCommitLsn.IsZero && position.LastCommitLsn >= oldest)
+        {
+            // the bookmark's transaction: SQL Server keeps it, so the log has its commit
+            var own = await CommitAtAsync(position.LastCommitLsn);
+            if (own is null) return new WentBack($"the log has no commit at {position.LastCommitLsn}, the position's own transaction (held back), which was read in it earlier", PositionGone: false);
+            if (!position.LastBeginLsn.IsZero && !own.BeginLsn.IsZero && own.BeginLsn != position.LastBeginLsn)
+                return new WentBack($"the commit at {position.LastCommitLsn}, the position's own transaction, began at {own.BeginLsn}, where it was read it began at {position.LastBeginLsn}", PositionGone: false);
+        }
+        else if (!position.Held && position.RestartLsn > position.LastCommitLsn && position.RestartLsn >= oldest)
+        {
+            // reading goes on at the restart position, beyond the last acknowledged commit: every captured commit that was read is acknowledged, in order, so
+            // where it was read there was none in between
+            var range = await log.RangeAsync(database, position.LastCommitLsn, position.RestartLsn, ct);
+            if (range.CapturedCommit is { } captured)
+                return new WentBack($"the log has a captured transaction that committed at {captured}, after the position's last acknowledged commit {position.LastCommitLsn} and up to " +
+                                    $"{position.RestartLsn}, where reading goes on: where the position was read there was none", PositionGone: false);
+            if (!range.RecordAtEnd) return new WentBack($"the log has no record at {position.RestartLsn}, where reading goes on, which was read in it earlier", PositionGone: false);
+        }
+        if (held?.Newest is not { } newest || ChangeFacts.Of(newest.Payload) is not { } f || f.Incarnation != ChangeEvent.IncarnationId(position.Incarnation)) return null;
         var what = $"the destination holds a change committed at {f.CommitLsn} (transaction {f.TransactionId ?? "?"}, {f.CommitTime ?? "no commit time"}), and the position is {position.LastCommitLsn}";
         if (f.CommitLsn >= end) return new WentBack($"{what}, and the log ends at {end}", PositionGone: false);
         if (f.CommitLsn < oldest) return null; // the log no longer reaches back to it: nothing to compare with
-        var at = await log.CommitAtAsync(database, f.CommitLsn, ct);
+        var at = await CommitAtAsync(f.CommitLsn);
         if (at is null) return new WentBack($"{what}, and the log has no commit at that position", PositionGone: false);
         var xid = LogRecord.FormatTransactionId(at.TransactionId);
         var time = at.CommitTime is { } t ? ChangeEventJson.CommitTimeText(t) : null;
-        if ((f.TransactionId is null || f.TransactionId == xid) && (f.BeginLsn.IsZero || f.BeginLsn == at.BeginLsn) && (f.CommitTime is null || f.CommitTime == time)) return null;
+        if ((f.TransactionId is null || f.TransactionId == xid) && (f.BeginLsn.IsZero || f.BeginLsn == at.BeginLsn) && SameCommitTime(f.CommitTime, time)) return null;
         return new WentBack($"{what}, and the commit at that position is transaction {xid} (began {at.BeginLsn}) at {time ?? "no commit time"}", PositionGone: false);
+    }
+
+    /// <summary>
+    /// The same commit time as published: equal, or a whole number of quarter hours apart (up to 26 hours) to the millisecond. The log keeps the server's
+    /// local time, and a commit time is converted with the server's time zone as it is when it is read: a zone that changed since (corrected, or a container
+    /// started again with another TZ) puts the same commit whole quarter hours apart. Another commit at that position (after a restore) lands on such a
+    /// difference to the millisecond about once in 900,000 comparisons.
+    /// </summary>
+    internal static bool SameCommitTime(string? published, string? logged)
+    {
+        if (published is null || published == logged) return true;
+        if (logged is null) return false;
+        if (!DateTime.TryParse(published, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var a) || !DateTime.TryParse(logged, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var b))
+            return false;
+        var apart = (a - b).Duration();
+        return apart <= TimeSpan.FromHours(26) && apart.Ticks % TimeSpan.FromMinutes(15).Ticks == 0;
     }
 
     /// <summary>
@@ -145,94 +220,118 @@ public static class Reconciliation
     /// that did not go back with the server (kept elsewhere) is in the log again once the log has grown past it, and nothing tells it from one of this
     /// history (its transaction has the same id and begin in both), so going on from it could pass over changes of this one. From the beginning, what the log
     /// holds before the position is published again under the new identity, and nothing is passed over. A <see cref="LogContinuity.Broken"/> gap is recorded
-    /// first (with a load under <see cref="GapPolicy.Resync"/>: its end marker deletes what only the lost history had). The new positions are saved before this
-    /// returns, so nothing is ever published under a generation that is not durable; a crash in between only makes the next start decide again.
+    /// first (with a load under <see cref="GapPolicy.Resync"/>: its end marker deletes what only the lost history had), and then the new position is saved,
+    /// database by database: nothing is ever published under a generation that is not durable, and a failure on the way makes the next start decide again
+    /// for those that are not saved yet only (a gap recorded and not saved is recorded once more then).
     /// </summary>
     /// <param name="positions">Stored positions by database; those that went back are replaced.</param>
     /// <param name="databases">The databases as they are now (their incarnation without a generation).</param>
     /// <param name="sink">The destination.</param>
-    /// <param name="destinations">Where a database's changes go (<see cref="EventEncoder.DestinationsOf"/>).</param>
+    /// <param name="query">What the destination is asked about a stream, from its stored position (<see cref="EventEncoder.QueryOf"/>).</param>
     /// <param name="log">The source's log.</param>
     /// <param name="store">Where the new positions are saved.</param>
     /// <param name="gaps">Where the gaps are recorded (null: nowhere).</param>
     /// <param name="onGap">Whether a gap requests a load.</param>
     /// <param name="ct">Cancels.</param>
     /// <param name="parallel">How many databases are asked about at a time (the log at a position is read from the first record of its VLF, up to it).</param>
-    /// <returns>The databases that went back and why (the reason recorded with the gap); those whose log could not be asked (they must not start before it
-    /// was: they may have gone back), and why.</returns>
-    public static async Task<(IReadOnlyList<(string Database, string Why)> WentBack, IReadOnlyList<(string Database, Exception Error)> Unchecked)> ReconcileAsync(
-        Dictionary<string, Checkpoint> positions, IReadOnlyDictionary<string, DatabaseRef> databases, ISink sink, Func<string, string> destinations, ILogHistory log,
-        ICheckpointStore store, IGapLog? gaps, GapPolicy onGap, CancellationToken ct, int parallel = 1)
+    public static async Task<Reconciled> ReconcileAsync(Dictionary<string, Checkpoint> positions, IReadOnlyDictionary<string, DatabaseRef> databases, ISink sink, Func<Checkpoint, StreamQuery> query,
+        ILogHistory log, ICheckpointStore store, IGapLog? gaps, GapPolicy onGap, CancellationToken ct, int parallel = 1)
     {
         ArgumentNullException.ThrowIfNull(positions);
         ArgumentNullException.ThrowIfNull(databases);
         ArgumentNullException.ThrowIfNull(sink);
+        ArgumentNullException.ThrowIfNull(query);
         ArgumentNullException.ThrowIfNull(store);
         var candidates = positions.Where(p => databases.TryGetValue(p.Key, out var d) && Incarnations.SameDatabase(p.Value.Incarnation, d.Incarnation)).Select(p => p.Key).ToList();
-        if (candidates.Count == 0) return ([], []);
-        var newest = await sink.NewestChangesAsync(candidates.ToDictionary(name => name, destinations, StringComparer.Ordinal), ct);
+        if (candidates.Count == 0) return new([], [], []);
+        var held = await sink.NewestChangesAsync(candidates.ToDictionary(name => name, name => query(positions[name]), StringComparer.Ordinal), ct);
         var checks = new System.Collections.Concurrent.ConcurrentDictionary<string, (WentBack? Back, Lsn Oldest, Exception? Error)>(StringComparer.Ordinal);
         await Parallel.ForEachAsync(candidates, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, parallel), CancellationToken = ct }, async (name, token) =>
         {
             var cp = positions[name];
             var database = databases[name] with { Incarnation = cp.Incarnation };
+            var answer = held.GetValueOrDefault(name);
+            if (answer?.Failure is { } failure)
+            {
+                checks[name] = (null, default, new InvalidOperationException($"{name}: the destination cannot be asked now what it holds of the stream: {failure}"));
+                return;
+            }
             try
             {
-                var back = await WentBackAsync(database, cp, newest.GetValueOrDefault(name), log, token);
+                var back = await WentBackAsync(database, cp, answer, log, token);
                 checks[name] = (back, back is not null ? (await log.BoundsAsync(database, token)).Oldest : default, null);
             }
             catch (Exception ex) when (!token.IsCancellationRequested) { checks[name] = (null, default, ex); }
         });
         var went = new List<(string, string)>();
         var notChecked = new List<(string, Exception)>();
-        var changed = new List<Checkpoint>();
+        var notCompared = new List<(string, string)>();
         foreach (var name in candidates)
         {
             var cp = positions[name];
             var (back, oldest, error) = checks[name];
-            if (error is not null) notChecked.Add((name, error));
-            if (back is null) continue;
+            if (error is not null) { notChecked.Add((name, error)); continue; }
+            if (back is null)
+            {
+                // the destination said nothing it could be compared with: only the log was asked, which does not show a restore whose position went back with it
+                if (!held.TryGetValue(name, out var answer)) notCompared.Add((name, $"the destination ({sink.Name}) cannot tell what it holds of the stream"));
+                else if (answer.Newest is { } n && ChangeFacts.Of(n.Payload) is null) notCompared.Add((name, $"the newest change the destination holds ({n.MessageId}) is not a change this source writes"));
+                else if (answer.Newest is null && answer.Later is null && cp.Receipt is not null) notCompared.Add((name, $"the destination ({sink.Name}) holds no change of the stream any more, although it acknowledged messages of it (retention, or deleted)"));
+                continue;
+            }
             var next = Incarnations.Next(cp.Incarnation);
             // its safe position may be of the lost history, too
             var go = cp.StartingOver(oldest) with { Incarnation = next, Safe = null };
             var why = $"the database was put back to an earlier state without a restore (a whole-server restore, a snapshot of the disks put back): {back.Why}. " +
                       $"What was published after {cp.LastCommitLsn} is not its history any more; it goes on as a new stream from {go.RestartLsn} (was {cp.Incarnation}, now {next})";
             if (gaps is not null) await gaps.RecordAsync(new CaptureGap(name, next, cp.LastCommitLsn, go.RestartLsn, LogContinuity.Broken, why, DateTimeOffset.UtcNow), onGap == GapPolicy.Resync, ct);
+            await store.SaveAsync([go], ct);
             positions[name] = go;
-            changed.Add(go);
             went.Add((name, why));
         }
-        if (changed.Count > 0) await store.SaveAsync(changed, ct);
-        return (went, notChecked);
+        return new(went, notChecked, notCompared);
     }
 
     /// <summary>
     /// Where a stream goes on when the destination does not have what it acknowledged (its receipt is lost): back to the safe position, which the source
     /// still holds, or further back when the newest change the destination still holds of the stream is not newer than that (it went back further: restored
     /// from an older backup). Then to that change's transaction, read again from its beginning as neither acknowledged nor held: its tail may be what was lost.
-    /// What the log no longer reaches back to is then a gap, recorded where reading is refused. What a destination holds is a prefix of what it was sent, so
-    /// it holds every change up to its newest: without a safe position, a newest change beyond the position says that the position still stands. Whatever
-    /// is written back keeps the receipt of that change (<see cref="HeldChange.Receipt"/>), so that the next start asks again: the destination may go back
-    /// further before anything new is acknowledged (restored once more, from an older backup still). Null: from where the log begins now, with a gap (there
-    /// is no safe position and the destination cannot tell, or it holds no change of the stream any more).
+    /// What the log no longer reaches back to is then a gap, recorded where reading is refused. What a destination holds is a prefix of what it stored, so
+    /// it holds every change up to its newest, in the order it stored them: without a safe position, a newest change beyond the position says that the
+    /// position still stands. Whatever is written back keeps the receipt of that change (<see cref="HeldChange.Receipt"/>), so that the next start asks again:
+    /// the destination may go back further before anything new is acknowledged (restored once more, from an older backup still).
+    /// <list type="bullet">
+    /// <item>A destination that cannot tell (or whose newest change is not one this source writes): back to the safe position, and a gap of unknown extent,
+    /// since what it lost before the safe position, if anything, is not published again.</item>
+    /// <item>One that holds no change of the stream: from where the log begins now, with a gap (<see cref="AfterLossDecision.Position"/> null); unless the
+    /// safe position acknowledged nothing (it is where the stream began, and nothing was published before it): back to it.</item>
+    /// <item>With more than one key per database (<see cref="PartitionKeyMode.Table"/>, <see cref="PartitionKeyMode.RowKey"/>) a destination may store a
+    /// later commit of one key before an earlier one of another: its newest change is then no prefix in commit order. Newer than the safe position it says
+    /// enough (what was sent before the safe position's call was stored before it), not newer: back to its transaction, and a gap.</item>
+    /// </list>
     /// </summary>
     /// <param name="position">The stored position.</param>
     /// <param name="told">Whether the destination told what it holds (<see cref="ISink.NewestChangesAsync"/>).</param>
-    /// <param name="newest">The newest change it holds of the database (null: none).</param>
-    public static Checkpoint? AfterLoss(Checkpoint position, bool told, HeldChange? newest)
+    /// <param name="held">What it holds of the stream.</param>
+    /// <param name="multiKey">The database's messages go out on more than one key.</param>
+    public static AfterLossDecision AfterLoss(Checkpoint position, bool told, StreamHolding? held, bool multiKey = false)
     {
         ArgumentNullException.ThrowIfNull(position);
-        if (!told) return position.Rewound();
-        if (newest is null) return null;
-        if (ChangeFacts.Of(newest.Payload) is not { } f) return position.Rewound(); // not the envelope this source writes: as if it could not tell
-        if (f.Incarnation != ChangeEvent.IncarnationId(position.Incarnation)) return null; // its newest change is another stream's: none of this one is left
+        const string CannotTell = "it cannot tell how much it lost: what it lost before the safe position, if anything, is not published again";
+        if (!told || held is null) return new(position.Rewound(), CannotTell);
+        if (held.Newest is not { } newest)
+            // nothing acknowledged at the safe position: it is where the stream began, and nothing of it was published before
+            return new(position.Safe is { CommitLsn.IsZero: true } ? position.Rewound() : null);
+        if (ChangeFacts.Of(newest.Payload) is not { } f || f.Incarnation != ChangeEvent.IncarnationId(position.Incarnation)) return new(position.Rewound(), CannotTell);
         // newer than where it would go back anyway (without a safe position: the position, all of which it then holds): that is where it goes on
-        if (f.CommitLsn > (position.Safe?.CommitLsn ?? position.LastCommitLsn)) return (position.Rewound() ?? position) with { Receipt = newest.Receipt };
-        if (f.BeginLsn.IsZero || f.CommitLsn.Slot == 0) return position.Rewound(); // its transaction cannot be found: as if it could not tell
-        return position with
+        if (f.CommitLsn > (position.Safe?.CommitLsn ?? position.LastCommitLsn)) return new((position.Rewound() ?? position) with { Receipt = newest.Receipt });
+        if (f.BeginLsn.IsZero || f.CommitLsn.Slot == 0) return new(position.Rewound(), CannotTell); // its transaction cannot be found
+        var back = position with
         {
             RestartLsn = f.BeginLsn, LastCommitLsn = new Lsn(f.CommitLsn.Vlf, f.CommitLsn.Block, (ushort)(f.CommitLsn.Slot - 1)), LastBeginLsn = default,
             Held = false, Settled = false, Receipt = newest.Receipt, Safe = null,
         };
+        return new(back, multiKey ? "with more than one key per database (PartitionKey Table or RowKey) the destination does not store a database's changes in commit order: " +
+                                    "what it lost before its newest change is not known" : null);
     }
 }

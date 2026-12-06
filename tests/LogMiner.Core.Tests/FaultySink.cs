@@ -85,17 +85,24 @@ public sealed class FaultySink : ISink
             }));
     }
 
-    /// <summary>The newest change it holds of each database, with its receipt: never a heartbeat, never a row or marker of a load (they have no
-    /// position).</summary>
-    public ValueTask<IReadOnlyDictionary<string, HeldChange?>> NewestChangesAsync(IReadOnlyDictionary<string, string> streams, CancellationToken ct)
+    /// <summary>What it holds of each stream, in the order it stored them: the newest change of the stream's identity (never a heartbeat, never a row or
+    /// marker of a load: they have no position), with its receipt, and the newest message of another identity of the database if it came after every
+    /// message of this one.</summary>
+    public ValueTask<IReadOnlyDictionary<string, StreamHolding>> NewestChangesAsync(IReadOnlyDictionary<string, StreamQuery> streams, CancellationToken ct)
     {
         lock (_gate)
-            return ValueTask.FromResult<IReadOnlyDictionary<string, HeldChange?>>(streams.Keys.ToDictionary(db => db, db =>
+            return ValueTask.FromResult<IReadOnlyDictionary<string, StreamHolding>>(streams.ToDictionary(s => s.Key, s =>
             {
-                var i = _stored.FindLastIndex(m => m.Kind == SinkMessageKind.Change && m.Position is not null && m.Database == db);
-                return i < 0 ? null : new HeldChange(_stored[i].MessageId, _stored[i].Headers, _stored[i].Payload, _stored[i].Position, $"{i + 1}|{_stored[i].MessageId}");
+                bool Of(SinkMessage m) => m.Kind == SinkMessageKind.Change && m.Database == s.Key;
+                bool Own(SinkMessage m) => m.MessageId.StartsWith(s.Value.IdPrefix, StringComparison.Ordinal);
+                var newest = _stored.FindLastIndex(m => Of(m) && Own(m) && m.Position is not null);
+                var own = _stored.FindLastIndex(m => Of(m) && Own(m));
+                var later = own < 0 ? -1 : _stored.FindLastIndex(m => Of(m) && !Own(m));
+                return new StreamHolding(newest < 0 ? null : Held(newest), later > own ? Held(later) : null);
             }));
     }
+
+    private HeldChange Held(int i) => new(_stored[i].MessageId, _stored[i].Headers, _stored[i].Payload, _stored[i].Position, $"{i + 1}|{_stored[i].MessageId}");
 
     /// <summary>Called with every change that is handed over (not heartbeats), on the sender's thread, before anything happens to it.</summary>
     public Action<SinkMessage>? OnChange { get; set; }

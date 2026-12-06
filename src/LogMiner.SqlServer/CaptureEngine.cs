@@ -54,6 +54,9 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
     private readonly SqlSnapshotSource _snapshotSource = new(options.ConnectionString);
     private readonly ConcurrentDictionary<long, ActiveRequest> _activeRequests = new();
     private readonly ConcurrentDictionary<string, string> _notOpened = new();
+    private readonly ConcurrentDictionary<string, byte> _notCompared = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> _notComparedWhy = new(StringComparer.Ordinal); // logged once per run and database
+    private long _serverStarted; // ticks of tempdb's creation when the run began (0: not known yet): a server that started again may have come back from older disks
     private readonly ConcurrentDictionary<string, DateTimeOffset> _missing = new(); // captured before, gone or closed now: looked for more often for a while
     private readonly ConcurrentDictionary<string, DatabaseCapture> _pumping = new(); // by name: what identifies a stream at the destination
     private CancellationTokenSource? _cts;
@@ -72,6 +75,9 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
     public ISink Sink => sink;
     /// <summary>Why no log is released at the moment: the destination does not hold what it acknowledged.</summary>
     public string? AuditProblem { get; private set; }
+    /// <summary>Databases that were taken over without being compared with the destination (it could not tell, or holds nothing of the stream any more): a
+    /// position that went back with the server is not noticed for them (<see cref="Reconciliation.ReconcileAsync"/>).</summary>
+    public IReadOnlyCollection<string> NotCompared => _notCompared.Keys.ToArray();
     /// <summary>Databases that should be captured and cannot be opened (name, reason). They are tried again; SQL Server keeps their log.</summary>
     public IReadOnlyCollection<(string Database, string Reason)> NotOpened => _notOpened.Select(x => (x.Key, x.Value)).ToArray();
     /// <summary>Databases the filter includes that cannot be captured as they are (offline, read-only, CDC not enabled), as of the last refresh.</summary>
@@ -98,6 +104,9 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
         if (options.CheckpointInterval <= TimeSpan.Zero || options.SweepInterval <= TimeSpan.Zero || options.HoldCheckInterval <= TimeSpan.Zero || options.DatabaseRefreshInterval <= TimeSpan.Zero)
             throw new ArgumentException("intervals must be positive");
         await sink.StartAsync(ct);
+        if (encoder.DestinationsShared)
+            _log.LogWarning("The destination template {Template} gives databases no destinations of their own: the destination cannot tell one database's changes from another's by where they are, " +
+                            "so whether a server went back to an earlier state is told from the log alone (a position that went back with it is not noticed). Give {{db}} a part of its own", encoder.Options.DestinationTemplate);
         await RefreshDatabasesAsync(ct);
         _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var token = _cts.Token;
@@ -226,6 +235,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
                         if (broken is not null) await broken.DisposeAsync();
                         conn = new SqlConnection(options.ConnectionString);
                         await conn.OpenAsync(ct);
+                        if (!await SameServerAsync(conn, ct)) continue; // the run ends: nothing more is read
                     }
                     var loadsBefore = c.SchemaLoads;
                     more = await c.PumpAsync(new EngineLogSource(conn, options.ConnectionString, options.Scope), encoder, sink, options.Settings, ct, _snapshotSource, options.Gaps);
@@ -282,6 +292,25 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
             }
         }
         finally { if (conn is not null) await conn.DisposeAsync(); }
+    }
+
+    /// <summary>
+    /// False when SQL Server started again since the run began (tempdb is created at every start, and any login may read when): it may have come back from
+    /// older disks (a whole-server restore, a snapshot put back), and nothing may be read or released before every database was compared with the destination
+    /// again. The run ends, and the next one compares (<see cref="TakeOverAsync"/>). Asked on every connection a worker opens (whatever went before broke
+    /// when it stopped), before a release, and at every refresh. Otherwise a capture that outlives the restore reads on from its position as soon as the log
+    /// has grown past it.
+    /// </summary>
+    private async Task<bool> SameServerAsync(SqlConnection conn, CancellationToken ct)
+    {
+        await using var cmd = new SqlCommand("SELECT create_date FROM sys.databases WHERE database_id = 2;", conn);
+        var started = ((DateTime)(await cmd.ExecuteScalarAsync(ct))!).Ticks;
+        var before = Interlocked.CompareExchange(ref _serverStarted, started, 0);
+        if (before == 0 || before == started) return true;
+        var ex = new LogWentBackException($"SQL Server started again since this run began (tempdb was created at {new DateTime(started):O}, at {new DateTime(before):O} when the run began): " +
+                                          "it may have come back from older disks");
+        if (_failure.TrySetException(ex)) _log.LogCritical("{Why}. The run ends; the next one compares every database with the destination before anything is read or sent", ex.Message);
+        return false;
     }
 
     private void ReportGap(DatabaseCapture c)
@@ -452,6 +481,12 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
                     // the point of no return: not on the strength of the acknowledgements alone
                     var due = CheckpointCoordinator.Due(Captures, options.ReleaseInterval, CheckpointCoordinator.Now);
                     if (due.Count == 0) continue;
+                    // a position of a server that came back from older disks would release log of another history
+                    await using (var conn = new SqlConnection(options.ConnectionString))
+                    {
+                        await conn.OpenAsync(ct);
+                        if (!await SameServerAsync(conn, ct)) continue;
+                    }
                     var problems = await sink.AuditAsync(due.Select(c => c.Name).ToHashSet(StringComparer.Ordinal), ct);
                     AuditProblem = problems.Count == 0 ? null : $"{problems.Count} database(s), e.g. {problems.First().Key}: {problems.First().Value}";
                     if (AuditProblem is not null)
@@ -677,24 +712,28 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
 
     /// <summary>
     /// Before anything is sent: does the destination still have what these positions stand for? It may have acknowledged messages it had in memory
-    /// only and lost power (with or without this host). Then the stream goes back to its safe position, durably, and publishes from there again.
+    /// only and lost power (with or without this host), or have been restored from an older backup. Then the stream goes back, durably, and publishes from
+    /// there again (<see cref="Reconciliation.AfterLoss"/>): to its safe position, or further back, to the newest change the destination still holds.
     /// </summary>
     /// <param name="positions">The stored positions of the databases that are taken over, by name; those that go back are replaced.</param>
     /// <param name="incarnations">Their incarnations now.</param>
     /// <param name="oldestOf">The record a database's log begins with now (log_min_lsn).</param>
     /// <param name="ct">Cancels.</param>
-    private async Task CheckReceiptsAsync(Dictionary<string, Checkpoint> positions, Dictionary<string, string> incarnations, Func<string, Task<Lsn>> oldestOf, CancellationToken ct)
+    /// <returns>The databases whose destination lost what it acknowledged and cannot be asked now how much: they are not started until it can be.</returns>
+    private async Task<IReadOnlyDictionary<string, string>> CheckReceiptsAsync(Dictionary<string, Checkpoint> positions, Dictionary<string, string> incarnations, Func<string, Task<Lsn>> oldestOf, CancellationToken ct)
     {
         var receipts = positions.Where(p => p.Value.Receipt is not null && incarnations.TryGetValue(p.Key, out var now) && Incarnations.SameDatabase(now, p.Value.Incarnation))
             .ToDictionary(p => p.Key, p => p.Value.Receipt!, StringComparer.Ordinal);
-        if (receipts.Count == 0) return;
+        var undecided = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (receipts.Count == 0) return undecided;
         var states = await sink.VerifyAsync(receipts, ct);
         var back = new List<Checkpoint>();
         var lastSaved = receipts.Keys.ToDictionary(name => name, name => positions[name].UpdatedAt, StringComparer.Ordinal);
         // how far back a destination went that lost what it acknowledged: its receipt says that it did, its newest change of the stream how far
         var lostReceipts = states.Where(s => s.Value == ReceiptState.Lost).Select(s => s.Key).ToList();
-        var held = lostReceipts.Count == 0 ? new Dictionary<string, HeldChange?>()
-            : await sink.NewestChangesAsync(lostReceipts.ToDictionary(name => name, encoder.DestinationsOf, StringComparer.Ordinal), ct);
+        var held = lostReceipts.Count == 0 ? new Dictionary<string, StreamHolding>()
+            : await sink.NewestChangesAsync(lostReceipts.ToDictionary(name => name, name => encoder.QueryOf(name, positions[name].Incarnation, positions[name].Receipt), StringComparer.Ordinal), ct);
+        var loadsSince = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
         foreach (var (name, state) in states.Where(s => s.Value is ReceiptState.Lost or ReceiptState.OtherDestination))
         {
             var cp = positions[name];
@@ -705,14 +744,37 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
                 if (options.Gaps is not null)
                     await options.Gaps.RecordAsync(new CaptureGap(name, cp.Incarnation, cp.LastCommitLsn, cp.Safe?.CommitLsn ?? cp.LastCommitLsn, LogContinuity.Broken, why, DateTimeOffset.UtcNow), options.Settings.OnGap == GapPolicy.Resync, ct);
             }
-            var earlier = state == ReceiptState.Lost ? Reconciliation.AfterLoss(cp, held.TryGetValue(name, out var newest), newest) : cp.Rewound();
-            if (earlier is not null)
+            AfterLossDecision decision;
+            var told = held.TryGetValue(name, out var holding);
+            if (state == ReceiptState.Lost && holding?.Failure is { } failure)
+            {
+                // how much it lost cannot be asked now: going back to the safe position could leave what it lost before that unpublished
+                _log.LogError("{Database}: {Sink} does not have what it acknowledged, and how much it lost cannot be asked now ({Why}); it is NOT captured yet, trying again (SQL Server keeps its log meanwhile)", name, sink.Name, failure);
+                undecided[name] = $"the destination lost what it acknowledged, and cannot be asked now how much: {failure}";
+                continue;
+            }
+            decision = state == ReceiptState.Lost ? Reconciliation.AfterLoss(cp, told, holding, encoder.Options.PartitionKey != PartitionKeyMode.Database) : new(cp.Rewound());
+            if (decision.Position is { } earlier)
             {
                 var safe = cp.Safe is { } s && earlier.LastCommitLsn == s.CommitLsn && earlier.RestartLsn == (s.Held ? s.CommitLsn : s.RestartLsn);
                 var stays = earlier.LastCommitLsn == cp.LastCommitLsn && earlier.RestartLsn == cp.RestartLsn;
                 _log.LogCritical("{Database}: {Sink} does not have what it acknowledged; publishing again from {Back}{How} (the position was {Position})", name, sink.Name, earlier.LastCommitLsn,
                     safe ? ", the safe position" : stays ? ", the position: it still holds every change up to it (its newest change of the stream is newer)"
                     : $", the transaction of the newest change it still has (it lost more than what was published since the safe position {cp.Safe?.CommitLsn.ToString() ?? "(none)"}), read again from {earlier.RestartLsn}", cp.LastCommitLsn);
+                if (decision.Gap is { } extent)
+                {
+                    var why = $"the destination ({sink.Name}) lost what it had acknowledged, and {extent}";
+                    _log.LogCritical("{Database}: CAPTURED CHANGES MAY BE MISSING: {Why}. Policy: {Policy}.", name, why, options.Settings.OnGap);
+                    if (options.Gaps is not null)
+                        await options.Gaps.RecordAsync(new CaptureGap(name, cp.Incarnation, default, earlier.RestartLsn, LogContinuity.Unknown, why, DateTimeOffset.UtcNow), options.Settings.OnGap == GapPolicy.Resync, ct);
+                }
+                else if (!safe && !stays && holding?.Newest is { } newest)
+                {
+                    // back further than the safe position, the log still reaching back: rows of loads are not in the log, and those that ended after the newest
+                    // change it still has may be among what it lost (what ended before was stored before that change)
+                    loadsSince[name] = ChangeFacts.Of(newest.Payload)?.CommitTime is { } t && DateTimeOffset.TryParse(t, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var at)
+                        ? at - options.ReleaseInterval * 2 - TimeSpan.FromMinutes(1) : DateTimeOffset.MinValue;
+                }
                 positions[name] = earlier;
                 back.Add(earlier);
             }
@@ -721,7 +783,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
                 // what began before the record the log begins with now may be gone (released by somebody else, also behind the position): the gap reaches
                 // up to it, and reading starts there, so that a truncation before the first read is noticed, too
                 var oldest = await oldestOf(name);
-                var none = cp.Safe is not null || held.ContainsKey(name); // it told: it holds no change of the stream any more
+                var none = cp.Safe is not null || told; // it told: it holds no change of the stream any more
                 var why = none ? "it holds no change of the stream any more" : "there is no safe position yet";
                 _log.LogCritical("{Database}: {Sink} does not have what it acknowledged, and {Why}; publishing everything again that SQL Server still holds, from {Oldest}", name, sink.Name, why, oldest);
                 if (options.Gaps is not null)
@@ -733,14 +795,16 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
             }
         }
         // the loads first: once the positions are saved nothing says any more that anything was lost
-        var lost = states.Where(s => s.Value == ReceiptState.Lost).Select(s => s.Key).ToList();
+        var lost = states.Where(s => s.Value == ReceiptState.Lost && !undecided.ContainsKey(s.Key)).Select(s => s.Key).ToList();
         if (options.SnapshotRequests is { } requests && lost.Count > 0)
         {
             // what it lost it had got shortly before the last position was saved, or after; how long nothing ran since does not matter
             await requests.EnsureTableAsync(ct);
             await requests.RequestAgainAsync(lost, lost.Min(name => lastSaved[name]) - options.ReleaseInterval * 2 - TimeSpan.FromMinutes(1), ct);
+            foreach (var (name, since) in loadsSince) await requests.RequestAgainAsync([name], since, ct);
         }
         if (back.Count > 0) await checkpoints.SaveAsync(back, ct);
+        return undecided;
     }
 
     /// <summary>Adds captures for new (e.g. newly created tenant) databases and drops captures of removed ones.
@@ -755,6 +819,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
         await using (var conn = new SqlConnection(options.ConnectionString))
         {
             await conn.OpenAsync(ct);
+            if (!await SameServerAsync(conn, ct)) return; // the run ends; the next one takes every database over again
             // only what is known about a database without touching it
             await using var cmd = new SqlCommand("""
                 SELECT d.database_id, d.name, '-' + CONVERT(char(17), d.create_date, 121),
@@ -826,24 +891,39 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
         var refs = found.ToDictionary(f => f.Value.Name, f => new DatabaseRef(f.Key, f.Value.Name, f.Value.Incarnation), StringComparer.Ordinal);
         // before anything is sent: did a database go back without a new incarnation (a whole-server restore)? Then it goes on as a new generation of its
         // stream, saved before anything is published under it. One whose log cannot be asked is not started now: it may have gone back
-        var (went, notChecked) = await Reconciliation.ReconcileAsync(positions, refs.Where(r => positions.ContainsKey(r.Key)).ToDictionary(r => r.Key, r => r.Value, StringComparer.Ordinal),
-            sink, encoder.DestinationsOf, new EngineLogHistory(options.ConnectionString), checkpoints, options.Gaps, options.Settings.OnGap, ct, options.Workers);
+        var (went, notChecked, notCompared) = await Reconciliation.ReconcileAsync(positions, refs.Where(r => positions.ContainsKey(r.Key)).ToDictionary(r => r.Key, r => r.Value, StringComparer.Ordinal),
+            sink, cp => encoder.QueryOf(cp.Database, cp.Incarnation, cp.Receipt), new EngineLogHistory(options.ConnectionString), checkpoints, options.Gaps, options.Settings.OnGap, ct, options.Workers);
         var wentBack = new HashSet<string>(StringComparer.Ordinal);
         foreach (var (name, why) in went)
         {
             _log.LogCritical("{Database}: IT WENT BACK TO AN EARLIER STATE, recorded as a gap: {Why}. Policy: {Policy}.", name, why, options.Settings.OnGap);
             wentBack.Add(name);
         }
+        var held = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var (name, error) in notChecked)
         {
             positions.Remove(name);
+            held[name] = error.Message;
             if (_notOpened.TryAdd(name, error.Message)) _log.LogError(error, "{Database}: it cannot be told whether it went back to an earlier state, so it is NOT captured yet; trying again (SQL Server keeps its log meanwhile)", name);
             _notOpened[name] = error.Message;
         }
-        await CheckReceiptsAsync(positions, found.Values.ToDictionary(f => f.Name, f => f.Incarnation, StringComparer.Ordinal), async name => await OldestAsync(await openAsync(), refs[name], ct), ct);
+        foreach (var name in positions.Keys) _notCompared.TryRemove(name, out _);
+        foreach (var (name, _) in notCompared) _notCompared[name] = 0;
+        // once per run and database, the first few by name and the rest counted: after a while without changes every database of a stream with a MaxAge is here
+        var fresh = notCompared.Where(n => _notComparedWhy.TryAdd(n.Database, n.Why)).ToList();
+        foreach (var (name, why) in fresh.Take(5))
+            _log.LogWarning("{Database}: NOT COMPARED with the destination: {Why}; whether the server went back to an earlier state is told from the log alone (a position that went back with it is not noticed)", name, why);
+        if (fresh.Count > 5)
+            _log.LogWarning("{Count} database(s) in all were not compared with the destination (the first ones above; NotCompared in health): a position that went back with the server is not noticed for them", fresh.Count);
+        foreach (var (name, why) in await CheckReceiptsAsync(positions, found.Values.ToDictionary(f => f.Name, f => f.Incarnation, StringComparer.Ordinal), async name => await OldestAsync(await openAsync(), refs[name], ct), ct))
+        {
+            positions.Remove(name);
+            held[name] = why;
+            _notOpened[name] = why;
+        }
         foreach (var (id, (name, incarnation, published)) in found)
         {
-            if (_captures.ContainsKey(id) || notChecked.Any(n => n.Database == name)) continue;
+            if (_captures.ContainsKey(id) || held.ContainsKey(name)) continue;
             var database = new DatabaseRef(id, name, incarnation);
             var cp = positions.GetValueOrDefault(name);
             StartPosition start;

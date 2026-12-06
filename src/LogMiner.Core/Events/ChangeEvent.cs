@@ -60,11 +60,15 @@ public sealed class ChangeEvent
     /// </summary>
     public string MessageId(string server)
     {
-        var source = $"{Uri.EscapeDataString(server)}:{Uri.EscapeDataString(Table.Database)}:{IncarnationId(Incarnation)}";
+        var source = StreamIdPrefix(server, Table.Database, Incarnation);
         return SnapshotId is null
-            ? string.Create(CultureInfo.InvariantCulture, $"{source}:{CommitLsn}:{Sequence}")
-            : string.Create(CultureInfo.InvariantCulture, $"{source}:snap:{SnapshotRead}:{Op switch { ChangeOp.LoadBegin => "begin", ChangeOp.LoadEnd => "end", _ => Sequence.ToString(CultureInfo.InvariantCulture) }}");
+            ? string.Create(CultureInfo.InvariantCulture, $"{source}{CommitLsn}:{Sequence}")
+            : string.Create(CultureInfo.InvariantCulture, $"{source}snap:{SnapshotRead}:{Op switch { ChangeOp.LoadBegin => "begin", ChangeOp.LoadEnd => "end", _ => Sequence.ToString(CultureInfo.InvariantCulture) }}");
     }
+
+    /// <summary>What every message id of a stream (server, database, and its identity) begins with, its changes', its loads' and its heartbeats'.</summary>
+    public static string StreamIdPrefix(string server, string database, string incarnation) =>
+        $"{Uri.EscapeDataString(server)}:{Uri.EscapeDataString(database)}:{IncarnationId(incarnation)}:";
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> IncarnationIds = new(StringComparer.Ordinal);
 

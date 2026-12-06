@@ -45,7 +45,7 @@ public sealed class EventEncoder(EncoderOptions options)
         return new SinkMessage
         {
             Database = e.Table.Database,
-            Stream = e.SnapshotId is null ? $"{e.Table.Database}#{e.Incarnation}" : null,
+            Stream = e.SnapshotId is null ? $"{e.Table.Database}#{e.Incarnation}" : null, // QueryOf asks for it
             Position = e.SnapshotId is null ? SqlServerPosition.Of(e.CommitLsn, e.Sequence) : null,
             Destination = _destinations.GetOrAdd((e.Table.Database, e.Table.Schema, e.Table.Table, e.Op), k => Render(k.Database, k.Schema, k.Table, k.Op)),
             Key = KeyFor(e),
@@ -126,7 +126,7 @@ public sealed class EventEncoder(EncoderOptions options)
             Kind = SinkMessageKind.Heartbeat,
             Destination = Options.HeartbeatDestinationTemplate.Replace("{server}", Token(Options.ServerName), StringComparison.Ordinal).Replace("{db}", Token(database), StringComparison.Ordinal),
             Key = database,
-            MessageId = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{Uri.EscapeDataString(Options.ServerName)}:{Uri.EscapeDataString(database)}:{ChangeEvent.IncarnationId(incarnation)}:hb:{sentAt}"),
+            MessageId = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{ChangeEvent.StreamIdPrefix(Options.ServerName, database, incarnation)}hb:{sentAt}"),
             Payload = buffer.WrittenMemory,
             ContentType = "application/json",
             Headers = [new("lm-db", HeaderValue(database)), new("lm-op", "h")],
@@ -183,6 +183,16 @@ public sealed class EventEncoder(EncoderOptions options)
     public string DestinationsOf(string database) => string.Join('.', Options.DestinationTemplate.Split('.').Select(part =>
         part.Contains("{schema}", StringComparison.Ordinal) || part.Contains("{table}", StringComparison.Ordinal) || part.Contains("{op}", StringComparison.Ordinal) ? "*"
         : part.Replace("{server}", Token(Options.ServerName), StringComparison.Ordinal).Replace("{db}", Token(database), StringComparison.Ordinal)));
+
+    /// <summary>What a destination is asked about a stream (<see cref="ISink.NewestChangesAsync"/>): where its changes go, what the ids of its identity begin
+    /// with, and the receipt stored with its position.</summary>
+    public StreamQuery QueryOf(string database, string incarnation, string? receipt) =>
+        new(DestinationsOf(database), $"{database}#{incarnation}", ChangeEvent.StreamIdPrefix(Options.ServerName, database, incarnation), receipt);
+
+    /// <summary>Several databases share the destinations of the template (no part of it renders the database's name without a table's or an operation's in
+    /// it, <see cref="DestinationsOf"/>): a destination then finds a database's newest change among every database's, and cannot tell when it meets another's.</summary>
+    public bool DestinationsShared => !Options.DestinationTemplate.Split('.').Any(part => part.Contains("{db}", StringComparison.Ordinal)
+        && !part.Contains("{schema}", StringComparison.Ordinal) && !part.Contains("{table}", StringComparison.Ordinal) && !part.Contains("{op}", StringComparison.Ordinal));
 
     /// <summary>Why a destination template cannot work, or null.</summary>
     public static string? TemplateProblem(string template)
