@@ -48,6 +48,16 @@ internal static class ThrowawayLab
 
     public static async Task<List<object?[]>> RowsAsync(string sql, string db = "master")
     {
+        // right after the server started, a database that reports itself online may still refuse to be opened (904)
+        for (var attempt = 1; ; attempt++)
+        {
+            try { return await RowsOnceAsync(sql, db); }
+            catch (SqlException ex) when (ex.Number == 904 && attempt < 30) { await Task.Delay(1000); }
+        }
+    }
+
+    private static async Task<List<object?[]>> RowsOnceAsync(string sql, string db)
+    {
         await using var conn = new SqlConnection(TestServer.ConnectionString(db));
         await conn.OpenAsync();
         await using var cmd = new SqlCommand(sql, conn) { CommandTimeout = 120 };
@@ -204,8 +214,9 @@ internal sealed class LabContainer
             {
                 await using var conn = new SqlConnection(TestServer.ConnectionString() + ";Pooling=false");
                 await conn.OpenAsync();
-                await using var cmd = new SqlCommand($"SELECT COUNT(*) FROM sys.databases WHERE name IN ({names}) AND state = 0", conn);
-                if ((int)(await cmd.ExecuteScalarAsync())! == databases.Count()) { SqlConnection.ClearAllPools(); return; }
+                // ours online, and none still being recovered (a query that touches one fails while the server starts up: error 904)
+                await using var cmd = new SqlCommand($"SELECT COUNT(*) - 1000 * (SELECT COUNT(*) FROM sys.databases WHERE state = 2) FROM sys.databases WHERE name IN ({names}) AND state = 0", conn);
+                if ((int)(await cmd.ExecuteScalarAsync())! == databases.Count()) { await Task.Delay(2000); SqlConnection.ClearAllPools(); return; }
                 last = "databases not online yet";
             }
             catch (SqlException ex) { last = ex.Message; }
