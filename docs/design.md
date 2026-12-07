@@ -212,8 +212,8 @@ SQL Server log ──read──> DatabaseCapture ──SendAsync──> [SpoolSi
    is durable the transaction acknowledged before the newest takes its place. Found after the review of the reconciliation: it was made releasable, every
    release was refused (`sp_repldone failed ... (is a CDC capture job or Log Reader Agent running?)`) until the next transaction, released 3.16 s after
    it, so a quiet database kept the log of what was published again held, and `PostgresSinkTests.What_an_older_backup_lost_is_published_again` failed in
-   about a third of runs (*measured*: 1 of 3 and 1 of 6 before; 10 of 10 after, no refusal; the model refuses such a release as SQL Server does and found
-   it at random, `Log_is_released_only_at_a_commit`). A `Latest` start point names no transaction either (the record before the end of the log):
+   about a third of runs (*measured*: 1 of 3 before, and the next one with the refusal in its log; 10 of 10 after, 9 of them through that path,
+   no refusal; the model refuses such a release as SQL Server does and found it at random, `Log_is_released_only_at_a_commit`). A `Latest` start point names no transaction either (the record before the end of the log):
    `sp_repldone` at it was accepted on the lab and released nothing (*measured*: `log_end_lsn` was the first slot of a block, so the point was slot 0,
    where there is no record, and SQL Server's oldest unreleased transaction stayed); it is not made releasable any more, and what such a start passed
    over is released with the first transaction released after it, as it was. Another stream than the one the receipt is of is a recorded gap
@@ -616,37 +616,6 @@ same work, the position's own transaction is not in the log at its commit; with 
 another time), a `Broken` gap and a new generation, every row written after the restore published, no id or position for two changes, nothing passed
 over; the consumer's copy differs from the table only in the 10 rows of the lost history, which the load deletes (the engine alone, without loads, in
 this test).
-
-### Heartbeats
-Optional, off by default (`Heartbeat:IntervalSeconds`, as Debezium's `heartbeat.interval.ms`): a database's stream says how far it has read, also when
-nothing of it changes, and a consumer or an alert can tell a quiet database from a stuck one. The claim of a heartbeat: *the log was read through LSN X by
-a read that began at T, and every change committed at or before X that is published at all was acknowledged by the destination before this message*.
-That is progress, not completeness: what is inside a recorded gap is not published. The format and how to use it: [nats.md](nats.md#heartbeats).
-* **Sent from the pump, not from a timer.** Only at the end of a pump is it known what was read and that all of it was acknowledged, and a reader that is
-  stuck or faulted then goes silent by itself, which is the alarm. A heartbeat goes out after a read that reached the end of the log on disk, with
-  nothing ready or being prepared, not during a `Latest` catch-up and not while that holds for its start point (nothing is promised before it is
-  durable), and at most once per interval. The interval is counted from the last try, not the last success, so a destination that refuses heartbeats is
-  not asked at every pump. The engine reads a database whose heartbeat is due even if its log was not written (the sweep comes every 30 s; an
-  incremental read costs 0.09 ms). A transaction whose commit had completed before a heartbeat's read began is at or before its LSN (*tested* on the lab,
-  `HeartbeatEngineTests`).
-* **On the database's key, after its data was acknowledged.** No other call of the key is then unacknowledged, so the sink's ordering rule holds, and the
-  heartbeat is stored behind every change it speaks of. It is awaited like data; a failure is counted (`logminer_heartbeat_failures_total`) and **never
-  faults the stream**: the data before it is acknowledged already. It is never a receipt, never the newest message a new connection is checked against,
-  never an event, transaction or load (*tested*: the pipeline model, JetStream).
-* **Not through a spool.** A spool forwards strictly in order, so a heartbeat the destination refuses would hold up every database behind it. With
-  `AckOn=Delivered` heartbeats go to the destination directly: what came before them was acknowledged because the destination has it. With
-  `AckOn=Spooled` an acknowledgement only means "on this disk", the claim would be false at the destination, and heartbeats are off (a warning at start;
-  the spool refuses them).
-* **JetStream** keeps the newest of each database: heartbeats carry `Nats-Rollup: sub` when the stream allows roll-ups (read at every connect; a
-  stream logminer creates allows them), on a subject that can never be a table's (it has another number of parts, or the service does not start: a
-  roll-up purges the rest of its subject). A subject the stream does not capture, or a roll-up it rejects, fails that heartbeat alone (*tested*). What a
-  stream that allows roll-ups allows everybody who may publish to it (*measured*, nats-server 2.15.3): one message with `Nats-Rollup: sub` purges its
-  subject, a table's too, and one with `Nats-Rollup: all` the whole stream. The audit looks at the newest acknowledged message of each database only, so
-  it notices such a loss only when one of those is among it (`NO LOG IS RELEASED`): nobody but logminer may publish there.
-* **The action query** (`Heartbeat:ActionQuery`, Debezium's `heartbeat.action.query`) runs a statement in every captured database once per interval, on
-  a connection of its own, in the database's context with its identity checked as for every other statement there, with a command timeout. Failures
-  are counted and logged once a minute at most, never fatal. With a CDC-enabled table it makes quiet databases publish changes, which also keeps their
-  bookmarks fresh (*Bounded*, above). It writes to every captured database.
 
 ### Heartbeats
 Optional, off by default (`Heartbeat:IntervalSeconds`, as Debezium's `heartbeat.interval.ms`): a database's stream says how far it has read, also when
