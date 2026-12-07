@@ -80,7 +80,10 @@ Implement `ISink` (in `LogMiner.Core/Sinks`) and an `ISinkProvider`. What the pi
   again through a consumer; `PostgresSink` keeps the newest change of each stream in `streams`, with its row, replaced only by a higher position.
   A sink that wraps another (a spool, a recorder, a test double around a real sink) forwards it: the interface has a default, so the build does not
   notice one that does not, and the wrapped destination would then say nothing (`SpoolSink` forwards it and adds what an earlier run with
-  `AckOn=Spooled` left on its disk). A sink that cannot answer keeps the default: `FileSink`, and `CollectingSink` of `tests/LogMiner.TestPlugins`,
+  `AckOn=Spooled` left on its disk). Asked with `StreamQuery.Lost` (the destination does not have what it acknowledged, and the source asks how far
+  back it went), a wrapper that holds what the destination is to store yet answers with the destination's own holding: what it holds itself is not a
+  prefix of what the destination stored (`SpoolSink` drops it, and answers "cannot tell" for a database whose records it handed over before it was
+  asked: they may be stored behind the destination's new end). A destination ignores the flag. A sink that cannot answer keeps the default: `FileSink`, and `CollectingSink` of `tests/LogMiner.TestPlugins`,
   which shows that a sink with only the required members works (its databases are logged as not compared, and counted in
   `logminer_databases_not_compared`).
 - **Heartbeats.** A message of kind `Heartbeat` says a stream is alive and carries no data. It comes alone in its call, on a key of its own that no
