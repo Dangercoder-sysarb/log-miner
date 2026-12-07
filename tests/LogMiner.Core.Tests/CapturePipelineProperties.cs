@@ -220,6 +220,22 @@ public class CapturePipelineProperties
         Assert.Equal(1, m.WentBack);
     }
 
+    /// <summary>
+    /// The capture outlives a restore of the server (the positions kept elsewhere, a change acknowledged after the last save) and saves its position before
+    /// its run ends: nothing is released on the restored server. Found with the restore model's random rules (the coverage test; ReproduceFailure
+    /// "AXicnYxRCgAgCEN92JfQgbr/xTKNID+d4OBtbInL8KdppAlwg4HEPWAVaAVU0NiY/9hRNDZ95AEq"): the model saved and released in one step there, and released the
+    /// transaction acknowledged before the newest on a log that ends before it. SQL Server refuses that (error 9003, measured on lmlab2); the engine does
+    /// not send it: it saves positions apart from releases, and asks whether SQL Server started again before it releases.
+    /// </summary>
+    [Fact]
+    public void A_capture_that_outlives_a_restore_releases_nothing_on_the_restored_server()
+    {
+        using var m = new RestoreMachine(3, 1);
+        m.RestoredUnderACaptureThatSavesBeforeItsRunEnds();
+        m.Settle();
+        Assert.Equal(1, m.WentBack);
+    }
+
     /// <summary>The restore model reaches what it is about: each way of going back, each way of noticing it, and restarts that notice nothing.</summary>
     [Fact]
     public void Restore_model_reaches_the_interesting_scenarios()
@@ -1221,13 +1237,20 @@ public class CapturePipelineProperties
         /// <summary>The first sp_repldone that SQL Server refuses: beyond what is released, at a record that is no commit ("The specified LSN
         /// {00000038:00000150:0002} for repldone log scan is not a replicated commit record", measured on the lab with the position written back to read a
         /// transaction again from its beginning). A commit behind what is released is a no-op (experiments/08); one that is not replicated is taken here
-        /// (not measured; nothing the miner releases is one).</summary>
+        /// (not measured; nothing the miner releases is one). At or beyond the end of the log, error 9003 (measured on lmlab2, at log_end_lsn, two slots,
+        /// 4,000 blocks and three VLFs beyond it: "The log scan number (56:232:1) passed to log scan in database '...' is not valid. This error may indicate
+        /// data corruption ...", and nothing released).</summary>
         public string? ReleaseRefused { get; private set; }
 
         public Task ReleaseAsync(DatabaseRef database, Lsn beginLsn, Lsn commitLsn, CancellationToken ct)
         {
             var durable = _durableCommit();
             if (commitLsn > durable) ReleaseViolation ??= $"sp_repldone({commitLsn}) beyond the durable checkpoint {durable}";
+            if (commitLsn >= End())
+            {
+                ReleaseRefused ??= $"sp_repldone({beginLsn}, {commitLsn}) refused: the log ends at {End()} (released through {ReleasedThrough})";
+                return Task.FromException(new InvalidOperationException($"The log scan number {commitLsn} passed to log scan in database '{database.Name}' is not valid (error 9003)."));
+            }
             if (commitLsn > ReleasedThrough && !_replicatedCommits.Any(c => c.Commit == commitLsn) && !(_log.Count > 0 && commitLsn < _log[0].Lsn)
                 && !_log.Any(r => r.Lsn == commitLsn && r.Operation == LogOperation.CommitXact))
             {
@@ -2485,6 +2508,14 @@ public class CapturePipelineProperties
 
         private void Flush() => Sync(() => CheckpointCoordinator.FlushAsync([_capture], _store, _db, TimeSpan.Zero, null, CancellationToken.None, _remote.ReceiptOf));
 
+        /// <summary>
+        /// What the engine does while its run outlives a restore of the server, before the run ends: a checkpoint may still be saved (positions are saved apart
+        /// from releases, CaptureEngine.CheckpointLoopAsync), and nothing is released (the release loop asks on a new connection whether SQL Server started
+        /// again before it releases, CaptureEngine.ReleaseLoopAsync, and the run ends instead). Found with the model: it saved and released in one step here,
+        /// and released the transaction acknowledged before the newest on the restored server, whose log ends before it (SQL Server refuses that: error 9003).
+        /// </summary>
+        private void SaveBeforeTheRunEnds() => Sync(() => CheckpointCoordinator.SaveAsync([_capture], _store, CancellationToken.None, _remote.ReceiptOf));
+
         [Rule(Weight = 2)] public void BeginTransaction(TestCase tc) => _db.Begin();
         [Rule(Weight = 5)] public void InsertRow(TestCase tc) => _db.InsertOp(tc);
         [Rule(Weight = 2)] public void UpdateRow(TestCase tc) => _db.UpdateOp(tc);
@@ -2523,6 +2554,24 @@ public class CapturePipelineProperties
         }
 
         private void Publish(int n) { for (var i = 0; i < n; i++) { _db.CommitNewInsert(); while (PumpOnce()) { } Flush(); } }
+
+        /// <summary>A change published and saved, a copy of the disks, a second published and saved, a third acknowledged and not saved; the server back from
+        /// the copy, the positions not; the capture outlives the restore and saves its position before its run ends.</summary>
+        public void RestoredUnderACaptureThatSavesBeforeItsRunEnds()
+        {
+            Publish(1);
+            var copy = _db.Snapshot();
+            Publish(1);
+            _db.CommitNewInsert();
+            while (PumpOnce()) { }
+            var saved = _store.Current!.LastCommitLsn;
+            Assert.True(_capture.AcknowledgedCommit > saved, $"the premise: acknowledged beyond the saved position {saved}");
+            _db.Restore(copy);
+            _restores++;
+            SaveBeforeTheRunEnds();
+            Assert.True(_store.Current!.LastCommitLsn > saved && saved >= _db.LogEnd, $"the premise: saved after the restore beyond {saved}, and the log ends before that at {_db.LogEnd}");
+            Restart();
+        }
 
         /// <summary>Three changes, a copy of the disks with the positions on it, four more; the server back from the copy (noticed: a new generation); some
         /// published under it; the server back from the same copy again, and the applications write before the miner starts.</summary>
@@ -2653,7 +2702,7 @@ public class CapturePipelineProperties
                 // that read on, its position inside the restored log, published under its identity what the destination already had from the lost history
                 // (stored, not acknowledged). DatabaseCapture's own refusal of a position beyond the end of the log: A_whole_server_restore_is_noticed_once.
                 Cover("restore(capture outlives it)");
-                if (tc.Draw(Generators.Booleans(), "a checkpoint before the run ends")) Flush();
+                if (tc.Draw(Generators.Booleans(), "a checkpoint before the run ends")) SaveBeforeTheRunEnds();
                 Restart();
                 return;
             }

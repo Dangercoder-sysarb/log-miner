@@ -214,7 +214,13 @@ SQL Server log ──read──> DatabaseCapture ──SendAsync──> [SpoolSi
    it, so a quiet database kept the log of what was published again held, and `PostgresSinkTests.What_an_older_backup_lost_is_published_again` failed in
    about a third of runs (*measured*: 1 of 3 before, and the next one with the refusal in its log; 10 of 10 after, 9 of them through that path,
    no refusal; the model's server refuses a release beyond what is released at any position that is no commit, `Log_is_released_only_at_a_commit`,
-   which is stricter than SQL Server below: its random rules found a `Latest` start point that way, its fixed case the log held after the loss). A
+   which is stricter than SQL Server below: its random rules found a `Latest` start point that way, its fixed case the log held after the loss; and
+   one at or beyond the end of the log, as SQL Server does: *measured* at `log_end_lsn`, two slots, 4,000 blocks and three VLFs beyond it, error 9003,
+   "The log scan number (56:232:1) passed to log scan in database '...' is not valid. This error may indicate data corruption ...", nothing released.
+   The restore model's random rules then found a release there: a capture that outlived a whole-server restore saved its position before its run
+   ended, and the model saved and released in one step, the transaction acknowledged before the newest, on a log that ends before it. The engine does
+   not send that: it saves positions apart from releases, and its release loop asks on a new connection whether SQL Server started again before it
+   releases; the model now saves only there, `A_capture_that_outlives_a_restore_releases_nothing_on_the_restored_server`). A
    `Latest` start point names no transaction either (the record before the end of the log): `sp_repldone` at it was accepted on the lab and released
    nothing (*measured*: `log_end_lsn` was the first slot of a block, so the point was slot 0, where there is no record, and SQL Server's oldest
    unreleased transaction stayed); it is not made releasable any more, and what such a start passed over is released with the first transaction
