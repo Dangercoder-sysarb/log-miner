@@ -430,6 +430,47 @@ public class StreamVerifierTests
         }
     }
 
+    /// <summary>
+    /// One statement inserts a row onto key 2 and deletes the row that had it, or moves that row on to key 3, the insert logged first: a MERGE on a
+    /// heap with a nonclustered primary key (measured, tests/LogMiner.IntegrationTests/KeyChangeTests.cs, a hash join), here while the table's first
+    /// load runs. The row that had key 2 was there unseen; its change is no before image that differs, and the next loads' rows are no missing
+    /// insert. Before, the verifier took the inserted row for the only one on key 2 and reported both on the real stream (BeforeImage, then
+    /// LoadRowNotInStream).
+    /// </summary>
+    [Theory]
+    [InlineData("deleted")]
+    [InlineData("moved on")]
+    public void A_row_inserted_onto_a_key_whose_unseen_row_leaves_in_the_same_transaction_is_no_difference(string leaves)
+    {
+        Marker("begin");
+        Change("c", "{\"id\":2}", null, "{\"id\":2,\"v\":\"m\"}", block: ++_block, seq: 0);
+        if (leaves == "deleted") Change("d", "{\"id\":2}", "{\"id\":2,\"v\":\"b\"}", null, block: _block, seq: 1);
+        else Change("u", "{\"id\":3}", "{\"id\":2,\"v\":\"b\"}", "{\"id\":3,\"v\":\"b\"}", block: _block, seq: 1);
+        Marker("end", rows: 0);
+        Assert.True(T().Differences == 0, _v.Report().ToText());
+        (string Key, string Row)[] table = leaves == "deleted" ? [("2", "m")] : [("2", "m"), ("3", "b")];
+        foreach (var load in new[] { "L2", "L3" })
+        {
+            Marker("begin", load);
+            foreach (var (key, v) in table) Row($"{{\"id\":{key}}}", $"{{\"id\":{key},\"v\":\"{v}\"}}", load);
+            Marker("end", load, rows: table.Length);
+            Assert.True(T().Differences == 0 && T().RowsInState == table.Length, $"{load}: {_v.Report().ToText()}");
+        }
+        Assert.Equal((Verdict.Verified, 2L), (T().Verdict, T().LoadsCompared));
+    }
+
+    /// <summary>The same once the table's state is complete: the row on key 2 is known, so a delete of another row there is a change that is missing.</summary>
+    [Fact]
+    public void A_row_inserted_onto_a_known_key_whose_delete_names_another_row_is_a_difference()
+    {
+        Marker("begin");
+        Row("{\"id\":2}", "{\"id\":2,\"v\":\"a\"}");
+        Marker("end", rows: 1);
+        Change("c", "{\"id\":2}", null, "{\"id\":2,\"v\":\"m\"}", block: ++_block, seq: 0);
+        Change("d", "{\"id\":2}", "{\"id\":2,\"v\":\"b\"}", null, block: _block, seq: 1);
+        Assert.Equal((1L, 1L), (T().Differences, T().ByKind[DifferenceKind.BeforeImage]));
+    }
+
     [Fact]
     public void A_key_too_long_to_keep_still_tells_its_rows_apart()
     {

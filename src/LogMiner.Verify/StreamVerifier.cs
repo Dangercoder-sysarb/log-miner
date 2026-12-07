@@ -234,9 +234,10 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
         {
             var address = t.Rows.Find(ka, ha);
             if (address >= 0) Displace(t, ka, address, doc, in e, sequence);
-            else if (!t.Complete && op == (byte)'u')
+            else if (!t.Complete)
             {
-                // a row moves onto a key the stream said nothing about yet: there may be a row, whose own change follows in this transaction
+                // a row moves onto, or is inserted on, a key the stream said nothing about yet: there may be a row, whose own change follows in
+                // this transaction (a MERGE on a heap logs the insert of a row before the delete of the row that had its key: KeyChangeTests)
                 (t.Displaced ??= new Dictionary<byte[], Displaced>(Bytes.Comparer)).TryAdd(ka.ToArray(), new Displaced(-1, [], "", sequence));
                 if (!t.Db.Pending.Contains(t)) t.Db.Pending.Add(t);
             }

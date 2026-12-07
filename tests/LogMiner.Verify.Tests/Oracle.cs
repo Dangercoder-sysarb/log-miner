@@ -157,8 +157,9 @@ internal sealed class Oracle
             if (!t.Rows.TryGetValue(ka, out var rows))
             {
                 t.Rows.Add(ka, rows = []);
-                if (!t.Complete && e.Op == 'u') db.OntoUnknown.Add((t, ka));
-                if (!t.Complete && e.Op == 'u' && leaves) db.MovedOnto.Add((t, ka));
+                // a row inserted on such a key is as one that came from another: a row may have been there (a MERGE that inserts first)
+                if (!t.Complete) db.OntoUnknown.Add((t, ka));
+                if (!t.Complete && (e.Op == 'c' || leaves)) db.MovedOnto.Add((t, ka));
             }
             else if (t.Maybe.Contains(ka) && (e.Op == 'c' || leaves))
             {
