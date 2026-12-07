@@ -3,7 +3,7 @@ namespace LogMiner.Capture;
 /// <summary>How loud a line of the availability check is; the host writes it at the log level of the same name.</summary>
 public enum NoticeLevel { Information, Warning, Error }
 
-/// <summary>What SQL Server says about availability groups and failover clustering, asked once at the start of every run.</summary>
+/// <summary>What SQL Server says about availability groups and failover clustering, asked at the start of every run and every few minutes while it lasts.</summary>
 /// <param name="HadrEnabled">SERVERPROPERTY('IsHadrEnabled') is 1: the instance may host availability replicas.</param>
 /// <param name="Clustered">SERVERPROPERTY('IsClustered') is 1: a failover cluster instance.</param>
 /// <param name="InGroup">The databases whose sys.databases.replica_id is not null: they take part in an availability group (by name, as sys.databases has it).</param>
@@ -18,13 +18,14 @@ public sealed record AvailabilityLine(NoticeLevel Level, string? Key, string Tex
 
 /// <summary>What an answer means.</summary>
 /// <param name="Lines">The lines to log, those this process has written already left out.</param>
-/// <param name="CapturedInGroup">Captured databases in an availability group (the gauge); null: not known, the check could not be made.</param>
-public sealed record AvailabilityVerdict(IReadOnlyList<AvailabilityLine> Lines, int? CapturedInGroup);
+/// <param name="OursInGroup">Databases of logminer's in an availability group (the gauge): those it captures or should capture, and the state database; null:
+/// not known, the check could not be made.</param>
+public sealed record AvailabilityVerdict(IReadOnlyList<AvailabilityLine> Lines, int? OursInGroup);
 
 /// <summary>
 /// logminer does not support availability groups or failover cluster instances yet (design.md, "Availability groups and failover cluster instances"), and
-/// nobody should find that out in production. Once per run the SQL Server source asks SQL Server, and this decides what the answer means: the lines to log and
-/// the gauge. It changes nothing about how logminer captures, and refuses nothing.
+/// nobody should find that out in production. Every run of the SQL Server source asks SQL Server at its start and every few minutes after, and this decides what
+/// the answer means: the lines to log and the gauge. It changes nothing about how logminer captures, and refuses nothing.
 /// </summary>
 public static class AvailabilityCheck
 {
@@ -32,7 +33,8 @@ public static class AvailabilityCheck
     public const string Docs = "docs/design.md, \"Availability groups and failover cluster instances\"";
 
     /// <param name="answer">What SQL Server said.</param>
-    /// <param name="captured">The databases the run captures, and those it should capture and cannot open now (by name, as sys.databases has it).</param>
+    /// <param name="captured">The databases the run captures, and those it should capture and cannot open now or are not online (by name, as sys.databases has
+    /// it).</param>
     /// <param name="stateDatabase">The state database (null: positions are kept in a file).</param>
     /// <param name="said">The keys of the lines this process has written already.</param>
     public static AvailabilityVerdict Decide(AvailabilityAnswer answer, IEnumerable<string> captured, string? stateDatabase, IReadOnlySet<string> said)
@@ -63,8 +65,9 @@ public static class AvailabilityCheck
                 $"destination before anything is sent), but that is not tested on a cluster; see {Docs}");
         if (answer.HadrEnabled && ours.Count == 0 && !stateInGroup)
             Say(NoticeLevel.Information, "hadr", "Always On availability groups are enabled on this instance (IsHadrEnabled = 1); no captured database is in one, nor " +
-                $"the state database (asked at the start of every run; logminer does not support them yet: {Docs})");
-        return new(lines, ours.Count);
+                $"the state database (asked again every few minutes, and a database that joins one is reported then; logminer does not support them yet: {Docs})");
+        // the state database counts as well: in a group alone, it is still something of logminer's in one (once, if it is captured too)
+        return new(lines, ours.Count + (stateInGroup && !ours.Contains(stateDatabase!, StringComparer.Ordinal) ? 1 : 0));
     }
 
     /// <summary>The check could not be made (a timeout, a connection or a permission that failed): one warning, every time, and the gauge is not known.</summary>

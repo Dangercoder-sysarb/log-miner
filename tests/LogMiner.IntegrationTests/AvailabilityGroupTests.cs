@@ -12,9 +12,11 @@ using Xunit;
 namespace LogMiner.IntegrationTests;
 
 /// <summary>
-/// The check for availability groups and failover cluster instances (docs/design.md): once per run, never in the way of it. Without a server: each line once
-/// per process, the gauge of the last check, and a check that throws, does not answer, or is cut short by the process stopping. On the lab: a server without
-/// availability groups says nothing and counts 0, and a run whose check fails (a forced error, a statement that does not come back) captures as before.
+/// The check for availability groups and failover cluster instances (docs/design.md): at the start of every run and every few minutes while it lasts, never in
+/// the way of it. Without a server: each line once per process, the gauge of the last check, a check that throws, does not answer, or is cut short by the process
+/// stopping, and a run's checks: asked again with the databases of the moment, tried again sooner after a failure, which is said once. On the lab: a server
+/// without availability groups says nothing and counts 0, a run whose check fails (a forced error, a statement that does not come back) captures as before, and
+/// an included database that is not online is checked, with the run's own gauge.
 /// </summary>
 public sealed class AvailabilityGroupTests : IAsyncLifetime
 {
@@ -91,6 +93,58 @@ public sealed class AvailabilityGroupTests : IAsyncLifetime
         var faulted = new AvailabilityGroupCheck((_, _) => Task.FromException<AvailabilityAnswer>(new TimeoutException("SqlClient's own")), TimeSpan.FromSeconds(5));
         await faulted.RunAsync(["tenant_1"], null, lines, CancellationToken.None);
         Assert.Contains(lines.About("could not check"), w => w.Text.Contains("SqlClient's own", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// A run asks again: tenant_2 comes online (it is captured from then on) and is in a group, tenant_3 joins a group during the run. Each is reported at the
+    /// next check, which asks with the databases of that moment, and each check's count goes to the run's gauge; the run ending ends its checks. Found by a
+    /// review: asked once at the start of a run, neither was reported in that run.
+    /// </summary>
+    [Fact]
+    public async Task A_run_asks_again_with_the_databases_of_the_moment()
+    {
+        var (answer, databases) = (InGroup("tenant_1", "tenant_2"), new[] { "tenant_1", "tenant_3" });
+        var asked = 0;
+        var check = new AvailabilityGroupCheck((_, _) => { Interlocked.Increment(ref asked); return Task.FromResult(Volatile.Read(ref answer)); }, TimeSpan.FromSeconds(5),
+            interval: TimeSpan.FromMilliseconds(100), retry: TimeSpan.FromMilliseconds(100));
+        var lines = new Lines();
+        var counts = new ConcurrentQueue<int?>();
+        using var stop = new CancellationTokenSource();
+        var watching = check.WatchAsync(() => Volatile.Read(ref databases), null, lines, counts.Enqueue, stop.Token, CancellationToken.None);
+        await UntilAsync(() => counts.Contains(1), "the first check", lines);
+        Assert.Equal(["tenant_1"], lines.All.Select(l => l.Text.Split(' ')[0]));
+        Volatile.Write(ref databases, ["tenant_1", "tenant_2", "tenant_3"]); // tenant_2 came online
+        await UntilAsync(() => counts.Contains(2), "tenant_2 counted", lines);
+        Volatile.Write(ref answer, InGroup("tenant_1", "tenant_2", "tenant_3")); // tenant_3 joined a group
+        await UntilAsync(() => counts.Contains(3), "tenant_3 counted", lines);
+        Assert.Equal(["tenant_1", "tenant_2", "tenant_3"], lines.All.Select(l => l.Text.Split(' ')[0]));
+        Assert.All(lines.All, l => Assert.Equal(LogLevel.Error, l.Level));
+        await stop.CancelAsync();
+        await watching.WaitAsync(TimeSpan.FromSeconds(10));
+        var after = Volatile.Read(ref asked);
+        await Task.Delay(300);
+        Assert.Equal(after, Volatile.Read(ref asked)); // nothing asked after the run ended
+    }
+
+    /// <summary>A run's check that fails is tried again after the retry, not the interval, and is a warning once until a check answers; the run's gauge is not
+    /// known meanwhile. A failure after an answer is said again.</summary>
+    [Fact]
+    public async Task A_run_s_check_that_fails_is_tried_again_soon_and_said_once_until_one_answers()
+    {
+        var asked = 0;
+        var check = new AvailabilityGroupCheck((_, _) => Interlocked.Increment(ref asked) is 4 ? Task.FromResult(InGroup("tenant_1")) : throw new InvalidOperationException("forced"),
+            TimeSpan.FromSeconds(5), interval: TimeSpan.FromMilliseconds(500), retry: TimeSpan.FromMilliseconds(20));
+        var lines = new Lines();
+        var counts = new ConcurrentQueue<int?>();
+        using var stop = new CancellationTokenSource();
+        var watching = check.WatchAsync(() => ["tenant_1"], null, lines, counts.Enqueue, stop.Token, CancellationToken.None);
+        await UntilAsync(() => counts.Count >= 5, "five checks", lines);
+        await stop.CancelAsync();
+        await watching.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(new int?[] { null, null, null, 1, null }, counts.Take(5));
+        var warnings = lines.About("could not check for availability groups: forced.");
+        Assert.True(warnings.Count == 2, lines.ToString()); // once for the first three, once after the answer
+        Assert.Equal(LogLevel.Error, lines.About("tenant_1 is IN AN AVAILABILITY GROUP").Single().Level);
     }
 
     /// <summary>A check that never comes back, not even when it is told to stop (as a client library may not, within its own timeouts), is given up after the
@@ -197,12 +251,13 @@ public sealed class AvailabilityGroupTests : IAsyncLifetime
         public void Starting(string why) { }
     }
 
-    /// <summary>A run of the SQL Server source as the service has it (state database, lease, engine), with this check.</summary>
-    private static async Task<(SqlServerSource Source, MemorySink Sink)> StartAsync(string server, string db, string state, AvailabilityGroupCheck check, Lines lines, TimeSpan within)
+    /// <summary>A run of the SQL Server source as the service has it (state database, lease, engine), with this check (and <paramref name="also"/> included).</summary>
+    private static async Task<(SqlServerSource Source, MemorySink Sink)> StartAsync(string server, string db, string state, AvailabilityGroupCheck check, Lines lines, TimeSpan within,
+                                                                                    string? also = null)
     {
         var s = new SqlServerSourceSettings
         {
-            ServerName = server, Databases = [db], SelfTest = SelfTestMode.Off, StartPosition = StartPosition.Earliest, CheckpointIntervalMs = 200, ReleaseIntervalMs = 500,
+            ServerName = server, Databases = also is null ? [db] : [db, also], SelfTest = SelfTestMode.Off, StartPosition = StartPosition.Earliest, CheckpointIntervalMs = 200, ReleaseIntervalMs = 500,
             HoldCheckIntervalSeconds = 5,
         };
         s.State.Database = state;
@@ -218,6 +273,63 @@ public sealed class AvailabilityGroupTests : IAsyncLifetime
     }
 
     private static int Changes(MemorySink sink) => sink.Snapshot().Count(m => m.Kind == SinkMessageKind.Change);
+
+    private static double? Gauge(SqlServerSource source) => source.Status.Metrics.SingleOrDefault(m => m.Name == "databases_in_availability_group")?.Value;
+
+    /// <summary>
+    /// An included database that is not online when the run begins (here OFFLINE; after SQL Server starts again, or a failover, RECOVERING) is not captured yet,
+    /// and is checked all the same: its error at the run's start, and it counts. Found by a review: the check asked about captured databases and those that
+    /// could not be opened only, so a database still recovering was captured minutes later and never reported in that run. Then a second run of the process,
+    /// whose check does not answer: its gauge is its own, not known, never the first run's count.
+    /// </summary>
+    [Fact]
+    public async Task An_included_database_that_is_not_online_is_checked_and_each_run_has_its_own_gauge()
+    {
+        var state = $"lm_it_agstate_{_tag}";
+        var offline = $"lm_it_agoff_{_tag}";
+        await TestServer.ExecAsync($"CREATE DATABASE [{state}]; CREATE DATABASE [{offline}];");
+        _databases.Add(state);
+        _databases.Add(offline);
+        await TestServer.ExecAsync($"ALTER DATABASE [{offline}] SET OFFLINE WITH ROLLBACK IMMEDIATE;");
+        var db = await TestServer.CreateDatabaseAsync("CREATE TABLE dbo.t (id int NOT NULL PRIMARY KEY, v int NULL);", "t");
+        _databases.Add(db);
+        var answers = 0;
+        var check = new AvailabilityGroupCheck(async (_, ct) =>
+        {
+            if (Interlocked.Increment(ref answers) == 1) return InGroup(offline);
+            await Task.Delay(Timeout.Infinite, ct);
+            return InGroup();
+        }, TimeSpan.FromSeconds(3));
+        try
+        {
+            var lines = new Lines();
+            var (source, _) = await StartAsync($"ag-{_tag}-off", db, state, check, lines, within: TimeSpan.FromSeconds(60), also: offline);
+            try
+            {
+                await UntilAsync(() => lines.About("IN AN AVAILABILITY GROUP").Count > 0, "no error for the database that is not online", lines);
+                Assert.StartsWith($"{offline} is IN AN AVAILABILITY GROUP", Assert.Single(lines.About("IN AN AVAILABILITY GROUP")).Text, StringComparison.Ordinal);
+                Assert.Equal(1.0, Gauge(source));
+            }
+            finally
+            {
+                await source.StopAsync();
+                await source.DisposeAsync();
+            }
+            var (second, _) = await StartAsync($"ag-{_tag}-off", db, state, check, lines, within: TimeSpan.FromSeconds(60), also: offline);
+            try
+            {
+                Assert.Null(Gauge(second)); // its check has not answered
+                await UntilAsync(() => lines.About("could not check").Count > 0, "no warning of the second run's check", lines);
+                Assert.Null(Gauge(second));
+            }
+            finally
+            {
+                await second.StopAsync();
+                await second.DisposeAsync();
+            }
+        }
+        finally { await TestServer.ExecAsync($"ALTER DATABASE [{offline}] SET ONLINE;"); }
+    }
 
     private static async Task ArrivedAsync(MemorySink sink, int count, Lines lines)
     {

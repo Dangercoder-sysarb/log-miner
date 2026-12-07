@@ -5,29 +5,36 @@ using Microsoft.Extensions.Logging;
 namespace LogMiner.SqlServer;
 
 /// <summary>
-/// Whether the instance is a failover cluster instance and whether a captured database (or the state database) is in an availability group, asked once at the
-/// start of every run (<see cref="AvailabilityCheck"/> decides what the answer means). One per process: a database's line is written once per process, not per
-/// run, and the gauge is the last check's. Never in the way of a run: a task of its own after the take-over, one statement of master on a connection of its own,
-/// a timeout of its own over the whole of it, and whatever goes wrong is one warning. It touches nothing of the capture.
+/// Whether the instance is a failover cluster instance and whether a captured database (or the state database) is in an availability group, asked at the start
+/// of every run and again every few minutes while it lasts (<see cref="WatchAsync"/>; <see cref="AvailabilityCheck"/> decides what the answer means). One per
+/// process: a database's line is written once per process, not per run. Never in the way of a run: a task of its own after the take-over, one statement of
+/// master on a connection of its own, a timeout of its own over the whole of each check, and whatever goes wrong is a warning. It touches nothing of the capture.
 /// </summary>
 public sealed class AvailabilityGroupCheck
 {
     /// <summary>The whole check, connection included.</summary>
     public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(10);
+    /// <summary>How often a run asks again: a database joins a group, or comes online in one, without SQL Server starting again.</summary>
+    public static readonly TimeSpan DefaultInterval = TimeSpan.FromMinutes(5);
+    /// <summary>How soon a run asks again after a check that failed.</summary>
+    public static readonly TimeSpan DefaultRetry = TimeSpan.FromMinutes(1);
 
     private readonly Func<string?, CancellationToken, Task<AvailabilityAnswer>> _ask;
-    private readonly TimeSpan _timeout;
+    private readonly TimeSpan _timeout, _interval, _retry;
     private readonly HashSet<string> _said = new(StringComparer.Ordinal);
     private readonly Lock _gate = new();
     private int _inGroup = -1; // the last check's count; -1: no check answered, or the last one did not
 
     /// <param name="ask">Asks SQL Server (the state database's name, or null); <see cref="ForServer"/> is the real one.</param>
     /// <param name="timeout">How long the whole check may take.</param>
-    public AvailabilityGroupCheck(Func<string?, CancellationToken, Task<AvailabilityAnswer>> ask, TimeSpan timeout)
+    /// <param name="interval">How often a run asks again (<see cref="DefaultInterval"/>).</param>
+    /// <param name="retry">How soon after a check that failed (<see cref="DefaultRetry"/>).</param>
+    public AvailabilityGroupCheck(Func<string?, CancellationToken, Task<AvailabilityAnswer>> ask, TimeSpan timeout, TimeSpan? interval = null, TimeSpan? retry = null)
     {
         ArgumentNullException.ThrowIfNull(ask);
         if (timeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(timeout), "the timeout must be positive");
-        (_ask, _timeout) = (ask, timeout);
+        (_ask, _timeout, _interval, _retry) = (ask, timeout, interval ?? DefaultInterval, retry ?? DefaultRetry);
+        if (_interval <= TimeSpan.Zero || _retry <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(interval), "the intervals must be positive");
     }
 
     /// <summary>The check of the instance behind <paramref name="connectionString"/>.</summary>
@@ -37,7 +44,8 @@ public sealed class AvailabilityGroupCheck
         return new((state, ct) => AskAsync(connectionString, state, limit, ct), limit);
     }
 
-    /// <summary>Captured databases in an availability group at the last check; null: no check has answered in this process, or the last one did not.</summary>
+    /// <summary>Databases of logminer's in an availability group at the last check of the process; null: no check has answered, or the last one did not. (The
+    /// gauge is the run's own: <see cref="WatchAsync"/> reports each of its checks.)</summary>
     public int? InAvailabilityGroup => Volatile.Read(ref _inGroup) is var n and >= 0 ? n : null;
 
     /// <summary>
@@ -70,17 +78,53 @@ public sealed class AvailabilityGroupCheck
     }
 
     /// <summary>
-    /// Asks, logs what the answer means, and keeps the count for the gauge. Never throws, and returns once the timeout has passed even if the client library does
-    /// not give up by then (its connect timeout is whole seconds; a cancelled command may not end at once). <paramref name="ct"/>: the process stops, and a check
-    /// that it cancels says nothing.
+    /// The checks of one run: the first at once, then every interval (after a check that failed, sooner: the retry), each with the databases the run captures or
+    /// should capture at that moment (<paramref name="databases"/>), until <paramref name="stop"/> (the run ends: an old run's checks must not go on) or
+    /// <paramref name="ct"/> (the process stops). A database that joins a group during a run, or that was not online when the run began, is reported within an
+    /// interval (found by a review: asked once at the start of a run, tenant databases added to a group days later were never reported in that run, nor databases
+    /// still recovering when it began, while the information line said that none was in one). A check that fails is a warning once, until one answers again.
+    /// <paramref name="report"/> gets the count of every check (null: not known). Never throws.
     /// </summary>
-    /// <param name="captured">The databases the run captures, and those it should and cannot open now.</param>
+    public async Task WatchAsync(Func<IReadOnlyCollection<string>> databases, string? stateDatabase, ILogger log, Action<int?> report, CancellationToken stop, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(databases);
+        ArgumentNullException.ThrowIfNull(log);
+        ArgumentNullException.ThrowIfNull(report);
+        using var ending = CancellationTokenSource.CreateLinkedTokenSource(stop, ct);
+        var failed = false;
+        while (!ending.IsCancellationRequested)
+        {
+            try
+            {
+                var count = await CheckAsync(databases(), stateDatabase, log, sayFailure: !failed, ending.Token);
+                if (ending.IsCancellationRequested) return;
+                failed = count is null;
+                report(count);
+            }
+            catch (Exception) when (ending.IsCancellationRequested) { return; }
+            catch (Exception) { failed = true; } // the run's lists or the gauge: never the run's business
+            try { await Task.Delay(failed ? _retry : _interval, ending.Token); }
+            catch (OperationCanceledException) { return; }
+        }
+    }
+
+    /// <summary>
+    /// Asks, logs what the answer means, and keeps the count. Never throws, and returns once the timeout has passed even if the client library does not give up
+    /// by then (its connect timeout is whole seconds; a cancelled command may not end at once). <paramref name="ct"/>: the process stops, and a check that it
+    /// cancels says nothing. A check that fails is a warning every time (<see cref="WatchAsync"/> says it once until one answers).
+    /// </summary>
+    /// <param name="captured">The databases the run captures, and those it should and cannot open now or are not online.</param>
     /// <param name="stateDatabase">The state database (null: positions are kept in a file).</param>
     /// <param name="log">Where the lines go.</param>
     /// <param name="ct">The process stops.</param>
-    public async Task RunAsync(IReadOnlyCollection<string> captured, string? stateDatabase, ILogger log, CancellationToken ct)
+    /// <returns>The databases of logminer's in a group; null: not known (the check failed, or was cut short).</returns>
+    public Task<int?> RunAsync(IReadOnlyCollection<string> captured, string? stateDatabase, ILogger log, CancellationToken ct) =>
+        CheckAsync(captured, stateDatabase, log, sayFailure: true, ct);
+
+    private async Task<int?> CheckAsync(IReadOnlyCollection<string> captured, string? stateDatabase, ILogger log, bool sayFailure, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(log);
+        int? count = null;
         try
         {
             AvailabilityVerdict verdict;
@@ -96,7 +140,7 @@ public sealed class AvailabilityGroupCheck
                     lock (_gate) said = _said.ToHashSet(StringComparer.Ordinal);
                     verdict = AvailabilityCheck.Decide(answer, captured, stateDatabase, said);
                 }
-                catch (Exception) when (ct.IsCancellationRequested) { return; }
+                catch (Exception) when (ct.IsCancellationRequested) { return null; }
                 catch (Exception) when (limit.IsCancellationRequested || asking is { IsCompleted: false })
                 {
                     // given up on by the timeout (whatever a cancelled command throws then); a timeout the client library reports by itself before is its own message
@@ -114,11 +158,12 @@ public sealed class AvailabilityGroupCheck
                 }
             }
             var lines = new List<AvailabilityLine>();
+            count = verdict.OursInGroup;
             lock (_gate)
             {
-                Volatile.Write(ref _inGroup, verdict.CapturedInGroup ?? -1);
+                Volatile.Write(ref _inGroup, count ?? -1);
                 foreach (var line in verdict.Lines)
-                    if (line.Key is null || _said.Add(line.Key)) lines.Add(line); // two runs' checks at once (a run that failed within the timeout) say it once
+                    if (line.Key is null ? sayFailure : _said.Add(line.Key)) lines.Add(line); // two runs' checks at once (a run that failed within the timeout) say it once
             }
             foreach (var line in lines)
                 log.Log(line.Level switch { NoticeLevel.Error => LogLevel.Error, NoticeLevel.Warning => LogLevel.Warning, _ => LogLevel.Information }, "{Availability}", line.Text);
@@ -129,6 +174,7 @@ public sealed class AvailabilityGroupCheck
             try { log.LogWarning("could not check for availability groups: {Error}", ex.Message); }
             catch (Exception e) when (e is not OutOfMemoryException) { }
         }
-        catch (Exception) when (ct.IsCancellationRequested) { }
+        catch (Exception) when (ct.IsCancellationRequested) { return null; }
+        return count;
     }
 }

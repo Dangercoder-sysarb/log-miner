@@ -86,6 +86,8 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
     public IReadOnlyCollection<(string Database, string Reason)> NotOpened => _notOpened.Select(x => (x.Key, x.Value)).ToArray();
     /// <summary>Databases the filter includes that cannot be captured as they are (offline, read-only, CDC not enabled), as of the last refresh.</summary>
     public IReadOnlyCollection<(string Database, string Reason)> NotCapturable { get; private set; } = [];
+    /// <summary>The reason in <see cref="NotCapturable"/> of a database whose CDC is not enabled (the others: its state, READ_ONLY, SNAPSHOT).</summary>
+    public const string CdcNotEnabled = "CDC is not enabled";
     /// <summary>The longest a read-and-publish has been running: a destination or a server that does not answer.</summary>
     public (string Database, TimeSpan Since)? LongestPump =>
         _pumping.IsEmpty ? null : _pumping.Values.Select(c => (c.Name, System.Diagnostics.Stopwatch.GetElapsedTime(c.PumpStarted))).OrderByDescending(x => x.Item2).Select(x => ((string, TimeSpan)?)x).FirstOrDefault();
@@ -883,7 +885,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
             {
                 var name = r.GetString(1);
                 if (name == SelfTest.DatabaseName || !(options.DatabaseFilter?.Invoke(name) ?? true)) continue;
-                if (!r.IsDBNull(3)) { if (options.DatabaseFilter is not null || r.GetString(3) != "CDC is not enabled") notCapturable.Add((name, r.GetString(3))); }
+                if (!r.IsDBNull(3)) { if (options.DatabaseFilter is not null || r.GetString(3) != CdcNotEnabled) notCapturable.Add((name, r.GetString(3))); }
                 else listed.Add((r.GetInt32(0), name, r.GetString(2).Replace(" ", "", StringComparison.Ordinal), r.GetBoolean(4)));
             }
         }

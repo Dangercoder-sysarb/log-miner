@@ -86,7 +86,8 @@ public sealed class SqlServerSourceProvider : ISourceProvider
 /// One run of the SQL Server source: the state store and its lease (or a file), the self-test, the doorbell and the capture engine over every
 /// included database of the instance. The engine starts the sink once the lease is held. The log of the included databases is sampled from the start of
 /// the run, also while it waits for the lease: the standby says who holds the log while the active instance is gone or stuck. Once the engine has taken the
-/// databases over, whether one of them is in an availability group, or the instance is a failover cluster instance, is asked once (<paramref name="availability"/>).
+/// databases over, whether one of them is in an availability group, or the instance is a failover cluster instance, is asked, and again every few minutes while
+/// the run lasts (<paramref name="availability"/>).
 /// </summary>
 public sealed class SqlServerSource(SqlServerSourceSettings settings, string connectionString, SourceContext context, LogHolds? holds = null, AvailabilityGroupCheck? availability = null) : ISource
 {
@@ -103,6 +104,11 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
     private TimeSpan _heartbeats;
     private DateTimeOffset? _leaseAcquired;
     private CancellationTokenSource? _sampling;
+    /// <summary>Ends the run's checks of availability groups.</summary>
+    private CancellationTokenSource? _watching;
+    /// <summary>Databases of logminer's in an availability group at this run's last check; -1: none has answered in this run, or the last one did not (a count
+    /// of the run before, the check being the process's, would say more than is known: found by a review).</summary>
+    private int _inGroup = -1;
 
     public async Task<int?> StartAsync(ISink sink, ISourceHost host, CancellationToken ct)
     {
@@ -255,11 +261,12 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
         _log.LogInformation("logminer starting: server {Server}, sink {Sink}, scope {Scope}, start {Start}", s.ServerName, sink.Name, s.Scope, s.StartPosition);
         await _engine.StartAsync(ct);
         _log.LogInformation("capturing {Count} databases", _engine.Captures.Count);
-        // Availability groups and failover cluster instances are not supported yet, and that must not be found out in production: asked once per run, after the
-        // take-over, as a task of its own with a timeout of its own that cannot fail, delay or block the run (docs/design.md). It changes nothing of the capture.
-        var included = _engine.Captures.Select(c => c.Name).Concat(_engine.NotOpened.Select(n => n.Database)).ToArray();
+        // Availability groups and failover cluster instances are not supported yet, and that must not be found out in production: asked after the take-over and
+        // every few minutes while the run lasts (a database joins a group, or comes online in one, without SQL Server starting again), as a task of its own with
+        // a timeout of its own that cannot fail, delay or block the run (docs/design.md). It changes nothing of the capture.
         var state = s.State.Type == StateStoreType.SqlServer ? s.State.Database : null;
-        _ = Task.Run(() => _availability.RunAsync(included, state, _log, ct), CancellationToken.None);
+        var (engine, watching) = (_engine, _watching = new CancellationTokenSource());
+        _ = Task.Run(() => _availability.WatchAsync(() => Included(engine), state, _log, n => Volatile.Write(ref _inGroup, n ?? -1), watching.Token, ct), CancellationToken.None);
         if (_heartbeats > TimeSpan.Zero)
         {
             _log.LogInformation("heartbeats: one per database every {Seconds} s when its stream has caught up, on {Template}", s.Heartbeat.IntervalSeconds, s.Heartbeat.DestinationTemplate);
@@ -282,10 +289,20 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
         if (_sqlState is not null && !await _sqlState.CheckLeaseAsync(ct)) throw new InvalidOperationException("the lease is lost: another instance may be active");
     }
 
+    /// <summary>
+    /// The databases a run captures or should capture, as the check of availability groups counts them: captured, not opened now, and included but not online
+    /// (recovering, restoring, offline, read-only), whose CDC may be enabled. Left out, a database still recovering when the run began (after SQL Server started
+    /// again, or a failover) was captured minutes later and never checked (found by a review). Not one whose CDC is not enabled: it is not captured.
+    /// </summary>
+    internal static string[] Included(CaptureEngine engine) =>
+        [.. engine.Captures.Select(c => c.Name), .. engine.NotOpened.Select(n => n.Database),
+         .. engine.NotCapturable.Where(n => n.Reason != CaptureEngine.CdcNotEnabled).Select(n => n.Database)];
+
     /// <summary>The engine saves what was acknowledged; if it waits for the destination, the host's disposing the sink releases it.</summary>
     public async Task StopAsync()
     {
         _sampling?.Cancel();
+        _watching?.Cancel();
         if (_engine is { } engine) await engine.DisposeAsync();
     }
 
@@ -293,6 +310,7 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
     public async ValueTask DisposeAsync()
     {
         _sampling?.Cancel();
+        _watching?.Cancel();
         switch (_checkpoints)
         {
             case IAsyncDisposable a: await a.DisposeAsync(); break;
@@ -336,7 +354,7 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
                 HeartbeatStale: beats > TimeSpan.Zero && now - (c.LastHeartbeatAt ?? c.Started) > 3 * beats, PublishLag: c.PublishLag, PublishLagAt: c.PublishLagAt)).ToArray();
             var numbers = new EngineNumbers(engine.NotOpened.Count, captures.Count(c => c.UntrackedTables.Count > 0), engine.ForeignReleases.Count, engine.AuditProblem is not null,
                 settings.Signal.Push ? signal is { Pushing: true } : null, signal?.Pushed, signal?.FoundByAudit, engine.BellRetries, settings.ReleaseLog ? LongestReleaseWait(captures)?.Lag ?? TimeSpan.Zero : null,
-                _leaseAcquired, engine.LongestPump?.Since ?? TimeSpan.Zero, engine.NotCompared.Count, _availability.InAvailabilityGroup);
+                _leaseAcquired, engine.LongestPump?.Since ?? TimeSpan.Zero, engine.NotCompared.Count, Volatile.Read(ref _inGroup) is var inGroup and >= 0 ? inGroup : null);
             var metrics = EngineMetrics(numbers);
             // with spooled acknowledgements there are no heartbeat messages, but the action query runs all the same
             var actions = settings.Heartbeat.IntervalSeconds > 0 && !string.IsNullOrWhiteSpace(settings.Heartbeat.ActionQuery);
@@ -368,8 +386,8 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
     /// <param name="Pushing">SQL Server pushes log flushes; null: push is off by setting (Signal:Push=false), so it never will.</param>
     /// <param name="StreamWait">The longest a database's read and publish has been under way (null: not known).</param>
     /// <param name="NotCompared">Captured databases the destination said nothing comparable of at their take-over (<see cref="CaptureEngine.NotCompared"/>).</param>
-    /// <param name="InAvailabilityGroup">Captured databases in an availability group at the last check (<see cref="AvailabilityGroupCheck"/>); null: no check has
-    /// answered in this process, or the last one did not.</param>
+    /// <param name="InAvailabilityGroup">Databases of logminer's in an availability group at the run's last check (<see cref="AvailabilityGroupCheck"/>): those it
+    /// captures or should capture, and the state database; null: no check has answered in this run, or the last one did not.</param>
     internal sealed record EngineNumbers(int NotOpened, int Untracked, int ForeignReleases, bool ReleaseBlocked, bool? Pushing, long? Pushed, long? FoundByAudit, long EarlyReads,
                                          TimeSpan? ReleaseLag, DateTimeOffset? LeaseAcquired, TimeSpan? StreamWait = null, int NotCompared = 0, int? InAvailabilityGroup = null);
 
@@ -382,7 +400,7 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
             e.NotCompared, MetricPlace.Streams, "{database}"));
         // only with a count: before a check has answered, and after one that did not, a number from before would claim more than is known
         if (e.InAvailabilityGroup is { } inGroup)
-            metrics.Add(new("databases_in_availability_group", MetricType.Gauge, "captured databases in an availability group at the last check (at the start of a run), which logminer does not support yet",
+            metrics.Add(new("databases_in_availability_group", MetricType.Gauge, "databases logminer captures, should capture or keeps its state in that are in an availability group at the last check (every few minutes), which logminer does not support yet",
                 inGroup, MetricPlace.Streams, "{database}"));
         metrics.Add(new("databases_with_untracked_tables", MetricType.Gauge, "captured databases with tables that are not CDC-enabled", e.Untracked, MetricPlace.Streams, "{database}"));
         metrics.Add(new("foreign_releases", MetricType.Gauge, "databases whose log somebody else releases", e.ForeignReleases, MetricPlace.Publishing, "{database}"));

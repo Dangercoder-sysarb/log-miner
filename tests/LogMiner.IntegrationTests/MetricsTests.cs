@@ -79,7 +79,7 @@ public sealed class MetricsTests
         # HELP logminer_databases_not_compared captured databases the destination said nothing comparable of at their take-over: a whole-server restore is noticed for them from the log alone
         # TYPE logminer_databases_not_compared gauge
         logminer_databases_not_compared 2
-        # HELP logminer_databases_in_availability_group captured databases in an availability group at the last check (at the start of a run), which logminer does not support yet
+        # HELP logminer_databases_in_availability_group databases logminer captures, should capture or keeps its state in that are in an availability group at the last check (every few minutes), which logminer does not support yet
         # TYPE logminer_databases_in_availability_group gauge
         logminer_databases_in_availability_group 1
         # HELP logminer_databases_with_untracked_tables captured databases with tables that are not CDC-enabled
