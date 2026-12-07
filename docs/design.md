@@ -911,6 +911,12 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
   for gone and the next load's row reported as a missing insert: found by the property tests.) It may
   report too much: when the first message the stream still holds is in the middle of a replay, for DDL that changes a value's text but not its JSON
   kind, for a column dropped and added again. A renamed table is another table.
+* **Open** (read from the code, not measured): the verifier and its tests take an update that moves a row to another key (a `u` with two keys) as
+  something the stream can carry: a heap, or a table clustered on other columns, with a nonclustered primary key, where `TransactionAssembler` makes
+  a `u` of a replicated whole-row `LOP_MODIFY_ROW` whatever its key. [nats.md](nats.md#operations) says a key change arrives as a delete and an
+  insert, measured for a clustered key (`experiments/01-update-logging.sql`). How SQL Server logs a change of a nonclustered primary key of a CDC
+  table, and in which order for several rows in one statement, was not measured. If it is a `u`, a consumer that follows nats.md (`u: upsert after`)
+  keeps the row under its old key too.
 
 ## 5. Self-test: is this SQL Server build understood?
 The log's format is not a documented interface. Before capturing, the service proves once per (SQL Server version, miner build) that it
