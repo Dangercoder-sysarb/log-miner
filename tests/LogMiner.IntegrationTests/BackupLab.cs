@@ -475,13 +475,15 @@ internal sealed class ServiceRig(string natsServer, string prefix = "bk") : IAsy
 
 /// <summary>
 /// The consumer of docs/nats.md, "Writing a consumer", to the letter: a position per (server, db, incarnation), changes at or below it passed over,
-/// load rows upserted without touching it, a whole load deleting what it neither read nor saw changed.
+/// a row taken away as before and put as after, with a row another one arrives on set aside for the transaction (KeyChangeTests), load rows
+/// upserted without touching the position, a whole load deleting what it neither read nor saw changed.
 /// </summary>
 internal sealed class DocsConsumer
 {
     private readonly Dictionary<(string Server, string Db, string Incarnation), (string CommitLsn, int Seq)> _position = [];
     private readonly Dictionary<(string Db, string Table), Dictionary<string, Dictionary<string, string>>> _rows = [];
     private readonly Dictionary<(string Db, string Table), (string Id, HashSet<string> Loaded, HashSet<string> Touched)> _loads = [];
+    private readonly Dictionary<(string Db, string Table), (string Transaction, Dictionary<string, Dictionary<string, string>> Aside, HashSet<string> Written)> _transactions = [];
 
     /// <summary>Changes passed over as repetitions (at or below the position of their stream).</summary>
     public List<string> PassedOver { get; } = [];
@@ -516,8 +518,26 @@ internal sealed class DocsConsumer
                     return;
                 }
                 var key = e.GetProperty("key").GetRawText();
-                if (op == "d") rows.Remove(key);
-                else Upsert(rows, key, e.GetProperty("after"));
+                // what is set aside, and which keys were written, holds for one transaction
+                var transaction = stream.Item3 + "/" + position.Item1;
+                if (!_transactions.TryGetValue((db, table), out var t) || t.Transaction != transaction) _transactions[(db, table)] = t = (transaction, [], []);
+                Dictionary<string, string>? taken = null;
+                if (op != "c")
+                {
+                    // take away the row before: the one set aside under its key, or the one under its key, unless the copy never had it
+                    var before = Row(e.GetProperty("before"));
+                    var from = op == "d" ? key : KeyOf(e.GetProperty("key"), e.GetProperty("before"));
+                    if (t.Aside.TryGetValue(from, out var aside) && Same(aside, before)) t.Aside.Remove(from, out taken);
+                    else if (t.Written.Contains(from) && !(rows.TryGetValue(from, out var there) && Same(there, before))) { }
+                    else rows.Remove(from, out taken);
+                }
+                if (op != "d")
+                {
+                    // a row that is there when another one arrives leaves later in the statement (rows that exchange their keys)
+                    if (rows.TryGetValue(key, out var under)) t.Aside.TryAdd(key, under);
+                    Put(rows, key, e.GetProperty("after"), taken ?? under);
+                    t.Written.Add(key);
+                }
                 _position[stream] = position;
                 if (op != "d" && _loads.TryGetValue((db, table), out var load)) load.Touched.Add(key);
                 break;
@@ -525,7 +545,7 @@ internal sealed class DocsConsumer
             case "r":
             {
                 var key = e.GetProperty("key").GetRawText();
-                Upsert(rows, key, e.GetProperty("after"));
+                Put(rows, key, e.GetProperty("after"), rows.GetValueOrDefault(key));
                 if (_loads.TryGetValue((db, table), out var load) && load.Id == source.GetProperty("snapshot").GetString()) load.Loaded.Add(key);
                 break;
             }
@@ -549,14 +569,27 @@ internal sealed class DocsConsumer
         return c != 0 ? c : a.Seq.CompareTo(b.Seq);
     }
 
-    private static void Upsert(Dictionary<string, Dictionary<string, string>> rows, string key, JsonElement after)
+    /// <summary>The row as after, with the columns that are unavailable in it from <paramref name="keep"/>.</summary>
+    private static void Put(Dictionary<string, Dictionary<string, string>> rows, string key, JsonElement after, Dictionary<string, string>? keep)
     {
-        var row = after.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetRawText());
-        if (rows.TryGetValue(key, out var old))
+        var row = Row(after);
+        if (keep is not null)
             foreach (var (column, value) in row.ToList())
-                if (value.Contains("\"unavailable\"", StringComparison.Ordinal) && old.TryGetValue(column, out var kept)) row[column] = kept;
+                if (Unavailable(value) && keep.TryGetValue(column, out var kept)) row[column] = kept;
         rows[key] = row;
     }
+
+    private static Dictionary<string, string> Row(JsonElement image) => image.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetRawText());
+
+    private static bool Unavailable(string json) => json.Contains("\"unavailable\"", StringComparison.Ordinal);
+
+    /// <summary>"Is before": every column both have is equal, or unavailable on either side.</summary>
+    private static bool Same(Dictionary<string, string> a, Dictionary<string, string> b) =>
+        a.Keys.Intersect(b.Keys).All(c => a[c] == b[c] || Unavailable(a[c]) || Unavailable(b[c]));
+
+    /// <summary>The key of an image, written as the key object is (as TableOracle writes it): the key's columns, their values from the image.</summary>
+    private static string KeyOf(JsonElement key, JsonElement image) =>
+        "{" + string.Join(",", key.EnumerateObject().Select(p => JsonSerializer.Serialize(p.Name) + ":" + image.GetProperty(p.Name).GetRawText())) + "}";
 }
 
 /// <summary>The oracle: what the table holds, as the stream writes it (key object → column → JSON).</summary>

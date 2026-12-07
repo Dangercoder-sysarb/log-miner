@@ -102,7 +102,7 @@ An insert, the first of two in one transaction:
 | Field | |
 |---|---|
 | `op` | `c` insert, `u` update, `d` delete, `r` a row of a historical load, `l` a load's marker, `h` a [heartbeat](#heartbeats). Consumers ignore operations they do not know. |
-| `key` | The primary key (or unique clustered index) columns of the row, from `after` (from `before` for a delete). `null` for a table without one, and for load markers. |
+| `key` | The primary key (or unique clustered index) columns of the row, from `after` (from `before` for a delete). `null` for a table without one, and for load markers. A `u` can have another key in `before`: the row moved there ([operations](#operations)). |
 | `before` | The whole row before the change: `u` and `d`. Otherwise `null`. |
 | `after` | The whole row after the change: `c`, `u` and `r`. Otherwise `null`. |
 | `load` | Only on `l`: `{"id", "phase": "begin" \| "end", "rows"}` (`rows` at the end). |
@@ -133,14 +133,43 @@ An update carries both images:
   "source": { ..., "commit_lsn": "0000003D:00000570:0003", "seq": 0, "txn_size": 1 } }
 ```
 
-**An update that changes the key arrives as a delete and an insert** of the same transaction (`UPDATE dbo.orders SET id = 3 WHERE id = 2`):
+**An update that changes the key** arrives as SQL Server logs it, and that depends on whether the primary key is the clustered index (*measured*,
+SQL Server 2022 CU28: `experiments/43-heap-key-change.sql`, and through logminer with TDE on, `KeyChangeTests`):
+
+- **The primary key is the clustered index** (as in `dbo.orders`): a delete and an insert of the same transaction
+  (`UPDATE dbo.orders SET id = 3 WHERE id = 2`):
+
+  ```json
+  { "op": "d", "key": { "id": 2 }, "before": { "id": 2, "customer": "Grace", ... }, "after": null, "source": { ..., "commit_lsn": "0000003D:00000578:0005", "seq": 0, "txn_size": 2 } }
+  { "op": "c", "key": { "id": 3 }, "before": null, "after": { "id": 3, "customer": "Grace", ... }, "source": { ..., "commit_lsn": "0000003D:00000578:0005", "seq": 1, "txn_size": 2 } }
+  ```
+
+- **The primary key is not the clustered index** (a heap, or a table clustered on other columns, with a nonclustered primary key): SQL Server changes
+  the row where it is, and the change is a `u` whose `before` has the old key and whose `after`, and `key`, have the new one. From a heap
+  `dbo.h (id int NOT NULL PRIMARY KEY NONCLUSTERED, v varchar(10) NOT NULL)` (a real message of `KeyChangeTests`, shortened),
+  `UPDATE dbo.h SET id = 105 WHERE id = 101`:
+
+  ```json
+  { "op": "u", "key": { "id": 105 }, "before": { "id": 101, "v": "a" }, "after": { "id": 105, "v": "a" }, "source": { ..., "table": "h", "commit_lsn": "0000002E:00000268:0006", "seq": 0, "txn_size": 1 } }
+  ```
+
+**Rows that exchange their keys in one statement** are one `u` per row, in the order SQL Server changes them, and between the two, two rows have the
+same key. `UPDATE dbo.h SET id = CASE id WHEN 201 THEN 202 ELSE 201 END WHERE id IN (201, 202)` moves row `(201, a)` onto key 202 while row
+`(202, b)` is still there, then that row onto key 201:
 
 ```json
-{ "op": "d", "key": { "id": 2 }, "before": { "id": 2, "customer": "Grace", ... }, "after": null, "source": { ..., "commit_lsn": "0000003D:00000578:0005", "seq": 0, "txn_size": 2 } }
-{ "op": "c", "key": { "id": 3 }, "before": null, "after": { "id": 3, "customer": "Grace", ... }, "source": { ..., "commit_lsn": "0000003D:00000578:0005", "seq": 1, "txn_size": 2 } }
+{ "op": "u", "key": { "id": 202 }, "before": { "id": 201, "v": "a" }, "after": { "id": 202, "v": "a" }, "source": { ..., "commit_lsn": "0000002E:00000270:0008", "seq": 0, "txn_size": 2 } }
+{ "op": "u", "key": { "id": 201 }, "before": { "id": 202, "v": "b" }, "after": { "id": 201, "v": "b" }, "source": { ..., "commit_lsn": "0000002E:00000270:0008", "seq": 1, "txn_size": 2 } }
 ```
 
-That is how SQL Server logs it. Consumers should not expect a `u` with two different keys.
+With a clustered primary key the same statement is two `u` that keep their keys and exchange the other values (`(201, a)` to `(201, b)`, `(202, b)`
+to `(202, a)`; for two rows alike in every other column, two `u` whose `before` and `after` are the same). Rows shifted onto each other's keys
+(`SET id = id + 1` over keys 1 to 3) are, with a nonclustered primary key, a `u` per row onto the key of the row that follows; with a clustered one,
+a `d` of key 1, a `u` that keeps its key for keys 2 and 3, and a `c` of key 4.
+
+A `u` is the change of one row: the row that was `before` is now `after`. When the keys differ, the row has left `before`'s key, and a row that is
+still under `after`'s key leaves it later in the same statement. Upserting `after` alone keeps the row under its old key as well;
+[Writing a consumer](#writing-a-consumer) applies it so that the copy ends with the table's rows.
 
 A transaction that is rolled back (or the part of one undone by a savepoint rollback) publishes nothing.
 
@@ -353,8 +382,15 @@ for each message, in stream order (one database's messages in order):
       c, u, d:
           pos = (source.commit_lsn, source.seq)          # strings compare in log order
           if pos <= position[stream]: acknowledge; continue    # a duplicate: applied before, changes nothing below
-          c: upsert after          u: upsert after (keep columns that are {"unavailable": true})
-          d: delete key
+          if source.commit_lsn != that of the table's previous change: aside = {}, written = {}   # per table, for one transaction
+          u, d: take away the row before; b = its key (a d: key; a u: the key columns' values in before)
+                if aside has b and aside[b] is before:     taken = remove aside[b]
+                elif b in written and rows[b] is not before:  taken = none   # the copy never had it (below)
+                else:                                      taken = remove rows[b]
+          c, u: if rows has key and aside has no key: aside[key] = rows[key]   # it leaves later in this statement
+                rows[key] = after, its columns that are {"unavailable": true} from taken
+                            (none taken: from the row that was under key)
+                add key to written
           position[stream] = pos
           if the table has an open load: add key to its touched keys (c, u)
       r:  upsert after                                  # position untouched
@@ -372,7 +408,34 @@ for each message, in stream order (one database's messages in order):
     acknowledge
 ```
 
-This is what `logminer-verify` does (`src/LogMiner.Verify/StreamVerifier.cs`).
+A row *is* `before` when every column both have is equal; a value `{"unavailable": true}` on either side matches.
+
+This is what `logminer-verify` does (`src/LogMiner.Verify/StreamVerifier.cs`), which keeps the row of the one case below that cannot be told as one
+that may not be there, until a load says ([design.md](design.md#comparing-tables-with-the-stream)).
+
+**Why `aside` and `written`.** A `u` is the change of one row: the row that was `before` is now `after`. With a clustered primary key a `u` keeps its
+key and nothing is ever set aside: the recipe is then "upsert `after`; delete a `d`'s key". With a nonclustered primary key (a heap, or a table
+clustered on other columns) a `u` can move its row to another key ([operations](#operations)), and of rows that exchange their keys in one statement
+the first arrives on a key whose row has not moved yet: that row is set aside until its own `u` takes it away. Each way was applied to the real stream
+of every case of `KeyChangeTests` (one row; two rows exchanging their keys; two such rows alike in every other column; a key changed and changed back
+in one transaction; an inserted row whose key changes in its transaction; three rows shifted onto the next key; off-row values), from a copy that held
+the table's rows, and compared with the table (*measured*, SQL Server 2022 CU28 on Linux, TDE on):
+- `u: upsert after` (this page before) keeps the row under its old key too: one row, changed and changed back, the insert, the shift. In an exchange
+  it gives each row the other row's off-row values.
+- Delete before's key, then upsert `after`, message by message: in an exchange or a shift it deletes the row the message before wrote there.
+- Delete before's key only if the row there is `before`, then upsert `after`: loses one of two alike rows that exchange their keys, and leaves an
+  off-row value unavailable in an exchange.
+- The recipe above: right in every case, with a clustered primary key, a heap and a table clustered on another column.
+
+**Before the copy is whole** (before the table's first whole load has ended, when the stream began after rows were there), one case cannot be told:
+two rows alike in every other column that exchange their keys in one statement publish exactly what one row moved onto the other key and back in two
+statements of one transaction publishes (`(1, x)` to `(2, x)`, then `(2, x)` to `(1, x)`). A copy that has row 2 tells them apart; one that does not
+takes them for the move and back, and lacks row 2. A load that reads while they change does not bring it (it leaves out the rows a change touched
+while it read). The next load that begins after the change reads it. `written` is for such a copy too: a row that a `u` moved onto a key the copy
+had nothing under is not taken away by the `u` of the row that was there unseen (without it, an exchange or a shift of rows the copy lacks loses the
+rows that moved: *measured*). *Measured* with the first load reading the rows while they changed: the recipe
+was wrong in that case only, and right after the next load; `u: upsert after` was wrong in two others (changed and changed back, the insert whose key
+changed), which the next load corrected too: its end deletes what it neither read nor saw changed.
 
 A heartbeat's claim holds for the history it was read in. When the whole server is put back to an earlier state and nothing captured was published
 after the backup (only other tables were written, and heartbeats went out), the database keeps its incarnation (nothing it published is reused by the
