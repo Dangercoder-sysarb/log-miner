@@ -1638,7 +1638,7 @@ public class CapturePipelineProperties
                 if (_useSpool && !_spoolDelivered) return "a heartbeat through a spool that acknowledges what is on its own disk";
                 if (!_db.LastReadReachedEnd || _db.LastReadThrough != through)
                     return $"a heartbeat says the log was read through {through}, but the read before it {(_db.LastReadReachedEnd ? $"ended at {_db.LastReadThrough}" : "did not reach the end of the log")}";
-                if (_start == StartPosition.Latest && _store.First is null) return "a heartbeat before the start point of a Latest start was durable";
+                if (_store.First is null) return "a heartbeat before the start point was durable";
                 var acknowledged = new HashSet<(Lsn Commit, int Seq)>();
                 foreach (var a in _remote.Acknowledged)
                 {
@@ -1647,7 +1647,8 @@ public class CapturePipelineProperties
                     var src = change.RootElement.GetProperty("source");
                     acknowledged.Add((Lsn.Parse(src.GetProperty("commit_lsn").GetString()!), src.GetProperty("seq").GetInt32()));
                 }
-                var since = _start == StartPosition.Latest ? _store.First!.LastCommitLsn : default;
+                // what the start point promises: for Earliest every transaction that was not released when it was made
+                var since = _start == StartPosition.Latest ? _store.First!.LastCommitLsn : _releasedBeforeTheStart;
                 foreach (var e in _db.Expected)
                     if (e.CommitLsn <= through && e.CommitLsn > since && !InGap(e.CommitLsn) && !_db.GoneBeforeStart.Contains(e.CommitLsn) && !acknowledged.Contains((e.CommitLsn, e.Seq)))
                         return $"a heartbeat says the log was read through {through} and everything up to there is acknowledged, but {e} is not";
@@ -2583,10 +2584,11 @@ public class CapturePipelineProperties
             var sw = Stopwatch.StartNew();
             while (sw.Elapsed < TimeSpan.FromSeconds(10))
             {
+                var holding = _capture.HoldingForBaseline; // a pump that holds for the start point does nothing yet: not the end of the work
                 var more = PumpOnce();
                 Flush();
                 var spoolDrained = !_useSpool || _spool!.DeliveredSeq >= _spool.LastSeq;
-                if (!more && _capture.State != CaptureState.Faulted && spoolDrained && _capture.AcknowledgedCommit >= LastCommittedLsn()) break;
+                if (!more && !holding && _capture.State != CaptureState.Faulted && spoolDrained && _capture.AcknowledgedCommit >= LastCommittedLsn()) break;
                 if (!more) Thread.Sleep(1);
             }
             CheckDelivered(complete: true);
