@@ -870,14 +870,15 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
   of a destination that cannot tell how much it lost not counted, a heartbeat taken for a change by the JetStream look-back, a Postgres schema of four
   tables taken as complete (no `streams`). The gap of a database found restored, counted by the metrics review, is still caught after the merge
   rewrote the take-over.
-* **A position without a transaction (2 of 2 caught):** the position written back to read a transaction again made releasable once more (the model's
+* **A position without a transaction (3 of 3 caught):** the position written back to read a transaction again made releasable once more (the model's
   fixed case, at random as `Log_is_released_only_at_a_commit`, and `PostgresSinkTests`: the refusal in its log), no transaction taking its place (the
-  model's fixed case, and `PostgresSinkTests`: nothing released before the next transaction).
-* **A change stored again after a newer one (7 of 7 caught):** the read back from the last message ending at its first change (the answer before:
+  model's fixed case, and `PostgresSinkTests`: nothing released before the next transaction), the transaction taking its place not required to be
+  below the durable position (the model at random, once in its runs: `sp_repldone` beyond the durable checkpoint).
+* **A change stored again after a newer one (8 of 8 caught):** the read back from the last message ending at its first change (the answer before:
   `ReconciliationTests`, the model's fixed case, `JetStreamSinkTests`; the model's random rules did not catch it in 80 cases), the position bounding
-  the read although there is a receipt (`ReconciliationTests`), JetStream reading each window forward, ignoring the receipt, or trusting one whose
-  sequence holds another message (`JetStreamSinkTests`), the spool answering with the last change it spooled, or passing over a higher one of the
-  destination (`ReconciliationTests`).
+  the read although there is a receipt (`ReconciliationTests`), JetStream reading each window forward, ignoring the receipt, trusting one whose
+  sequence holds another message, or giving up at another database's change on a shared subject (`JetStreamSinkTests`), the spool answering with the
+  last change it spooled, or passing over a higher one of the destination (`ReconciliationTests`).
 * Five of these survived the first run and were only caught after the tests were strengthened (a model that tolerated self-healing faults, no
   `DROP COLUMN` inside a transaction, no real mid-page split, no second capture instance created while down).
 
