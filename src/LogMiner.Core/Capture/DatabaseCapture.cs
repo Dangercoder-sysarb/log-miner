@@ -814,7 +814,15 @@ public sealed class DatabaseCapture
         if (previous is not null || durable is not null)
         {
             var position = durable is null ? default : durable.LastCommitLsn > durable.RestartLsn ? durable.LastCommitLsn : durable.RestartLsn;
-            foreach (var (table, start, known) in schema.CapturedLater(previous, position)) await CapturedLaterAsync(table, start, known, ct);
+            // The first layouts of a run from a position that acknowledged no transaction (a start point, or reading on from one with nothing acknowledged
+            // yet) give the stream its set of tables, as at a start without a position: nothing was published before. Compared with the start point of an
+            // Earliest start (SQL Server's oldest unreleased transaction, which may be days old), every table whose capture began after it would be one
+            // that is captured later: a gap and a load each, at the first start of every database (seen on the lab: in a database set up as the
+            // integration tests do, CDC is enabled on the table after the transaction DBCC OPENTRAN names). A Latest start point is the end of the log:
+            // there it differs only for a table whose capture began between the start and the first layouts (or a restart before anything was saved).
+            var setOfTables = previous is null && durable is { LastBeginLsn.IsZero: true, Held: false };
+            if (!setOfTables)
+                foreach (var (table, start, known) in schema.CapturedLater(previous, position)) await CapturedLaterAsync(table, start, known, ct);
             foreach (var (table, at) in schema.Switched(previous, Lsn.Max(acknowledged, _switchesThrough)))
             {
                 await RecordGapAsync(new CaptureGap(Name, Incarnation, acknowledged, at, LogContinuity.Switched,
