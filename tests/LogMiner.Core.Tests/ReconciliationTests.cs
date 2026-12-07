@@ -203,6 +203,34 @@ public class ReconciliationTests
         Assert.Equal(["a", "b", "c"], failing.Unchecked.Select(n => n.Database).Order()); // not started before it can be asked
     }
 
+    /// <summary>A destination that says how it keeps messages (<see cref="ISink.UnsupportedRetention"/>).</summary>
+    private sealed class Removing(string? unsupported) : ISink
+    {
+        public string Name => "removing";
+        public SinkHealth Health => new(Name, true);
+        public string? UnsupportedRetention => unsupported;
+        public Task StartAsync(CancellationToken ct) => Task.CompletedTask;
+        public ValueTask<Task> SendAsync(IReadOnlyList<SinkMessage> messages, CancellationToken ct) => ValueTask.FromResult(Task.CompletedTask);
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    /// <summary>A spool says what its destination says of how it keeps messages: with the interface's default the source would say nothing of a JetStream
+    /// stream that removes messages by itself behind a spool, and the build would not notice.</summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("the stream T removes messages by itself")]
+    public async Task A_spool_forwards_what_its_destination_says_of_how_it_keeps_messages(string? unsupported)
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "lm-spool-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            await using var spool = new SpoolSink(new Removing(unsupported), new SpoolOptions { Directory = dir });
+            await spool.StartAsync(CancellationToken.None);
+            Assert.Equal(unsupported, ((ISink)spool).UnsupportedRetention);
+        }
+        finally { try { Directory.Delete(dir, recursive: true); } catch (IOException) { } }
+    }
+
     /// <summary>A destination that cannot tell (it does not implement <see cref="ISink.NewestChangesAsync"/>).</summary>
     private sealed class Mute : ISink
     {
