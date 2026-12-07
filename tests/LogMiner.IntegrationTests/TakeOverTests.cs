@@ -1,8 +1,10 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using LogMiner.Capture;
 using LogMiner.Pipeline;
 using LogMiner.Sinks;
 using LogMiner.SqlServer;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace LogMiner.IntegrationTests;
@@ -50,6 +52,25 @@ public sealed class TakeOverTests
         ReleaseLog = false, SweepInterval = TimeSpan.FromSeconds(1), HoldCheckInterval = TimeSpan.FromHours(1), Gaps = gaps,
         Settings = new CaptureSettings { StartPosition = StartPosition.Earliest },
     }, new DmvPollSignal(TestServer.ConnectionString(), TimeSpan.FromMilliseconds(5)), new EventEncoder(new EncoderOptions { ServerName = "it" }), sink, store);
+
+    /// <summary>The same over any number of databases, with what it logs.</summary>
+    private static CaptureEngine Engine(IReadOnlyCollection<string> names, ISink sink, ICheckpointStore store, ILogger? logger = null) => new(new CaptureOptions
+    {
+        ConnectionString = TestServer.ConnectionString(), DatabaseFilter = n => names.Contains(n), Workers = 1, CheckpointInterval = TimeSpan.FromMilliseconds(100),
+        ReleaseLog = false, SweepInterval = TimeSpan.FromSeconds(1), HoldCheckInterval = TimeSpan.FromHours(1),
+        Settings = new CaptureSettings { StartPosition = StartPosition.Earliest },
+    }, new DmvPollSignal(TestServer.ConnectionString(), TimeSpan.FromMilliseconds(5)), new EventEncoder(new EncoderOptions { ServerName = "it" }), sink, store, logger);
+
+    /// <summary>What was logged.</summary>
+    private sealed class Lines : ILogger
+    {
+        private readonly ConcurrentQueue<string> _lines = new();
+        public IReadOnlyList<string> About(string text) => [.. _lines.Where(l => l.Contains(text, StringComparison.Ordinal))];
+        public override string ToString() => string.Join('\n', _lines);
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) => _lines.Enqueue(formatter(state, exception));
+    }
 
     /// <summary>
     /// The destination lost what it acknowledged of A and B, and neither has a safe position to go back to: each publishes again from where its log begins
@@ -152,8 +173,8 @@ public sealed class TakeOverTests
 
     /// <summary>A destination whose memory sink holds what it is sent; asked about <paramref name="slowAbout"/> it takes <paramref name="takes"/> and then cannot
     /// be asked (JetStream: a stream that does not answer, or a permission of its look further back missing); <paramref name="receipts"/>: what it says of
-    /// every receipt.</summary>
-    private sealed class Asked(string? slowAbout = null, TimeSpan takes = default, ReceiptState receipts = ReceiptState.Present) : ISink
+    /// every receipt; of the streams in <paramref name="cannotTell"/> it says nothing (as a sink without the member: it cannot tell what it holds).</summary>
+    private sealed class Asked(string? slowAbout = null, TimeSpan takes = default, ReceiptState receipts = ReceiptState.Present, IReadOnlyCollection<string>? cannotTell = null) : ISink
     {
         public readonly MemorySink Inner = new();
         private int _asked;
@@ -173,6 +194,7 @@ public sealed class TakeOverTests
                 await Task.Delay(takes, ct);
                 answers[slowAbout] = new StreamHolding(null, Failure: "it did not say in time what it holds");
             }
+            foreach (var name in cannotTell ?? []) answers.Remove(name);
             return answers;
         }
         public ValueTask DisposeAsync() => Inner.DisposeAsync();
@@ -271,6 +293,63 @@ public sealed class TakeOverTests
             finally { await engine.DisposeAsync(); }
         }
         finally { await TestServer.DropDatabaseAsync(a); }
+    }
+
+    /// <summary>
+    /// Six databases go on from their positions not compared: the destination cannot tell what it holds of five, and does not hold the message of the sixth's
+    /// receipt any more while it removes messages by itself (and, in the second case, cannot tell of it either). The sixth is named with that reason, the
+    /// others with theirs, the first five by name. Found by a review: both reasons were logged in one list, the first five by name, so after five of the
+    /// others the sixth was only counted, in a sentence of both reasons, and one in both lists was named with the other reason alone.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_database_whose_receipt_cannot_be_checked_is_named_so_whatever_else_is_not_compared(bool cannotTellOfItEither)
+    {
+        var names = new List<string>();
+        try
+        {
+            for (var i = 0; i < 6; i++) names.Add(await TestServer.CreateDatabaseAsync(Ddl, "t"));
+            var a = names[^1];
+            var sink = new Asked(receipts: ReceiptState.NotChecked, cannotTell: cannotTellOfItEither ? names : names[..^1]);
+            var store = new MemoryCheckpointStore();
+            // a first run publishes a change of each and saves their positions
+            var first = Engine(names, sink, store);
+            await first.StartAsync(CancellationToken.None);
+            foreach (var name in names) await TestServer.ExecAsync($"INSERT [{name}].dbo.t VALUES (1, 1);");
+            // each change at the destination, and a position saved since (the destination holding nothing of one is another reason it is not compared)
+            async Task<int> Saved()
+            {
+                var n = 0;
+                foreach (var name in names)
+                    if (sink.Inner.Snapshot().Any(m => m.Kind == SinkMessageKind.Change && m.Database == name) && await store.LoadAsync(name, CancellationToken.None) is { LastCommitLsn.IsZero: false }) n++;
+                return n;
+            }
+            var sw = Stopwatch.StartNew();
+            while (await Saved() < names.Count && sw.Elapsed < TimeSpan.FromSeconds(90)) await Task.Delay(200);
+            await Task.Delay(500); // a checkpoint interval or more
+            await first.DisposeAsync();
+            Assert.Equal(names.Count, await Saved());
+            // with the receipt the destination gave (a memory sink gives none), of the sixth only
+            await store.SaveAsync([(await store.LoadAsync(a, CancellationToken.None))! with { Receipt = "js|T|1|1|x" }], CancellationToken.None);
+            var lines = new Lines();
+            var engine = Engine(names, sink, store, lines);
+            await engine.StartAsync(CancellationToken.None);
+            try
+            {
+                Assert.Equal(names.Order(StringComparer.Ordinal), engine.NotCompared.Order(StringComparer.Ordinal));
+                var told = lines.About("NOT COMPARED with the destination: asked does not hold the message of its receipt any more and removes messages by itself");
+                Assert.True(told.Count == 1 && told[0].StartsWith(a + ":", StringComparison.Ordinal), lines.ToString());
+                Assert.True(lines.About("NOT COMPARED with the destination: the destination (asked) cannot tell what it holds of the stream").Count == 5, lines.ToString());
+                Assert.True(lines.About("database(s) in all were not compared").Count == (cannotTellOfItEither ? 1 : 0), lines.ToString());
+                if (cannotTellOfItEither) Assert.Single(lines.About("6 database(s) in all were not compared with the destination, as it said nothing comparable of them"));
+            }
+            finally { await engine.DisposeAsync(); }
+        }
+        finally
+        {
+            foreach (var name in names) await TestServer.DropDatabaseAsync(name);
+        }
     }
 
     /// <summary>
