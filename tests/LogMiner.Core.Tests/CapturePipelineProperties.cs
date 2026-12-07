@@ -438,6 +438,23 @@ public class CapturePipelineProperties
         m.Settle();
     }
 
+    /// <summary>
+    /// A durable position that names no transaction (a Latest start point here; the position written back after a destination's loss, too) is never
+    /// released: the transaction acknowledged before the newest takes its place, and only when it is below the new durable position. While a position is
+    /// saved more may be acknowledged; the transaction before the newest is then the one being saved (the bookmark) or beyond it (log the destination is not
+    /// known to hold durably). Without that guard (a mutant the model's random rules caught once in their runs) sp_repldone went beyond the durable position.
+    /// </summary>
+    [Fact]
+    public void What_takes_the_place_of_a_position_without_a_transaction_is_below_the_durable_position()
+    {
+        using var m = new PipelineMachine(useSpool: false, preexistingRows: 2); // Latest; no release interval: what is releasable is released at once
+        var saved = m.AcknowledgedTwiceWhileAPositionAfterOneWithoutATransactionIsSaved();
+        m.Log_is_never_released_beyond_the_durable_checkpoint(null!);
+        m.Log_is_released_only_at_a_commit(null!);
+        Assert.True(m.ReleasedThrough < saved, $"released through {m.ReleasedThrough}: the bookmark {saved}, or beyond it");
+        m.Settle();
+    }
+
     /// <summary>Found by the model: the sink fails while a checkpoint is being saved. The stream rewinds to the previous one, then the newer one
     /// becomes durable: the next checkpoint must not claim less.</summary>
     [Fact]
@@ -1923,6 +1940,30 @@ public class CapturePipelineProperties
             Sync(() => flush);               // the second one is durable
             Flush();
         }
+
+        /// <summary>A Latest start point is durable (it names no transaction: the record before the end of the log); a change is acknowledged, and while its
+        /// position is being saved two more are, each in a batch of its own: the transaction acknowledged before the newest is then beyond the position being
+        /// saved. Returns that position's commit.</summary>
+        public Lsn AcknowledgedTwiceWhileAPositionAfterOneWithoutATransactionIsSaved()
+        {
+            Flush(); // the start point is durable
+            Assert.True(_store.Last is { LastBeginLsn.IsZero: true, LastCommitLsn.IsZero: false }, $"the premise: the durable position names no transaction: {_store.Last}");
+            _db.CommitNewInsert();
+            while (PumpOnce()) { }
+            var saving = _capture.AcknowledgedCommit;
+            _store.Arm();
+            var flush = Task.Run(FlushAsync);
+            Sync(() => _store.Entered);
+            for (var i = 0; i < 2; i++) { _db.CommitNewInsert(); while (PumpOnce()) { } }
+            var acknowledged = _capture.AcknowledgedCommit;
+            _store.Open();
+            Sync(() => flush);
+            Assert.True(_store.Last!.LastCommitLsn == saving && acknowledged > _db.ReplicatedCommitBefore(acknowledged) && _db.ReplicatedCommitBefore(acknowledged) > saving,
+                $"the premise: {saving} was saved while two more were acknowledged, up to {acknowledged}");
+            return saving;
+        }
+
+        public Lsn ReleasedThrough => _db.ReleasedThrough;
 
         public int PhantomsFound { get; private set; }
 
