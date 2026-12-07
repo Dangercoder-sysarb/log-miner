@@ -747,7 +747,8 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
         // how far back a destination went that lost what it acknowledged: its receipt says that it did, its newest change of the stream how far
         var lostReceipts = states.Where(s => s.Value == ReceiptState.Lost).Select(s => s.Key).ToList();
         var held = lostReceipts.Count == 0 ? new Dictionary<string, StreamHolding>()
-            : await sink.NewestChangesAsync(lostReceipts.ToDictionary(name => name, name => encoder.QueryOf(name, positions[name].Incarnation, positions[name].Receipt, positions[name].LastCommitLsn), StringComparer.Ordinal), ct);
+            : await sink.NewestChangesAsync(lostReceipts.ToDictionary(name => name, name => encoder.QueryOf(name, positions[name].Incarnation, positions[name].Receipt, positions[name].LastCommitLsn) with { Lost = true },
+                StringComparer.Ordinal), ct);
         var loadsSince = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
         foreach (var (name, state) in states.Where(s => s.Value is ReceiptState.Lost or ReceiptState.OtherDestination))
         {

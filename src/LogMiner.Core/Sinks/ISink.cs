@@ -143,7 +143,11 @@ public interface ISink : IAsyncDisposable
 /// <param name="StoredAt">The stream's stored position as a bound (SQL Server: its last acknowledged commit, with the highest sequence): the source goes on
 /// beyond it, so what the destination stores of the identity after the position was saved is above it, unless the source went back below it since (only
 /// after the destination lost what it acknowledged, or a state from before the position came back; <see cref="NewestChangeScan"/>). Null: none.</param>
-public sealed record StreamQuery(string Destinations, string Stream, string IdPrefix, string? Receipt = null, StreamPosition? StoredAt = null);
+/// <param name="Lost">Asked because the destination does not have what it acknowledged of the stream (<see cref="ReceiptState.Lost"/>), to tell how far back it
+/// went: what the destination itself holds is wanted, a prefix of what it stored. A destination answers as always. A sink in front of one that holds what the
+/// destination is to store yet (<see cref="SpoolSink"/>) answers with the destination's own holding, and with nothing (it cannot tell) when it may have
+/// stored some of that behind the destination's new end: then the destination's newest change is no prefix's.</param>
+public sealed record StreamQuery(string Destinations, string Stream, string IdPrefix, string? Receipt = null, StreamPosition? StoredAt = null, bool Lost = false);
 
 /// <summary>What a destination holds of one stream (<see cref="ISink.NewestChangesAsync"/>).</summary>
 /// <param name="Newest">The newest change of the stream's identity it holds (null: none; or not looked for, when <paramref name="Later"/> says enough).</param>

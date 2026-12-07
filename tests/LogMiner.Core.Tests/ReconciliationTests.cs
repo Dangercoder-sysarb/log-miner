@@ -370,6 +370,222 @@ public class ReconciliationTests
         finally { try { Directory.Delete(dir, recursive: true); } catch (IOException) { } }
     }
 
+    /// <summary>A destination that can be down for writes (it still answers questions), restored from a backup (it keeps the first messages it stored), and
+    /// gives receipts by place: the n-th message it stored, which it no longer has after it went back before it.</summary>
+    private sealed class Restorable : ISink
+    {
+        public readonly MemorySink Stored = new();
+        public volatile bool Down;
+        public string Name => "restorable";
+        public SinkHealth Health => new(Name, !Down);
+        public Task StartAsync(CancellationToken ct) => Task.CompletedTask;
+        public ValueTask<Task> SendAsync(IReadOnlyList<SinkMessage> messages, CancellationToken ct) =>
+            Down ? ValueTask.FromException<Task>(new IOException("connection refused")) : Stored.SendAsync(messages, ct);
+        public string? ReceiptOf(string database) => Stored.Snapshot() is { Count: > 0 } all ? Receipt(all.Count, all[^1].MessageId) : null;
+        private static string Receipt(int place, string id) => $"d|{place.ToString(System.Globalization.CultureInfo.InvariantCulture)}|{id}";
+        public ValueTask<IReadOnlyDictionary<string, ReceiptState>> VerifyAsync(IReadOnlyDictionary<string, string> receipts, CancellationToken ct)
+        {
+            var all = Stored.Snapshot();
+            return ValueTask.FromResult<IReadOnlyDictionary<string, ReceiptState>>(receipts.ToDictionary(r => r.Key, r =>
+                r.Value.Split('|', 3) is ["d", var n, var id] && int.Parse(n, System.Globalization.CultureInfo.InvariantCulture) is var place && place <= all.Count && all[place - 1].MessageId == id
+                    ? ReceiptState.Present : ReceiptState.Lost));
+        }
+        public async ValueTask<IReadOnlyDictionary<string, StreamHolding>> NewestChangesAsync(IReadOnlyDictionary<string, StreamQuery> streams, CancellationToken ct)
+        {
+            var all = Stored.Snapshot();
+            var held = await Stored.NewestChangesAsync(streams, ct);
+            return held.ToDictionary(h => h.Key, h => h.Value.Newest is { } n ? h.Value with { Newest = n with { Receipt = Receipt(all.ToList().FindIndex(m => m.MessageId == n.MessageId) + 1, n.MessageId) } } : h.Value);
+        }
+        public void Restore(int kept)
+        {
+            var first = Stored.Snapshot().Take(kept).ToList();
+            Stored.Clear();
+            Stored.SendAsync(first, CancellationToken.None).AsTask().GetAwaiter().GetResult();
+        }
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    /// <summary>A change of the stream as the encoder writes it (its envelope says where its transaction began).</summary>
+    private static SinkMessage Written(uint block) => new()
+    {
+        Database = "db", Stream = "db#inc1", Position = SqlServerPosition.Of(L(block, 3), 0), Destination = "cdc.s.db.dbo.t", Key = "db",
+        MessageId = $"{ChangeEvent.StreamIdPrefix("s", "db", "inc1")}{L(block, 3)}:0",
+        Payload = Encoding.UTF8.GetBytes($$"""{"op":"c","key":null,"before":null,"after":{},"source":{"server":"s","db":"db","incarnation":"{{ChangeEvent.IncarnationId("inc1")}}","schema":"dbo","table":"t","lsn":"{{L(block, 3)}}","commit_lsn":"{{L(block, 3)}}","begin_lsn":"{{L(block, 1)}}","xid":"0000:00000400","seq":0,"commit_time":"2026-12-06T10:00:00.000Z"},"ts_ms":0}"""),
+    };
+
+    /// <summary>What a consumer that keeps a high-water mark of positions applies of what the destination stored, in its order: a change at or below the mark
+    /// is passed over (docs/nats.md).</summary>
+    private static List<string> Applied(Restorable destination)
+    {
+        StreamPosition? mark = null;
+        var applied = new List<string>();
+        foreach (var m in destination.Stored.Snapshot())
+            if (m is { Kind: SinkMessageKind.Change, Position: { } p } && (mark is null || p > mark.Value)) { applied.Add(m.MessageId[^15..]); mark = p; }
+        return applied;
+    }
+
+    /// <summary>
+    /// A spool whose directory a run with AckOn=Spooled left with records the destination did not have (0x200; acknowledged because they were on its disk),
+    /// switched to Delivered (or one with AckOn=Spooled that keeps the receipt of an earlier Delivered run), and a destination restored from a backup older than
+    /// the safe position: it holds 0x200 only. The receipt is lost, and the stream must go back to the transaction of 0x200, and what is sent again must reach
+    /// the destination before anything the spool held (0x230, never acknowledged by the destination): a consumer that keeps a high-water mark applies every
+    /// change. Found by a review, three ways: the spool answered with 0x230, which it had not delivered, and the stream went back to its safe position only
+    /// (0x210 was neither published again nor a gap); with the destination reachable at start the spool stored 0x230 behind its new end before it was asked,
+    /// so its own answer was 0x230 too; and what was sent again was taken for what the spool held (the ids of records it had delivered were remembered), so
+    /// 0x210 and 0x220 were acknowledged and never stored. With what a Spooled run acknowledged on the disk forwarded before the receipts were checked (no
+    /// hold), how much it lost cannot be told: a recorded gap (with AckOn=Delivered 0x230 is not forwarded at all: it was never acknowledged). A crash after
+    /// the position was written back must not bring the spool's 0x230 back before what is sent again.
+    /// </summary>
+    [Theory]
+    [InlineData(SpoolAck.Delivered, false, true, false)]
+    [InlineData(SpoolAck.Delivered, true, true, false)]
+    [InlineData(SpoolAck.Delivered, true, true, true)]
+    [InlineData(SpoolAck.Delivered, true, false, false)]
+    [InlineData(SpoolAck.Spooled, true, true, false)]
+    [InlineData(SpoolAck.Spooled, true, false, false)]
+    [InlineData(SpoolAck.Spooled, false, true, true)]
+    public async Task A_destination_restored_from_an_older_backup_behind_a_spool_gets_everything_again_in_order(SpoolAck ackOn, bool reachableAtStart, bool hold, bool crash)
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "lm-spool-" + Guid.NewGuid().ToString("N"));
+        var destination = new Restorable { Down = true };
+        var encoder = new EventEncoder(new EncoderOptions { ServerName = "s" });
+        SpoolOptions Options(SpoolAck mode) => new()
+        {
+            Directory = dir, AckOn = mode, RetryMin = TimeSpan.FromMilliseconds(1), RetryMax = TimeSpan.FromMilliseconds(5), CursorFlushInterval = TimeSpan.FromMilliseconds(5),
+            HoldAtStart = hold ? TimeSpan.FromMinutes(5) : TimeSpan.Zero,
+        };
+        async Task DrainAsync(SpoolSink spool)
+        {
+            for (var i = 0; i < 1000 && spool.DeliveredSeq < spool.LastSeq; i++) await Task.Delay(5);
+            Assert.True(spool.DeliveredSeq >= spool.LastSeq, $"delivered {spool.DeliveredSeq} of {spool.LastSeq}");
+            await Task.Delay(50); // the cursor is written
+        }
+        try
+        {
+            // AckOn=Spooled, the destination down: 0x200 acknowledged on the spool's disk
+            await using (var a = new SpoolSink(destination, Options(SpoolAck.Spooled)))
+            {
+                await a.StartAsync(CancellationToken.None);
+                await (await a.SendAsync([Written(0x200)], CancellationToken.None)).WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            // AckOn=Delivered, the destination up: 0x200 delivered, then 0x210 and 0x220, acknowledged by the destination; the receipt saved with 0x220
+            destination.Down = false;
+            string receipt;
+            await using (var b = new SpoolSink(destination, Options(SpoolAck.Delivered)))
+            {
+                await b.StartAsync(CancellationToken.None);
+                await (await b.SendAsync([Written(0x210), Written(0x220)], CancellationToken.None)).WaitAsync(TimeSpan.FromSeconds(10));
+                await DrainAsync(b);
+                receipt = destination.ReceiptOf("db")!;
+                Assert.Equal(3, destination.Stored.Count);
+                destination.Down = true;
+                if (ackOn == SpoolAck.Delivered) _ = await b.SendAsync([Written(0x230)], CancellationToken.None); // never acknowledged
+            }
+            var position = new Checkpoint("db", "inc1", L(0x220, 3), L(0x220, 3), L(0x220, 1), DateTimeOffset.UtcNow, Held: true, Receipt: receipt,
+                Safe: new SafePosition(L(0x210, 3), L(0x210, 3), L(0x210, 1), true));
+            if (ackOn == SpoolAck.Spooled)
+            {
+                // back to AckOn=Spooled, the destination down: 0x230 acknowledged on the disk, and the position moves past it with the receipt it had
+                await using var b2 = new SpoolSink(destination, Options(SpoolAck.Spooled));
+                await b2.StartAsync(CancellationToken.None);
+                await (await b2.SendAsync([Written(0x230)], CancellationToken.None)).WaitAsync(TimeSpan.FromSeconds(10));
+                position = position with { RestartLsn = L(0x230, 3), LastCommitLsn = L(0x230, 3), LastBeginLsn = L(0x230, 1) };
+            }
+            destination.Restore(1);
+            destination.Down = !reachableAtStart;
+            var spool = new SpoolSink(destination, Options(ackOn));
+            try
+            {
+                await spool.StartAsync(CancellationToken.None);
+                await Task.Delay(300); // a forwarder that does not wait has stored what it holds by now
+                // what the engine does before anything is sent: the receipt, then how far back the destination went (CaptureEngine.CheckReceiptsAsync)
+                Assert.Equal(ReceiptState.Lost, (await spool.VerifyAsync(new Dictionary<string, string> { ["db"] = receipt }, CancellationToken.None))["db"]);
+                var held = await spool.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["db"] = encoder.QueryOf("db", "inc1", position.Receipt, position.LastCommitLsn) with { Lost = true } }, CancellationToken.None);
+                var decision = Reconciliation.AfterLoss(position, held.TryGetValue("db", out var holding), holding);
+                if (!hold && reachableAtStart && ackOn == SpoolAck.Spooled)
+                {
+                    // the spool's 0x230, acknowledged on its disk, was stored behind the destination's new end before it was asked: it cannot tell how much it lost
+                    Assert.NotNull(decision.Gap);
+                    return;
+                }
+                Assert.True(decision is { Gap: null, Position: { RestartLsn: var restart, LastCommitLsn: var last } } && restart == L(0x200, 1) && last == L(0x200, 2),
+                    $"back to {decision.Position?.LastCommitLsn} from {decision.Position?.RestartLsn}, gap: {decision.Gap}");
+                if (crash)
+                {
+                    await spool.SimulateCrashAsync(); // after the position written back was saved, before anything was sent again
+                    Assert.False(SpoolSink.HasUndelivered(dir), "what was dropped counts as undelivered");
+                    await spool.DisposeAsync();
+                    spool = new SpoolSink(destination, Options(ackOn));
+                    await spool.StartAsync(CancellationToken.None);
+                    // the position written back keeps the receipt of 0x200, which the destination has
+                    Assert.Equal(ReceiptState.Present, (await spool.VerifyAsync(new Dictionary<string, string> { ["db"] = decision.Position!.Receipt! }, CancellationToken.None))["db"]);
+                }
+                destination.Down = false;
+                // the stream goes on from the transaction of 0x200: everything after its beginning is sent again
+                await (await spool.SendAsync([Written(0x200), Written(0x210), Written(0x220), Written(0x230)], CancellationToken.None)).WaitAsync(TimeSpan.FromSeconds(10));
+                await DrainAsync(spool);
+                Assert.Equal(["00000200:0003:0", "00000210:0003:0", "00000220:0003:0", "00000230:0003:0"], Applied(destination));
+            }
+            finally { await spool.DisposeAsync(); }
+        }
+        finally { try { Directory.Delete(dir, recursive: true); } catch (IOException) { } }
+    }
+
+    /// <summary>
+    /// AckOn=Delivered over a directory a Spooled run left (the marker): the destination acknowledged 0x220 after the last position was saved (at 0x210, with
+    /// its receipt) and lost it (power), and 0x230 was spooled and never delivered. The receipt is there, so the stream goes on from its position and sends
+    /// 0x220 and 0x230 again; 0x220 must be stored again, and before anything of the spool's (0x230 was never acknowledged: the source sends it again, as
+    /// without the marker, where it is deleted). Found by a review: 0x220 was taken for one in the spool (the ids of delivered records were remembered),
+    /// acknowledged and never stored; and with that fixed, 0x230 was forwarded first, so a consumer that keeps a high-water mark passed over 0x220.
+    /// </summary>
+    [Fact]
+    public async Task A_change_lost_after_the_last_saved_position_is_stored_again_before_what_a_Delivered_run_left()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "lm-spool-" + Guid.NewGuid().ToString("N"));
+        var destination = new Restorable { Down = true };
+        SpoolOptions Options(SpoolAck mode) => new()
+        {
+            Directory = dir, AckOn = mode, RetryMin = TimeSpan.FromMilliseconds(1), RetryMax = TimeSpan.FromMilliseconds(5), CursorFlushInterval = TimeSpan.FromMilliseconds(5),
+            HoldAtStart = TimeSpan.FromMinutes(5),
+        };
+        async Task DrainAsync(SpoolSink spool)
+        {
+            for (var i = 0; i < 1000 && spool.DeliveredSeq < spool.LastSeq; i++) await Task.Delay(5);
+            Assert.True(spool.DeliveredSeq >= spool.LastSeq, $"delivered {spool.DeliveredSeq} of {spool.LastSeq}");
+            await Task.Delay(50);
+        }
+        try
+        {
+            await using (var a = new SpoolSink(destination, Options(SpoolAck.Spooled)))
+            {
+                await a.StartAsync(CancellationToken.None);
+                await (await a.SendAsync([Written(0x200)], CancellationToken.None)).WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            destination.Down = false;
+            string receipt;
+            await using (var b = new SpoolSink(destination, Options(SpoolAck.Delivered)))
+            {
+                await b.StartAsync(CancellationToken.None);
+                await (await b.SendAsync([Written(0x210)], CancellationToken.None)).WaitAsync(TimeSpan.FromSeconds(10));
+                await DrainAsync(b);
+                receipt = destination.ReceiptOf("db")!; // saved with the position at 0x210
+                await (await b.SendAsync([Written(0x220)], CancellationToken.None)).WaitAsync(TimeSpan.FromSeconds(10));
+                await DrainAsync(b);
+                destination.Down = true;
+                _ = await b.SendAsync([Written(0x230)], CancellationToken.None); // never acknowledged
+            }
+            destination.Restore(2); // lost 0x220, which it had acknowledged after the position was saved
+            destination.Down = false;
+            await using var c = new SpoolSink(destination, Options(SpoolAck.Delivered));
+            await c.StartAsync(CancellationToken.None);
+            Assert.Equal(ReceiptState.Present, (await c.VerifyAsync(new Dictionary<string, string> { ["db"] = receipt }, CancellationToken.None))["db"]);
+            await (await c.SendAsync([Written(0x220), Written(0x230)], CancellationToken.None)).WaitAsync(TimeSpan.FromSeconds(10)); // from the position on
+            await DrainAsync(c);
+            Assert.Equal(["00000200:0003:0", "00000210:0003:0", "00000220:0003:0", "00000230:0003:0"], Applied(destination));
+        }
+        finally { try { Directory.Delete(dir, recursive: true); } catch (IOException) { } }
+    }
+
     // ------------------------------------------------------------------------------------------------ a change stored again after newer ones
 
     private static StreamPosition P(uint block) => SqlServerPosition.Of(L(block, 3), 0);
