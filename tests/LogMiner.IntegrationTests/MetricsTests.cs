@@ -41,7 +41,8 @@ public sealed class MetricsTests
 
     /// <summary>The SQL Server source's metrics of a run, by its own code: the engine's numbers.</summary>
     private static List<SourceMetric> SqlServerMetrics() =>
-        SqlServerSource.EngineMetrics(new SqlServerSource.EngineNumbers(1, 1, 0, false, true, 42, 3, 9, TimeSpan.FromSeconds(12.5), T.AddHours(-1), TimeSpan.FromSeconds(4.5), NotCompared: 2));
+        SqlServerSource.EngineMetrics(new SqlServerSource.EngineNumbers(1, 1, 0, false, true, 42, 3, 9, TimeSpan.FromSeconds(12.5), T.AddHours(-1), TimeSpan.FromSeconds(4.5), NotCompared: 2,
+            InAvailabilityGroup: 1));
 
     /// <summary>The SQL Server source's numbers of no run (its provider's): the log.</summary>
     private static List<SourceMetric> LogMetrics() => SqlServerSource.LogMetrics(Log());
@@ -78,6 +79,9 @@ public sealed class MetricsTests
         # HELP logminer_databases_not_compared captured databases the destination said nothing comparable of at their take-over: a whole-server restore is noticed for them from the log alone
         # TYPE logminer_databases_not_compared gauge
         logminer_databases_not_compared 2
+        # HELP logminer_databases_in_availability_group captured databases in an availability group at the last check (at the start of a run), which logminer does not support yet
+        # TYPE logminer_databases_in_availability_group gauge
+        logminer_databases_in_availability_group 1
         # HELP logminer_databases_with_untracked_tables captured databases with tables that are not CDC-enabled
         # TYPE logminer_databases_with_untracked_tables gauge
         logminer_databases_with_untracked_tables 1
@@ -342,6 +346,7 @@ public sealed class MetricsTests
         {
             ("logminer_active", "gauge", null), ("logminer_standby", "gauge", null), ("logminer_databases", "gauge", "{database}"), ("logminer_databases_faulted", "gauge", "{database}"),
             ("logminer_databases_not_opened", "gauge", "{database}"), ("logminer_databases_not_compared", "gauge", "{database}"),
+            ("logminer_databases_in_availability_group", "gauge", "{database}"),
             ("logminer_databases_with_untracked_tables", "gauge", "{database}"), ("logminer_events_published_total", "counter", "{event}"),
             ("logminer_gaps_total", "counter", "{gap}"), ("logminer_open_transactions", "gauge", "{transaction}"), ("logminer_foreign_releases", "gauge", "{database}"),
             ("logminer_release_blocked", "gauge", null), ("logminer_last_published_timestamp_seconds", "gauge", "s"), ("logminer_heartbeats_total", "counter", "{heartbeat}"),

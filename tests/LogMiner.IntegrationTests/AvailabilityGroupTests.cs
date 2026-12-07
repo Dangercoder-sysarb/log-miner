@@ -1,0 +1,272 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using LogMiner.Capture;
+using LogMiner.Hosting;
+using LogMiner.Sinks;
+using LogMiner.SqlServer;
+using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
+using Xunit;
+
+namespace LogMiner.IntegrationTests;
+
+/// <summary>
+/// The check for availability groups and failover cluster instances (docs/design.md): once per run, never in the way of it. Without a server: each line once
+/// per process, the gauge of the last check, and a check that throws, does not answer, or is cut short by the process stopping. On the lab: a server without
+/// availability groups says nothing and counts 0, and a run whose check fails (a forced error, a statement that does not come back) captures as before.
+/// </summary>
+public sealed class AvailabilityGroupTests : IAsyncLifetime
+{
+    private readonly string _tag = Guid.NewGuid().ToString("N")[..8];
+    private readonly List<string> _databases = [];
+
+    public Task InitializeAsync() => Task.CompletedTask;
+
+    public async Task DisposeAsync()
+    {
+        foreach (var db in _databases) await TestServer.DropDatabaseAsync(db);
+    }
+
+    /// <summary>What was logged, by level.</summary>
+    private sealed class Lines : ILoggerProvider, ILogger
+    {
+        private readonly ConcurrentQueue<(LogLevel Level, string Text)> _lines = new();
+        public bool Throw { get; init; }
+        public IReadOnlyList<(LogLevel Level, string Text)> All => [.. _lines];
+        public IReadOnlyList<(LogLevel Level, string Text)> About(string text) => [.. _lines.Where(l => l.Text.Contains(text, StringComparison.OrdinalIgnoreCase))];
+        public override string ToString() => string.Join('\n', _lines.Select(l => $"{l.Level}: {l.Text}"));
+        public ILogger CreateLogger(string categoryName) => this;
+        public void Dispose() { }
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (Throw) throw new InvalidOperationException("the logger is broken");
+            _lines.Enqueue((logLevel, formatter(state, exception)));
+        }
+    }
+
+    private static AvailabilityAnswer InGroup(params string[] databases) => new(true, false, databases, false);
+
+    /// <summary>Two runs of one process against an instance whose groups hold a captured database: its error once, the count at every check.</summary>
+    [Fact]
+    public async Task Each_line_is_written_once_per_process_and_the_gauge_is_the_last_checks()
+    {
+        var answer = InGroup("tenant_1", "other");
+        var check = new AvailabilityGroupCheck((_, _) => Task.FromResult(answer), TimeSpan.FromSeconds(5));
+        Assert.Null(check.InAvailabilityGroup); // nothing asked yet: not known
+        var lines = new Lines();
+        await check.RunAsync(["tenant_1", "tenant_2"], "logminer", lines, CancellationToken.None);
+        var error = Assert.Single(lines.All);
+        Assert.Equal(LogLevel.Error, error.Level);
+        Assert.StartsWith("tenant_1 is IN AN AVAILABILITY GROUP", error.Text, StringComparison.Ordinal);
+        Assert.Equal(1, check.InAvailabilityGroup);
+        answer = InGroup("tenant_1", "tenant_2");
+        await check.RunAsync(["tenant_1", "tenant_2"], "logminer", lines, CancellationToken.None);
+        Assert.Equal(2, lines.All.Count); // tenant_2's, not tenant_1's again
+        Assert.StartsWith("tenant_2 is IN AN AVAILABILITY GROUP", lines.All[1].Text, StringComparison.Ordinal);
+        Assert.Equal(2, check.InAvailabilityGroup);
+    }
+
+    /// <summary>A check that throws (a permission, a connection) is a warning every time, and the gauge is not known until a check answers again: a count from
+    /// before would say more than is known.</summary>
+    [Fact]
+    public async Task A_check_that_throws_is_a_warning_every_time_and_the_gauge_is_not_known()
+    {
+        var fail = false;
+        var check = new AvailabilityGroupCheck((_, _) => fail ? throw new InvalidOperationException("forced") : Task.FromResult(InGroup("tenant_1")), TimeSpan.FromSeconds(5));
+        var lines = new Lines();
+        await check.RunAsync(["tenant_1"], null, lines, CancellationToken.None);
+        Assert.Equal(1, check.InAvailabilityGroup);
+        fail = true;
+        await check.RunAsync(["tenant_1"], null, lines, CancellationToken.None);
+        await check.RunAsync(["tenant_1"], null, lines, CancellationToken.None);
+        var warnings = lines.About("could not check for availability groups");
+        Assert.Equal(2, warnings.Count);
+        Assert.All(warnings, w => Assert.Equal(LogLevel.Warning, w.Level));
+        Assert.StartsWith("could not check for availability groups: forced.", warnings[0].Text, StringComparison.Ordinal);
+        Assert.Null(check.InAvailabilityGroup);
+        // a task that faults is the same as a delegate that throws
+        var faulted = new AvailabilityGroupCheck((_, _) => Task.FromException<AvailabilityAnswer>(new TimeoutException("SqlClient's own")), TimeSpan.FromSeconds(5));
+        await faulted.RunAsync(["tenant_1"], null, lines, CancellationToken.None);
+        Assert.Contains(lines.About("could not check"), w => w.Text.Contains("SqlClient's own", StringComparison.Ordinal));
+    }
+
+    /// <summary>A check that never comes back, not even when it is told to stop (as a client library may not, within its own timeouts), is given up after the
+    /// check's timeout: the task that waits for it ends, and says so.</summary>
+    [Fact]
+    public async Task A_check_that_does_not_answer_is_given_up_after_its_timeout()
+    {
+        var never = new TaskCompletionSource<AvailabilityAnswer>();
+        var told = new TaskCompletionSource();
+        var check = new AvailabilityGroupCheck((_, ct) => { ct.Register(() => told.TrySetResult()); return never.Task; }, TimeSpan.FromMilliseconds(500));
+        var lines = new Lines();
+        var sw = Stopwatch.StartNew();
+        await check.RunAsync(["tenant_1"], "logminer", lines, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.InRange(sw.Elapsed, TimeSpan.FromMilliseconds(400), TimeSpan.FromSeconds(10));
+        Assert.True(told.Task.IsCompleted, "the check was not told to stop");
+        Assert.StartsWith("could not check for availability groups: no answer within 0.5 s", Assert.Single(lines.All).Text, StringComparison.Ordinal);
+        Assert.Null(check.InAvailabilityGroup);
+        never.SetException(new InvalidOperationException("late")); // what it ends with later is observed by the check, nobody else
+    }
+
+    /// <summary>The process stops while the check waits: it ends and says nothing (no warning for what was cut short on purpose), and the gauge stays as it was.
+    /// A broken logger does not reach the caller either.</summary>
+    [Fact]
+    public async Task A_check_the_process_stops_says_nothing_and_nothing_reaches_the_run()
+    {
+        var answers = 0;
+        var check = new AvailabilityGroupCheck(async (_, ct) =>
+        {
+            if (Interlocked.Increment(ref answers) == 1) return InGroup("tenant_1");
+            await Task.Delay(Timeout.Infinite, ct);
+            return InGroup();
+        }, TimeSpan.FromSeconds(30));
+        var lines = new Lines();
+        await check.RunAsync(["tenant_1"], null, lines, CancellationToken.None);
+        Assert.Single(lines.All);
+        using var stopping = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+        await check.RunAsync(["tenant_1"], null, lines, stopping.Token).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Single(lines.All);
+        Assert.Equal(1, check.InAvailabilityGroup);
+        var broken = new AvailabilityGroupCheck((_, _) => Task.FromResult(InGroup("tenant_9")), TimeSpan.FromSeconds(5));
+        await broken.RunAsync(["tenant_9"], null, new Lines { Throw = true }, CancellationToken.None); // does not throw
+        var throwing = new AvailabilityGroupCheck((_, _) => throw new InvalidOperationException("forced"), TimeSpan.FromSeconds(5));
+        await throwing.RunAsync(["tenant_9"], null, new Lines { Throw = true }, CancellationToken.None);
+    }
+
+    /// <summary>The lab is a single instance, availability groups off: SQL Server's answer, and the real check over it, say nothing and count 0, also with a
+    /// state database that is there and one that is not.</summary>
+    [Fact]
+    public async Task A_server_without_availability_groups_gives_0_and_no_line()
+    {
+        var db = await TestServer.CreateDatabaseAsync("CREATE TABLE dbo.t (id int NOT NULL PRIMARY KEY);", "t");
+        _databases.Add(db);
+        var answer = await AvailabilityGroupCheck.AskAsync(TestServer.ConnectionString(), db, AvailabilityGroupCheck.DefaultTimeout, CancellationToken.None);
+        Assert.False(answer.HadrEnabled, "the lab has availability groups enabled: this test is about a server without them");
+        Assert.False(answer.Clustered);
+        Assert.Empty(answer.InGroup);
+        Assert.False(answer.StateInGroup);
+        Assert.False((await AvailabilityGroupCheck.AskAsync(TestServer.ConnectionString(), "lm_no_such_database_" + _tag, AvailabilityGroupCheck.DefaultTimeout, CancellationToken.None)).StateInGroup);
+        var check = AvailabilityGroupCheck.ForServer(TestServer.ConnectionString(db)); // from whatever database the connection names: the statement is master's
+        var lines = new Lines();
+        await check.RunAsync([db], "master", lines, CancellationToken.None);
+        Assert.True(lines.All.Count == 0, lines.ToString());
+        Assert.Equal(0, check.InAvailabilityGroup);
+    }
+
+    /// <summary>The gauge is there once a check has answered, 0 included; not before, and not after a check that did not answer.</summary>
+    [Fact]
+    public void The_gauge_is_there_only_with_a_count()
+    {
+        static SourceMetric? Gauge(int? inGroup) => SqlServerSource.EngineMetrics(new SqlServerSource.EngineNumbers(0, 0, 0, false, true, 0, 0, 0, null, null, InAvailabilityGroup: inGroup))
+            .SingleOrDefault(m => m.Name == "databases_in_availability_group");
+        Assert.Null(Gauge(null));
+        var zero = Gauge(0);
+        Assert.NotNull(zero);
+        Assert.Equal(0, zero.Value);
+        Assert.Equal(MetricType.Gauge, zero.Type);
+        Assert.Equal(MetricPlace.Streams, zero.Place);
+        Assert.Equal("{database}", zero.Unit);
+        Assert.Equal(3.0, Gauge(3)?.Value);
+    }
+
+    private sealed class Host : ISourceHost
+    {
+        public void Standby() { }
+        public void Starting(string why) { }
+    }
+
+    /// <summary>A run of the SQL Server source as the service has it (state database, lease, engine), with this check.</summary>
+    private static async Task<(SqlServerSource Source, MemorySink Sink)> StartAsync(string server, string db, string state, AvailabilityGroupCheck check, Lines lines, TimeSpan within)
+    {
+        var s = new SqlServerSourceSettings
+        {
+            ServerName = server, Databases = [db], SelfTest = SelfTestMode.Off, StartPosition = StartPosition.Earliest, CheckpointIntervalMs = 200, ReleaseIntervalMs = 500,
+            HoldCheckIntervalSeconds = 5,
+        };
+        s.State.Database = state;
+        s.Signal.Push = false;
+        var section = new ConfigurationBuilder().Build().GetSection("LogMiner");
+        using var loggers = LoggerFactory.Create(b => b.AddProvider(lines));
+        var source = new SqlServerSource(s, TestServer.ConnectionString(), new SourceContext { Settings = section, Section = section, Loggers = loggers, Log = lines }, null, check);
+        var sink = new MemorySink();
+        var sw = Stopwatch.StartNew();
+        Assert.Null(await source.StartAsync(sink, new Host(), CancellationToken.None));
+        Assert.True(sw.Elapsed < within, $"the start took {sw.Elapsed.TotalSeconds:F1} s\n{lines}");
+        return (source, sink);
+    }
+
+    private static int Changes(MemorySink sink) => sink.Snapshot().Count(m => m.Kind == SinkMessageKind.Change);
+
+    private static async Task ArrivedAsync(MemorySink sink, int count, Lines lines)
+    {
+        var sw = Stopwatch.StartNew();
+        while (Changes(sink) < count && sw.Elapsed < TimeSpan.FromSeconds(60)) await Task.Delay(100);
+        Assert.True(Changes(sink) == count, $"{Changes(sink)} changes arrived, not {count}\n{lines}");
+    }
+
+    private static async Task UntilAsync(Func<bool> holds, string what, Lines lines)
+    {
+        var sw = Stopwatch.StartNew();
+        while (!holds() && sw.Elapsed < TimeSpan.FromSeconds(30)) await Task.Delay(50);
+        Assert.True(holds(), $"{what}\n{lines}");
+    }
+
+    /// <summary>
+    /// A run whose check fails captures as before: the server refuses the check's statement (a forced error), then a statement that does not come back within
+    /// the check's timeout. Each is one warning; the run publishes what is inserted before and after it, is healthy at every look, and reports no gauge (not
+    /// known). Each run with a database and a server name of its own (no position from the run before).
+    /// </summary>
+    [Fact]
+    public async Task A_check_that_fails_leaves_the_run_going()
+    {
+        var state = $"lm_it_agstate_{_tag}";
+        await TestServer.ExecAsync($"CREATE DATABASE [{state}];");
+        _databases.Add(state);
+        async Task<AvailabilityAnswer> Refused(string statement, CancellationToken ct)
+        {
+            await using var conn = new SqlConnection(TestServer.ConnectionString());
+            await conn.OpenAsync(ct);
+            await using var cmd = new SqlCommand(statement, conn) { CommandTimeout = 60 };
+            await cmd.ExecuteNonQueryAsync(ct);
+            throw new InvalidOperationException("the statement came back");
+        }
+        var runs = new[]
+        {
+            (Check: new AvailabilityGroupCheck((_, ct) => Refused("THROW 50000, N'refused for the test', 1;", ct), TimeSpan.FromSeconds(10)), Says: "refused for the test", Hangs: false),
+            (Check: new AvailabilityGroupCheck((_, ct) => Refused("WAITFOR DELAY '00:00:30';", ct), TimeSpan.FromSeconds(3)), Says: "no answer within 3 s", Hangs: true),
+        };
+        var n = 0;
+        foreach (var (check, says, hangs) in runs)
+        {
+            var db = await TestServer.CreateDatabaseAsync("CREATE TABLE dbo.t (id int NOT NULL PRIMARY KEY, v int NULL);", "t");
+            _databases.Add(db);
+            var lines = new Lines();
+            await TestServer.ExecAsync("INSERT dbo.t VALUES (1, 1);", db);
+            var (source, sink) = await StartAsync($"ag-{_tag}-{++n}", db, state, check, lines, within: TimeSpan.FromSeconds(60));
+            // the start did not wait for a check that hangs: it gives up only 3 s after it began, which is after the engine had started
+            if (hangs) Assert.True(lines.About("could not check").Count == 0, $"the start waited for the check\n{lines}");
+            try
+            {
+                await ArrivedAsync(sink, 1, lines); // whatever the check is doing
+                await UntilAsync(() => lines.About("could not check for availability groups").Count > 0, "no warning of the check", lines);
+                var warning = Assert.Single(lines.About("could not check for availability groups"));
+                Assert.Equal(LogLevel.Warning, warning.Level);
+                Assert.Contains(says, warning.Text, StringComparison.Ordinal);
+                await source.CheckAsync(CancellationToken.None); // the run is healthy: nothing ended it
+                await TestServer.ExecAsync("INSERT dbo.t VALUES (2, 2);", db);
+                await ArrivedAsync(sink, 2, lines);
+                await source.CheckAsync(CancellationToken.None);
+                Assert.DoesNotContain(source.Status.Metrics, m => m.Name == "databases_in_availability_group");
+                Assert.Contains(source.Status.Metrics, m => m.Name == "databases_not_compared"); // the engine's numbers are there
+            }
+            finally
+            {
+                await source.StopAsync();
+                await source.DisposeAsync();
+            }
+        }
+    }
+}

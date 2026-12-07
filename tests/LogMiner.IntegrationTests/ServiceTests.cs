@@ -110,6 +110,9 @@ public sealed class ServiceTests : IAsyncLifetime, IDisposable
         var metrics = (await GetAsync(port, "/metrics")).Body;
         foreach (var line in new[] { "logminer_active 1", "logminer_standby 0", "logminer_databases 3", "logminer_events_published_total 1", "logminer_gaps_total 0", "logminer_sink_healthy 1" })
             Assert.Contains(line + "\n", metrics, StringComparison.Ordinal);
+        // a single instance without availability groups: the check at the start of the run counts none and says nothing
+        await UntilAsync(port, "/metrics", 200, "the availability group check", "logminer_databases_in_availability_group 0\n");
+        Assert.DoesNotContain("availability group", Output, StringComparison.OrdinalIgnoreCase);
         var active = _service!;
         StartService(("HealthPort", other.ToString(System.Globalization.CultureInfo.InvariantCulture)));
         await UntilAsync(other, "/readyz", 200, "standby");
