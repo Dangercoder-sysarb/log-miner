@@ -192,7 +192,13 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
             var headers = got.Message.Hdrs is null ? "" : Encoding.UTF8.GetString(Convert.FromBase64String(got.Message.Hdrs));
             return headers.Contains($"Nats-Msg-Id: {id}\r\n", StringComparison.Ordinal) ? MessageState.There : MessageState.Other;
         }
-        catch (NatsJSApiException ex) when (ex.Error.Code == 404) { return MessageState.Removed; }
+        catch (NatsJSApiException ex) when (ex.Error.Code == 404)
+        {
+            // the oldest message may have expired (or the stream been purged) since its state was read: gone with everything before it, not removed from
+            // between messages that are there (a race no test can make happen; read from the code)
+            await stream.RefreshAsync(ct);
+            return seq < stream.Info.State.FirstSeq ? MessageState.Gone : MessageState.Removed;
+        }
     }
 
     /// <summary>Stream, when it was created, sequence and id of the newest message acknowledged of the database.</summary>
