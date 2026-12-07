@@ -553,6 +553,7 @@ public sealed class SpoolSink : ISink
     }
 
     public string? HeartbeatRetention => _inner.HeartbeatRetention;
+    public string? UnsupportedRetention => _inner.UnsupportedRetention;
 
     /// <summary>Adds an id to the bounded de-duplication window. Caller holds _appendLock (or runs during recovery).</summary>
     private void Remember(string id)

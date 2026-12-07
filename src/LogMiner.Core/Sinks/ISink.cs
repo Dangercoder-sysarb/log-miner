@@ -129,6 +129,11 @@ public interface ISink : IAsyncDisposable
     /// <summary>After <see cref="StartAsync"/>, for the log: null when the destination keeps only the newest heartbeat of a stream (or cannot tell);
     /// otherwise that it keeps every one, and how to change that, in a sentence.</summary>
     string? HeartbeatRetention => null;
+
+    /// <summary>After <see cref="StartAsync"/>, as of the last time the destination's configuration was read: null when it keeps what it acknowledged until its
+    /// limits take the oldest (or cannot tell); otherwise, in a sentence, that it removes messages by itself, which is not supported: what it removes cannot
+    /// be told from what it lost (<see cref="ReceiptState.NotChecked"/>). A sink that wraps another forwards it.</summary>
+    string? UnsupportedRetention => null;
 }
 
 /// <summary>What is asked of a destination about one stream (<see cref="ISink.NewestChangesAsync"/>).</summary>
@@ -173,11 +178,16 @@ public enum ReceiptState
     Present,
     /// <summary>It is not there any more for an ordinary reason (expired, purged with what came before it, a row a consumer deleted), or it cannot be told.
     /// Not a message the destination may have given the place of to another one since it lost what it acknowledged (JetStream: a sequence inside the
-    /// stream's range with nothing there): that is <see cref="Lost"/>.</summary>
+    /// stream's range with nothing there): that is <see cref="Lost"/>, or <see cref="NotChecked"/> on a destination that removes messages by itself.</summary>
     Unknown,
     /// <summary>The destination is the same and does not have what it acknowledged: it went back.</summary>
     Lost,
     /// <summary>It is another destination (created again, configured differently, or another kind of sink, whose receipt this is): nothing that was
     /// published is there.</summary>
     OtherDestination,
+    /// <summary>It is not there any more, and the destination removes messages by itself, so whether it lost it cannot be told (JetStream: a sequence inside
+    /// the stream's range with nothing there, on a stream with interest or work-queue retention or a limit per subject, which is not supported:
+    /// <see cref="ISink.UnsupportedRetention"/>). The stream goes on from its position, and the source says that it was not compared (a loss of the
+    /// destination's would not be noticed).</summary>
+    NotChecked,
 }

@@ -76,7 +76,7 @@ public sealed class MetricsTests
         # HELP logminer_databases_not_opened included databases that cannot be opened or taken over and are not captured
         # TYPE logminer_databases_not_opened gauge
         logminer_databases_not_opened 1
-        # HELP logminer_databases_not_compared captured databases the destination said nothing comparable of at their take-over: a whole-server restore is noticed for them from the log alone
+        # HELP logminer_databases_not_compared captured databases the destination said nothing comparable of at their take-over: a whole-server restore is noticed for them from the log alone (or, on a destination that removes messages by itself, a loss of the destination's is not noticed)
         # TYPE logminer_databases_not_compared gauge
         logminer_databases_not_compared 2
         # HELP logminer_databases_in_availability_group databases logminer captures, should capture or keeps its state in that are in an availability group at the last check (every few minutes), which logminer does not support yet

@@ -118,7 +118,7 @@ starts over.
 | `logminer_databases` | | `{database}` | captured databases | a database created, dropped, restored, included |
 | `logminer_databases_faulted` | | `{database}` | captured databases whose stream has failed and is tried again | a stream that cannot go on (the health line says why); back when its retry works |
 | `logminer_databases_not_opened` | | `{database}` | included databases that cannot be opened or taken over and are not captured | single user, restoring, offline; or at its take-over its log or the destination cannot be asked now whether it went back, or how much the destination lost ([runbook](#logminerdatabasesnotopened)) |
-| `logminer_databases_not_compared` | | `{database}` | captured databases the destination said nothing comparable of at their take-over: a whole-server restore is noticed for them from the log alone | at each take-over (every start, every database that comes back); `NOT COMPARED` in the log, the first five by name, and in the health line (below) |
+| `logminer_databases_not_compared` | | `{database}` | captured databases the destination said nothing comparable of at their take-over: a whole-server restore is noticed for them from the log alone (or, on a destination that removes messages by itself, a loss of the destination's is not noticed) | at each take-over (every start, every database that comes back); `NOT COMPARED` in the log, the first five by name, and in the health line (below) |
 | `logminer_databases_in_availability_group` | | `{database}` | databases logminer captures, should capture (not opened or not online yet) or keeps its state in that are in an availability group at the last check, which logminer does not support yet | checked after the take-over and every five minutes while a run lasts; `<database> is IN AN AVAILABILITY GROUP` in the log, once per database and process. Not there until a check of the run has answered, nor after one that did not (`could not check for availability groups: ...` in the log, once until a check answers; tried again after a minute). No rule ([design.md](design.md#availability-groups-and-failover-cluster-instances)) |
 | `logminer_databases_with_untracked_tables` | | `{database}` | captured databases with tables that are not CDC-enabled | a table without CDC (its changes are not captured) |
 | `logminer_open_transactions` | | `{transaction}` | transactions read and not yet committed | |
@@ -299,7 +299,9 @@ How they are built:
   acknowledged some, as a stream with a `MaxAge` does of every database quiet for longer) is still compared with its log: a position beyond the end of
   the log, or not of the log, is noticed; a position that went back with the server is not. That is a state of the setup, not an event: with a `MaxAge`
   it is above 0 for good, and an operator can do nothing about it at 3 a.m. So no rule; the gauge is for a dashboard, and the health line says
-  `<n> database(s) were not compared with the destination at their take-over, e.g. <database>`. A whole-server restore that is noticed fires
+  `<n> database(s) were not compared with the destination at their take-over, e.g. <database>`. It also counts a database whose receipt's message a
+  JetStream stream that removes messages by itself (not supported: an error at every start and in every health line) no longer holds: whether the stream
+  lost what it acknowledged cannot be told for it ([nats.md](nats.md#stream-and-subjects)). A whole-server restore that is noticed fires
   `LogMinerGapRecorded`. A database the destination holds nothing of is counted only when its position keeps a receipt (it says that something was
   acknowledged): with `AckOn=Spooled` positions get none of their own (at most they keep one an earlier `Delivered` run saved), so there the gauge does not show the databases a `MaxAge` emptied, and a restore to a backup
   older than their last changes is not noticed for them either (found by a review).

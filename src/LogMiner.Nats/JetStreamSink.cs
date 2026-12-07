@@ -105,6 +105,10 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
     /// <summary>Null when the stream keeps only the newest heartbeat of a subject (it allows roll-ups), as of the last time it was read.</summary>
     public string? HeartbeatRetention { get; private set; }
 
+    /// <summary>Null when the stream keeps messages by its limits, as of the last time it was read; otherwise how it removes them by itself, which is not
+    /// supported (docs/nats.md), in a sentence.</summary>
+    public string? UnsupportedRetention { get; private set; }
+
     private volatile bool _rollup; // the stream allows roll-ups, as of the last time it was read
     private long _readAt; // when that was (Environment.TickCount64)
     private int _rereading;
@@ -134,6 +138,26 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
               "(AllowRollup for a stream logminer creates), which lets anybody who may publish to it purge it";
         if (_rollup && !rollup) Note(new NatsJSException($"the stream {options.StreamName} does not allow roll-ups any more: heartbeats go without them, and it keeps every one"));
         _rollup = rollup;
+        // A stream managed elsewhere, or this one after an edit, may remove messages by itself. Said where it is read, at every connect, audit and check of
+        // receipts (found by a review: such a stream was accepted without a word, and a receipt whose message it removed was not checked, also without one).
+        var unsupported = RemovesByItself(config) is { } how
+            ? $"the stream {options.StreamName} removes messages by itself ({how}), which logminer does not support: a receipt whose message it removed cannot be told from one it lost, " +
+              "so that database is NOT COMPARED at its take-over and a loss of the stream's is not noticed for it, and what it removes of what logminer acknowledged is gone without a word; " +
+              "it must keep messages by its limits (retention limits, no limit per subject)"
+            : null;
+        if (unsupported is not null && UnsupportedRetention is null) Note(new NatsJSException(unsupported));
+        UnsupportedRetention = unsupported;
+    }
+
+    /// <summary>How a stream removes messages from between others by itself; null: it keeps them by its limits, which take the oldest first (or a purge, or a
+    /// delete, does: nothing it does by itself).</summary>
+    private static string? RemovesByItself(StreamConfig config)
+    {
+        var how = new List<string>();
+        if (config.Retention == StreamConfigRetention.Workqueue) how.Add("work-queue retention: what a consumer acknowledged");
+        else if (config.Retention == StreamConfigRetention.Interest) how.Add("interest retention: what its consumers acknowledged");
+        if (config.MaxMsgsPerSubject > 0) how.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"a limit of {config.MaxMsgsPerSubject} message(s) per subject"));
+        return how.Count == 0 ? null : string.Join("; ", how);
     }
 
     /// <summary>Reads the stream's configuration again, in the background (never on the loop of acknowledgements), once at a time.</summary>
@@ -210,9 +234,11 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
         var c = _current ?? throw new InvalidOperationException("sink not started");
         var stream = await new NatsJSContext(c.Nats).GetStreamAsync(options.StreamName, cancellationToken: ct);
         // A stream managed elsewhere that removes messages from between others by itself (interest or work-queue retention: what its consumers acknowledged;
-        // a limit per subject) cannot tell a receipt whose message it removed from one it lost: not compared. Found by a review: every receipt a consumer had
-        // taken was a loss there, a gap and a load per database at every start (docs/nats.md: such a stream is not supported).
-        var removesByItself = stream.Info.Config.Retention != StreamConfigRetention.Limits || stream.Info.Config.MaxMsgsPerSubject > 0;
+        // a limit per subject) cannot tell a receipt whose message it removed from one it lost: not checked, and the source says that it was not compared.
+        // Found by a review: every receipt a consumer had taken was a loss there, a gap and a load per database at every start (docs/nats.md: such a stream is
+        // not supported). Found by the review of that: answered as one gone for an ordinary reason, it was not compared without a word.
+        Observe(stream.Info.Config);
+        var removesByItself = RemovesByItself(stream.Info.Config) is not null;
         var states = new ConcurrentDictionary<string, ReceiptState>(StringComparer.Ordinal);
         await Parallel.ForEachAsync(receipts, new ParallelOptions { MaxDegreeOfParallelism = 16, CancellationToken = ct }, async (receipt, token) =>
         {
@@ -228,7 +254,7 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
             // the audit already refuses to release log over: going back publishes again. A stream that removes messages by itself: above.
             states[receipt.Key] = await StateAsync(stream, seq, p[4], token) switch
             {
-                MessageState.There => ReceiptState.Present, MessageState.Gone => ReceiptState.Unknown, MessageState.Removed when removesByItself => ReceiptState.Unknown,
+                MessageState.There => ReceiptState.Present, MessageState.Gone => ReceiptState.Unknown, MessageState.Removed when removesByItself => ReceiptState.NotChecked,
                 _ => ReceiptState.Lost,
             };
             // from now on every new connection is checked against it, too: it may be in memory only

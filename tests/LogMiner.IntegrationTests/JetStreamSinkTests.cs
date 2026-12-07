@@ -697,13 +697,15 @@ public sealed class JetStreamSinkTests(ITestOutputHelper output) : IDisposable
 
     /// <summary>
     /// A receipt whose message is not there inside the stream's range: lost on a stream that keeps messages by its limits (a delete is no ordinary reason), not
-    /// compared on one managed elsewhere that removes messages by itself (work-queue retention: what its consumers acknowledged; a limit per subject), which
-    /// cannot tell. Found by a review: every receipt a consumer had taken was a loss there, a gap and a load per database at every start.
+    /// checked on one managed elsewhere that removes messages by itself (work-queue retention: what its consumers acknowledged; a limit per subject), which
+    /// cannot tell. Found by a review: every receipt a consumer had taken was a loss there, a gap and a load per database at every start. Found by the review
+    /// of that: answered as one gone for an ordinary reason (Unknown), it was not compared without a word, and nothing said that such a stream is not
+    /// supported; now the answer says so (the source reports NOT COMPARED), and so does the sink from its connect (the source logs it, the health shows it).
     /// </summary>
     [Theory]
     [InlineData("limits", ReceiptState.Lost)]
-    [InlineData("workqueue", ReceiptState.Unknown)]
-    [InlineData("per subject", ReceiptState.Unknown)]
+    [InlineData("workqueue", ReceiptState.NotChecked)]
+    [InlineData("per subject", ReceiptState.NotChecked)]
     public async Task A_receipt_removed_from_the_middle_is_lost_only_on_a_stream_that_keeps_messages_by_its_limits(string kind, ReceiptState expected)
     {
         if (Exe is null) return;
@@ -717,6 +719,13 @@ public sealed class JetStreamSinkTests(ITestOutputHelper output) : IDisposable
         string b;
         await using var sink = Sink();
         await sink.StartAsync(CancellationToken.None);
+        if (kind == "limits") Assert.Null(sink.UnsupportedRetention);
+        else
+        {
+            Assert.StartsWith("the stream T removes messages by itself (" + (kind == "workqueue" ? "work-queue retention: what a consumer acknowledged" : "a limit of 10 message(s) per subject") + "), which logminer does not support",
+                sink.UnsupportedRetention, StringComparison.Ordinal);
+            Assert.Contains("removes messages by itself", sink.Health.LastError, StringComparison.Ordinal);
+        }
         await SendAsync(sink, Msg("a"));
         await SendAsync(sink, Msg("b"));
         b = sink.ReceiptOf("db")!;
@@ -724,6 +733,34 @@ public sealed class JetStreamSinkTests(ITestOutputHelper output) : IDisposable
         await using (var nats = new NatsConnection(new NatsOpts { Url = Url }))
             await (await new NatsJSContext(nats).GetStreamAsync("T")).DeleteMessageAsync(new StreamMsgDeleteRequest { Seq = ulong.Parse(b.Split('|')[3], System.Globalization.CultureInfo.InvariantCulture) });
         Assert.Equal(expected, (await sink.VerifyAsync(new Dictionary<string, string> { ["db"] = b }, CancellationToken.None))["db"]);
+    }
+
+    /// <summary>
+    /// logminer's own stream, edited to remove messages by itself (a limit per subject added), is said to be one at the next check of receipts, which reads it,
+    /// and a receipt whose message is not there is not checked from then on. Found by a review: nothing looked at how a stream keeps messages but the check of
+    /// receipts, and that said nothing.
+    /// </summary>
+    [Fact]
+    public async Task A_stream_edited_to_remove_messages_by_itself_is_said_to_be_one_at_the_next_check()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using var sink = Sink();
+        await sink.StartAsync(CancellationToken.None);
+        Assert.Null(sink.UnsupportedRetention);
+        await SendAsync(sink, Msg("a"));
+        await SendAsync(sink, Msg("b"));
+        var b = sink.ReceiptOf("db")!;
+        await SendAsync(sink, Msg("c"));
+        await using (var nats = new NatsConnection(new NatsOpts { Url = Url }))
+        {
+            var js = new NatsJSContext(nats);
+            await js.UpdateStreamAsync((await js.GetStreamAsync("T")).Info.Config with { MaxMsgsPerSubject = 100 });
+            await (await js.GetStreamAsync("T")).DeleteMessageAsync(new StreamMsgDeleteRequest { Seq = ulong.Parse(b.Split('|')[3], System.Globalization.CultureInfo.InvariantCulture) });
+        }
+        Assert.Equal(ReceiptState.NotChecked, (await sink.VerifyAsync(new Dictionary<string, string> { ["db"] = b }, CancellationToken.None))["db"]);
+        Assert.StartsWith("the stream T removes messages by itself (a limit of 100 message(s) per subject), which logminer does not support", sink.UnsupportedRetention, StringComparison.Ordinal);
+        Assert.Contains("removes messages by itself", sink.Health.LastError, StringComparison.Ordinal);
     }
 
     /// <summary>A receipt of an earlier process that was verified: from then on every new connection is checked against it, too.</summary>

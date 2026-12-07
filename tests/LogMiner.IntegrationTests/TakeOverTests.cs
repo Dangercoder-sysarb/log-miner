@@ -228,6 +228,52 @@ public sealed class TakeOverTests
     }
 
     /// <summary>
+    /// The destination does not hold the message of a database's receipt any more and removes messages by itself, so it cannot tell whether it lost it
+    /// (JetStream: a stream with work-queue retention or a limit per subject, which is not supported): the database goes on from its position, NOT COMPARED,
+    /// although the destination holds a change of it that matches its log (compared with that, it did not go back). Found by a review: such a receipt was
+    /// answered as one gone for an ordinary reason, and the database was not compared without a word, while docs/nats.md promised NOT COMPARED. The control:
+    /// a receipt that is there, compared and nothing said.
+    /// </summary>
+    [Theory]
+    [InlineData(ReceiptState.Present)]
+    [InlineData(ReceiptState.NotChecked)]
+    public async Task A_receipt_the_destination_cannot_check_leaves_the_database_not_compared(ReceiptState answer)
+    {
+        var a = await TestServer.CreateDatabaseAsync(Ddl, "t");
+        try
+        {
+            // a first run publishes a change to the destination and saves its position
+            var sink = new Asked(receipts: answer);
+            var store = new MemoryCheckpointStore();
+            var first = Engine(a, a, sink, store);
+            await first.StartAsync(CancellationToken.None);
+            await TestServer.ExecAsync($"INSERT [{a}].dbo.t VALUES (1, 1);");
+            var sw = Stopwatch.StartNew();
+            Checkpoint? saved = null;
+            while ((sink.Inner.Snapshot().All(m => m.Kind != SinkMessageKind.Change) || (saved = await store.LoadAsync(a, CancellationToken.None)) is not { LastCommitLsn.IsZero: false })
+                   && sw.Elapsed < TimeSpan.FromSeconds(60)) await Task.Delay(100);
+            await first.DisposeAsync();
+            saved = await store.LoadAsync(a, CancellationToken.None);
+            Assert.True(saved is { LastCommitLsn.IsZero: false } && sink.Inner.Snapshot().Any(m => m.Kind == SinkMessageKind.Change), $"nothing published and saved: {saved?.Serialize()}");
+            Assert.NotNull(saved);
+            // with the receipt the destination gave (a memory sink gives none)
+            await store.SaveAsync([saved with { Receipt = "js|T|1|1|x" }], CancellationToken.None);
+            var gaps = new Gaps();
+            var engine = Engine(a, a, sink, store, gaps);
+            await engine.StartAsync(CancellationToken.None);
+            try
+            {
+                Assert.Equal([a], engine.Captures.Select(c => c.Name));
+                Assert.Equal(answer == ReceiptState.NotChecked ? [a] : [], engine.NotCompared);
+                Assert.Empty(gaps.Recorded); // nothing gone back for: it goes on from its position
+                Assert.Equal(saved.LastCommitLsn, (await store.LoadAsync(a, CancellationToken.None))!.LastCommitLsn);
+            }
+            finally { await engine.DisposeAsync(); }
+        }
+        finally { await TestServer.DropDatabaseAsync(a); }
+    }
+
+    /// <summary>
     /// The sink was switched (JetStream to Postgres): the new destination holds nothing of the database, and the receipt is the other one's. The receipts'
     /// check records the switch (a gap, a load) and writes the position anew; the database is not NOT COMPARED for that (the destination never acknowledged
     /// anything of it), and what it holds is compared at the next start. Found by a review's probe: the database stayed in logminer_databases_not_compared,
