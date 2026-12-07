@@ -25,6 +25,9 @@ How to add a sink or a source: [docs/extending.md](docs/extending.md). Metrics, 
 
 ## Prepare a SQL Server
 
+SQL Server 2022, a single instance: availability groups and failover cluster instances are not supported yet ([docs/design.md](docs/design.md#availability-groups-and-failover-cluster-instances);
+logminer says so in its log when it finds one).
+
 ```sql
 EXEC sp_configure 'max text repl size', -1; RECONFIGURE;
 -- per captured database: enable CDC on the tables, then drop the CDC jobs (logminer reads the log itself)

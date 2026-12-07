@@ -56,7 +56,8 @@ docker push registry.example.com/logminer:1.0
 
 ## 2. Prepare SQL Server
 
-Once per instance, as a sysadmin. SQL Server 2022, on Windows or Linux, with TCP enabled and reachable from the pods.
+Once per instance, as a sysadmin. SQL Server 2022, on Windows or Linux, with TCP enabled and reachable from the pods. A single instance: availability
+groups and failover cluster instances are not supported yet ([design.md](design.md#availability-groups-and-failover-cluster-instances)).
 
 1. **Capture.** Enable CDC on the tables to capture, then drop the CDC jobs, because logminer reads the log itself. See
    [Prepare a SQL Server](../README.md#prepare-a-sql-server) in the README.

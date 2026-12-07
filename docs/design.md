@@ -634,6 +634,9 @@ restore), which the load the gap requests deletes (the engine alone, without loa
 * A snapshot put back with the memory of the machine (a VM snapshot with memory): SQL Server does not start again, so a run that outlives it is not
   ended by that; its next read is refused while the log ends before its position (`50004`, the run ends and the next one compares), which the miner
   normally tries within milliseconds, but a run that reads again only after the applications wrote past its position reads on. Not modelled.
+* A failover of an availability group whose new primary lacks what was published (*Availability groups and failover cluster instances*, below): a server
+  that went back, for which the comparison above is meant, but neither it nor anything else of logminer is tested with a group. Logged as not supported
+  at the start of every run.
 
 The double restore and a position kept elsewhere were not covered before (found by a review, and the first with the model's random rules once they
 could use a copy twice): the destination was asked for the newest change of the database, not of the identity, and below the position nothing was
@@ -656,6 +659,87 @@ same work, the position's own transaction is not in the log at its commit; with 
 another time), a `Broken` gap and a new generation, every row written after the restore published, no id or position for two changes, nothing passed
 over; the consumer's copy differs from the table only in the 10 rows of the lost history, which the load deletes (the engine alone, without loads, in
 this test).
+
+### Availability groups and failover cluster instances
+
+**Not supported yet.** logminer is built and tested for a single instance: neither an Always On availability group (AG) nor a failover cluster
+instance (FCI) is in its design or its tests, and the lab has neither (one container: `IsHadrEnabled` 0, `IsClustered` 0, *measured*). Nothing in this
+section was measured here. What is quoted or marked *(Microsoft)* is from Microsoft's documentation, with the page; the rest is read from logminer's code.
+
+**What logminer does today.** It notices and says so; it refuses nothing and changes nothing of how it captures. Once per run, after the lease and the
+take-over, a task of its own sends one statement of master on a connection of its own (`AvailabilityGroupCheck`): `SERVERPROPERTY('IsHadrEnabled')`,
+`SERVERPROPERTY('IsClustered')`, and the databases whose `sys.databases.replica_id` is not null (in a group on this replica). Then:
+
+* a captured database (or one to be captured that cannot be opened now) or the state database in a group: an error naming it, `<database> is IN AN AVAILABILITY
+  GROUP, which logminer does not support yet`, with the reason in a sentence and a pointer here; once per database and process;
+* `IsClustered` = 1: a warning, once per process (below);
+* `IsHadrEnabled` = 1 with nothing of logminer's in a group: an information line, once per process;
+* `logminer_databases_in_availability_group` counts the captured databases in a group at the last check ([monitoring.md](monitoring.md)). No alert rule.
+
+The check has a timeout of its own over the whole of it (10 s, connection included) and ends then even if the client library does not; the run neither
+waits for it nor can be ended by it. A check that fails is one warning, `could not check for availability groups: ...`, and the gauge is not reported until
+a check answers again (*tested*, `AvailabilityGroupTests`, with the statement replaced by one the server refuses and by one that does not come back:
+the run starts without waiting and publishes before and after). A database that joins a group is noticed at the next run's start, not before.
+
+**Why a group is not supported.** logminer reads the log with `fn_full_dblog` and releases it with `sp_repldone` once its positions are durable, without
+regard to what the secondary replicas have hardened. In synchronous-commit mode the primary writes a log record to its log and sends it to the
+secondaries at the same time, and "once a log record is written to the transaction log of the primary database, the transaction can be undone only if
+there's a failover to a secondary that didn't receive the log"; in asynchronous-commit mode a forced failover loses what the primary had not sent, and
+"some or all of the new primary databases might be lacking recently committed transactions" *(Microsoft,
+[availability modes](https://learn.microsoft.com/en-us/sql/database-engine/availability-groups/windows/availability-modes-always-on-availability-groups))*.
+logminer can read and publish such a transaction before any secondary has it. After a failover to a replica without it, the stream holds changes the new
+primary never had, and the new primary writes other changes at the same log positions: positions, and message ids made of them, that consumers have
+seen come back for other changes. That is a server that went back (*A whole-server restore*, above), which every run's start compares; for a group it
+is untested. A failover ends the connections (below); a run whose worker then reaches another instance sees another SQL Server start time and ends as
+for SQL Server starting again, and the next one compares every database before anything is sent (read from the code, not tested).
+
+**What supporting groups would take** (none of it built; from Microsoft's documentation and the code, not measured):
+
+* **Read only from the primary.** The log is released (`sp_repldone`) and truncated on the primary; "a secondary database can't be a publisher"
+  *(Microsoft, [replication, change tracking, change data capture and availability groups](https://learn.microsoft.com/en-us/sql/database-engine/availability-groups/windows/replicate-track-change-data-capture-always-on-availability))*,
+  and a readable secondary is read-only and behind: it is no source.
+* **Publish only what the secondaries have hardened, as replication's Log Reader Agent does in a group.** "By default the log reader doesn't process log
+  records that haven't already been hardened at all availability group secondary replicas", asynchronous ones included; with trace flag 1448 it moves on
+  without the asynchronous ones, but "always waits for the synchronous secondaries whose synchronization state is `SYNCHRONIZED`" and "doesn't go beyond
+  the minimum acknowledged Log Sequence Number" of them; the flag is instance-wide, global only, and takes effect without a restart *(Microsoft, the page
+  above, and [trace flags](https://learn.microsoft.com/en-us/sql/t-sql/database-console-commands/dbcc-traceon-trace-flags-transact-sql))*. The price
+  Microsoft names: with one primary and one secondary, after a failover the log reader does not move forward until the secondaries are back or removed
+  from the group. `fn_full_dblog` knows nothing of this bound, so logminer would have to keep behind it itself. `sys.dm_hadr_database_replica_states`
+  has a candidate, `last_hardened_lsn` ("the minimum of the hardened LSN across all the secondary databases" on a synchronous-commit primary, NULL on an
+  asynchronous-commit one), but it is a log-block id padded with zeroes, not an LSN, and its values "have only local relevance" *(Microsoft,
+  [sys.dm_hadr_database_replica_states](https://learn.microsoft.com/en-us/sql/relational-databases/system-dynamic-management-views/sys-dm-hadr-database-replica-states-transact-sql))*:
+  whether it is a sound bound for a reader that is not the log reader is not known here. The doorbell's latency would grow by the secondaries'
+  acknowledgement.
+* **The state database in the same group,** so that the positions, receipts, gaps, requests and the lease fail over with the data they describe. The
+  lease, an application lock, ends with the old primary's session. Microsoft notes that "cross-database consistency across databases within the
+  availability group might not be maintained on failover" *(Microsoft,
+  [forced failover](https://learn.microsoft.com/en-us/sql/database-engine/availability-groups/windows/perform-a-forced-manual-failover-of-an-availability-group-sql-server))*:
+  the state database and a captured one may not go back by the same amount.
+* **Connections through the listener, and the reconnect.** "During a failover, when the primary replica changes, existing connections to the listener are
+  disconnected and new connections are routed to the new primary replica"; `MultiSubnetFailover=True` is recommended "for both single and multi-subnet
+  connections to availability groups listeners and to SQL Server Failover Cluster Instance names" *(Microsoft,
+  [connect to a listener](https://learn.microsoft.com/en-us/sql/database-engine/availability-groups/windows/listeners-client-connectivity-application-failover))*.
+  logminer starts its runs over by itself; `LogMiner:Sql:Options` can carry the keyword ([kubernetes.md](kubernetes.md#sql-server)), not tested with a listener.
+* **A forced failover with data loss handled as a server that went back.** `FORCE_FAILOVER_ALLOW_DATA_LOSS` makes a secondary the primary with what it
+  had, and the other secondaries, the former primary included, are suspended until resumed *(Microsoft, forced failover, above)*. The reconciliation
+  that a whole-server restore uses (positions and receipts against the log and the destination, a gap and a new generation per database that went back)
+  is what would have to notice it, database by database; tested for a restored server, not for a group.
+* **A log hold in a group.** The primary's log is also kept for the secondaries: `log_reuse_wait_desc` `AVAILABILITY_REPLICA`, "a secondary replica of an
+  availability group is applying transaction log records of this database" *(Microsoft,
+  [the transaction log](https://learn.microsoft.com/en-us/sql/relational-databases/logs/the-transaction-log-sql-server))*, and truncation is delayed
+  while a secondary database is suspended *(forced failover, above)*. SQL Server names one wait reason only; `logminer_log_wait_databases` counts this one
+  as `other`, and the held-size numbers and the bookmark's release count REPLICATION only (`LogHolds.Reason`, read from the code), so log held for a
+  secondary shows only in the fullest log and the wait count.
+* **No CDC capture job on the new primary.** Microsoft's guidance for CDC in a group is to create the capture job on the new primary after a failover
+  (`sp_cdc_add_job`, the replication page above). With logminer that job would release the log behind its back: a foreign release (*Gaps*, above).
+
+**A failover cluster instance** is one instance on shared storage. In a failover "all respective SQL Server services in the resource group are stopped on
+the active node", the resource group moves, "the new resource group owner starts its SQL Server services", and clients reach it under the same virtual
+network name *(Microsoft, [failover cluster instances](https://learn.microsoft.com/en-us/sql/sql-server/failover-clusters/windows/always-on-failover-cluster-instances-sql-server))*.
+To logminer that is SQL Server starting again on the same disks: the lease ends with the instance's sessions, a run that outlives it ends when it sees the
+new start time, and the next one compares every database with the destination before anything is sent (*A whole-server restore*, above; SQL Server
+killed and started in the lab container is *tested*, `WholeServerRestoreTests`). On a cluster that is not tested (the time a failover takes, the virtual
+name, `MultiSubnetFailover`): hence a warning, not an error.
 
 ### Heartbeats
 Optional, off by default (`Heartbeat:IntervalSeconds`, as Debezium's `heartbeat.interval.ms`): a database's stream says how far it has read, also when
@@ -817,8 +901,10 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
 | `OtlpTests` (no server) | the service's host sends the meter's and the runtime's metrics to an OTLP/HTTP receiver with its resource (`logminer.server`, the instance), honours the standard variables (`OTEL_RESOURCE_ATTRIBUTES` wins for `logminer.server` too), sends nothing and listens to nothing without an endpoint; wrong settings of the variables the metrics use are exit code 2, generic ones they do not use are not checked; where the metrics go and a failing export are in the log |
 | `MonitoringTests` (integration) | the real service: log held by REPLICATION shows in size and age on the active instance and on a standby whose active instance is stuck (the lease held), and goes once the standby takes over and releases; a log backup resets the backup age; a gap the engine records itself (a database reverted to a snapshot) is counted in `/metrics` and the health line (it was not: failing test, then the fix); the standby names the held database in its own log; with push off by setting there is no doorbell gauge; **a position beyond the end of the log (a server that went back, the position kept elsewhere): the reconciliation's Broken gap is counted in `/metrics` and the health line, and the new generation goes on** (written with the merge); **a database that went quiet after a catch-up saved in one checkpoint: its log released without a new transaction** (it was held until the next captured change) |
 | `LogHoldsTests` (integration) | the log's one statement with a database snapshot present (it threw for every database before), no backup age for a database that never had a backup, kept through a rename; one or two samples that miss are no break; a new process counts what is held from its first sample |
+| `AvailabilityGroupTests` (integration; partly no server) | the check once per run: each line once per process, the gauge of the last check; a check that throws, faults, does not answer within its timeout (also when it does not stop when told) or is cut short by the process stopping; a logger that throws; on the lab, a server without availability groups says nothing and counts 0, and a run whose check the server refuses, or which does not come back, starts without waiting for it and publishes before and after |
 | `MonitoringRulesTests` (no server) | the alert rules: the `PrometheusRule` has the rules file's groups word for word, every metric a rule names is reported, and with `LOGMINER_PROMTOOL` promtool checks the rules, runs their unit tests (`prometheus-rules.test.yaml`: among them a crash loop, one instance gone among several, the log held across a rollout, the log not sampled, a stalled stream, an old gap after a hole in the samples) and lints `/metrics` |
 | `ReleaseLagTests` | the release lag: from when the oldest releasable position became so until it is released, never shorter, also when more waits than is remembered; what the miner has not made releasable (the bookmark) is not counted |
+| `AvailabilityCheckTests` | what SQL Server's answer about availability groups and failover clustering means: an error per captured database or state database in a group, a warning for a failover cluster instance, an information line when groups are enabled and nothing of logminer's is in one, each once per process; a check that could not be made is a warning every time and no gauge (section 3, *Availability groups and failover cluster instances*) |
 | `PluginTests` (integration, no server) | a source and a sink of their own project, built against `LogMiner.Abstractions` alone, in the service's host: the standby does not touch the destination, order per stream, heartbeats not counted, a failed run started again, a source's exit code ending the process, probes, `/metrics` and the health line |
 | `WholeServerRestoreTests` (integration, docker) | **a whole-server restore** (the lab container committed and run again from that image, the real service, NATS, a docs/nats.md consumer, `logminer-verify`), inside and outside JetStream's duplicate window: noticed before anything is sent, a gap with a load and a new stream; nothing lost, no id or position for two changes, the consumer's copy is the table after the load (before the fix: changes lost without a gap); a position that did not go back with the server (the real engine outliving the restore, the positions in a store elsewhere): its refused read ends the run, the next one notices, every row written after the restore is published (before: 30 of 60 lost); the same server restarted as it was loses nothing and is not taken for a restore; **the same backup restored twice** (the second time the state is from before the generation the first one made: noticed, nothing lost; before the fix 42 of 45 changes in no stored message, no gap); **SQL Server killed twice under writes**, a transaction open, heartbeats on: never taken for a restore; **a position kept elsewhere whose last transaction published nothing**, the applications writing past it before the service starts, with the same work again and without (before the fix: 10 and 70 rows never published, no gap); **a run that outlives SQL Server killed and started** ends before it reads again, and at the first login SQL Server lets in (asked inside the container) its start time is the new one already, tempdb's creation time not |
 | `EngineLogHistoryTests` (integration) | what the comparison of a start asks of the log, against SQL Server with TDE: a captured commit between two positions (and not at the end of the range), a record at a position or none, a range from before where the log begins, the commit at a position |

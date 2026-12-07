@@ -119,6 +119,7 @@ starts over.
 | `logminer_databases_faulted` | | `{database}` | captured databases whose stream has failed and is tried again | a stream that cannot go on (the health line says why); back when its retry works |
 | `logminer_databases_not_opened` | | `{database}` | included databases that cannot be opened or taken over and are not captured | single user, restoring, offline; or at its take-over its log or the destination cannot be asked now whether it went back, or how much the destination lost ([runbook](#logminerdatabasesnotopened)) |
 | `logminer_databases_not_compared` | | `{database}` | captured databases the destination said nothing comparable of at their take-over: a whole-server restore is noticed for them from the log alone | at each take-over (every start, every database that comes back); `NOT COMPARED` in the log, the first five by name, and in the health line (below) |
+| `logminer_databases_in_availability_group` | | `{database}` | captured databases in an availability group at the last check, which logminer does not support yet | one check per run, at its start (after the take-over); `<database> is IN AN AVAILABILITY GROUP` in the log, once per database and process. Not there until a check has answered in this process, nor after one that did not (`could not check for availability groups: ...` in the log). No rule ([design.md](design.md#availability-groups-and-failover-cluster-instances)) |
 | `logminer_databases_with_untracked_tables` | | `{database}` | captured databases with tables that are not CDC-enabled | a table without CDC (its changes are not captured) |
 | `logminer_open_transactions` | | `{transaction}` | transactions read and not yet committed | |
 | `logminer_last_published_timestamp_seconds` | | `s` | when the newest event was acknowledged (0: nothing yet; it printed 0001-01-01, -62135596800, before) | with every batch; the newest the process saw |
@@ -582,8 +583,9 @@ normal wait reason of a captured database; alert on the size.
 *Measured* (2026-12-06, SQL Server 2022 CU28 on Linux, the lab container; this host):
 * OTLP into Prometheus 3.16.0 (`--web.enable-otlp-receiver`, default translation) against `/metrics` scraped by the same Prometheus, from the real
   service: the same 36 `logminer_*` series names; labels `job` and `instance` on both ways, `logminer_server` when promoted, `reason` and `le` where they
-  belong; `target_info` carries the resource. (Three gauges came after that measurement, `logminer_log_held_over_limit_databases`,
-  `logminer_stream_wait_max_seconds` and `logminer_databases_not_compared`, named by the same code; not measured again.)
+  belong; `target_info` carries the resource. (Four gauges came after that measurement, `logminer_log_held_over_limit_databases`,
+  `logminer_stream_wait_max_seconds`, `logminer_databases_not_compared` and `logminer_databases_in_availability_group`, named by the same code; not
+  measured again.)
 * After a run ended (its lease session killed, NATS stopped), the SDK sent no more points of the active-only series (the newest 49 s old), and Prometheus
   still returned them; the scraped ones were gone. The log series went on through a minute of runs that failed as they started (Retrying, Starting): the
   newest sample 1 s old scraped, 2 s old over OTLP.
