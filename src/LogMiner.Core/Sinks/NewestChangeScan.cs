@@ -17,8 +17,9 @@ namespace LogMiner.Sinks;
 /// in was restored once before. The receipt's sequence still tells those apart, so it is the bound whenever there is one.</para>
 /// </summary>
 /// <param name="storedAt">The stream's stored position (<see cref="StreamQuery.StoredAt"/>), or null.</param>
-/// <param name="receiptSeq">The sequence of the message the stored receipt names, when the destination still stands by it (the message is there, or gone for an
-/// ordinary reason that does not make its sequence another message's), or null.</param>
+/// <param name="receiptSeq">The sequence of the message the stored receipt names, when the destination still stands by it (the message is there, or gone with
+/// everything before it: expired or purged), or null. Not when it is missing between messages that are there: a destination that lost its tail gives its
+/// sequences to other messages, and one of those may have been removed since (JetStream: a heartbeat rolled up by the next).</param>
 public sealed class NewestChangeScan(StreamPosition? storedAt, ulong? receiptSeq)
 {
     private StreamPosition _highest;

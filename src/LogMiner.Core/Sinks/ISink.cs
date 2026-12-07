@@ -171,7 +171,9 @@ public enum ReceiptState
 {
     /// <summary>It has the message, and with it everything it acknowledged before.</summary>
     Present,
-    /// <summary>It is not there any more for an ordinary reason (expired, purged, deleted), or it cannot be told.</summary>
+    /// <summary>It is not there any more for an ordinary reason (expired, purged with what came before it, a row a consumer deleted), or it cannot be told.
+    /// Not a message the destination may have given the place of to another one since it lost what it acknowledged (JetStream: a sequence inside the
+    /// stream's range with nothing there): that is <see cref="Lost"/>.</summary>
     Unknown,
     /// <summary>The destination is the same and does not have what it acknowledged: it went back.</summary>
     Lost,

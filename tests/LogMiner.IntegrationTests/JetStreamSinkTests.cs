@@ -637,6 +637,64 @@ public sealed class JetStreamSinkTests(ITestOutputHelper output) : IDisposable
         Assert.Equal(ReceiptState.OtherDestination, await StateAsync(a));
     }
 
+    /// <summary>
+    /// The stream loses its tail (power), and the sequence of an acknowledged change goes to a heartbeat of another database, which the next one of that
+    /// database rolls up: the receipt's sequence is inside the stream's range, and nothing is there. That is lost, not gone for an ordinary reason (expired
+    /// or purged, which takes everything before it, too). Found by a review: taken for gone, a database verified more than one heartbeat interval after the
+    /// others had started (recovering, single-user, its look further back failed) went on from its position, and what the stream had lost of it was never
+    /// published again, with no gap.
+    /// </summary>
+    [Fact]
+    public async Task A_receipt_whose_sequence_went_to_a_heartbeat_that_was_rolled_up_is_lost()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using (var sink = Sink(allowRollup: true))
+        {
+            await sink.StartAsync(CancellationToken.None);
+            await SendAsync(sink, Msg("a"));
+        }
+        StopServer();
+        var copy = _dir + "-copy";
+        CopyDirectory(_dir, copy); // what NATS has on disk at its last sync
+        await StartServerAsync();
+        string b;
+        await using (var sink = Sink(allowRollup: true))
+        {
+            await sink.StartAsync(CancellationToken.None);
+            await SendAsync(sink, Msg("b"));
+            b = sink.ReceiptOf("db")!;
+        }
+        StopServer();
+        Directory.Delete(_dir, recursive: true);
+        Directory.Move(copy, _dir);
+        await StartServerAsync();
+        // the other databases go on: a heartbeat of db2 takes b's sequence, and its next one rolls it up
+        await using (var sink = Sink(allowRollup: true))
+        {
+            await sink.StartAsync(CancellationToken.None);
+            Assert.Null(sink.HeartbeatRetention);
+            await SendAsync(sink, Beat("hb1", "db2"));
+            await SendAsync(sink, Beat("hb2", "db2"));
+        }
+        var seq = ulong.Parse(b.Split('|')[3], System.Globalization.CultureInfo.InvariantCulture);
+        await using (var nats = new NatsConnection(new NatsOpts { Url = Url }))
+        {
+            // what the case is: inside the stream's range, and nothing there
+            var stream = await new NatsJSContext(nats).GetStreamAsync("T");
+            Assert.True(stream.Info.State.FirstSeq < seq && seq < stream.Info.State.LastSeq, $"{seq} in {stream.Info.State.FirstSeq}..{stream.Info.State.LastSeq}");
+            var missing = await Assert.ThrowsAsync<NatsJSApiException>(async () => await stream.GetAsync(new StreamMsgGetRequest { Seq = seq }));
+            Assert.Equal(404, missing.Error.Code);
+        }
+        await using var verifier = Sink(allowRollup: true);
+        await verifier.StartAsync(CancellationToken.None);
+        Assert.Equal(ReceiptState.Lost, (await verifier.VerifyAsync(new Dictionary<string, string> { ["db"] = b }, CancellationToken.None))["db"]);
+        // the same with the stream purged before it: gone for an ordinary reason
+        await using (var nats = new NatsConnection(new NatsOpts { Url = Url }))
+            await (await new NatsJSContext(nats).GetStreamAsync("T")).PurgeAsync(new StreamPurgeRequest { Keep = 1 });
+        Assert.Equal(ReceiptState.Unknown, (await verifier.VerifyAsync(new Dictionary<string, string> { ["db"] = b }, CancellationToken.None))["db"]);
+    }
+
     /// <summary>A receipt of an earlier process that was verified: from then on every new connection is checked against it, too.</summary>
     [Theory]
     [InlineData(true)]

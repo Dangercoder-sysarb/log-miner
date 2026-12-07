@@ -172,12 +172,15 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
                 case MessageState.Beyond: problems[db] = $"the stream {options.StreamName} ends at {stream.Info.State.LastSeq}, but acknowledged {last.Seq} ({last.Id}): it lost acknowledged messages"; break;
                 case MessageState.Other: problems[db] = $"message {last.Seq} of the stream {options.StreamName} is not {last.Id}, which was acknowledged as such"; break;
                 case MessageState.Gone: problems[db] = $"the stream {options.StreamName} does not hold message {last.Seq} ({last.Id}) any more, which it acknowledged (purged, or beyond its limits)"; break;
+                case MessageState.Removed: problems[db] = $"the stream {options.StreamName} does not hold message {last.Seq} ({last.Id}) any more, which it acknowledged, and holds messages before and after it (deleted, or purged by subject)"; break;
             }
         }
         return problems;
     }
 
-    private enum MessageState { There, Gone, Beyond, Other }
+    /// <summary>Of a message acknowledged at a sequence: still there; gone with everything before it (the stream's limits take the oldest first, or it was
+    /// purged); not there with messages before and after it (<see cref="Removed"/>); beyond the stream's end; or that sequence is another message's.</summary>
+    private enum MessageState { There, Gone, Removed, Beyond, Other }
 
     private static async Task<MessageState> StateAsync(INatsJSStream stream, ulong seq, string id, CancellationToken ct)
     {
@@ -189,7 +192,7 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
             var headers = got.Message.Hdrs is null ? "" : Encoding.UTF8.GetString(Convert.FromBase64String(got.Message.Hdrs));
             return headers.Contains($"Nats-Msg-Id: {id}\r\n", StringComparison.Ordinal) ? MessageState.There : MessageState.Other;
         }
-        catch (NatsJSApiException ex) when (ex.Error.Code == 404) { return MessageState.Gone; }
+        catch (NatsJSApiException ex) when (ex.Error.Code == 404) { return MessageState.Removed; }
     }
 
     /// <summary>Stream, when it was created, sequence and id of the newest message acknowledged of the database.</summary>
@@ -208,6 +211,11 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
             if (p[0] != "js") { states[receipt.Key] = ReceiptState.OtherDestination; return; }
             if (p.Length != 5 || !long.TryParse(p[2], out var created) || !ulong.TryParse(p[3], out var seq)) { states[receipt.Key] = ReceiptState.Unknown; return; }
             if (p[1] != Uri.EscapeDataString(options.StreamName) || created != stream.Info.Created.UtcTicks) { states[receipt.Key] = ReceiptState.OtherDestination; return; }
+            // Gone with everything before it: expired or purged, an ordinary reason. Not there inside the stream's range (Removed) is lost: a stream that lost
+            // its tail gives the sequences again, and a heartbeat that took this one is purged by the next one of its database when the stream allows roll-ups
+            // (found by a review: taken for an ordinary reason, the database went on from its position, and what the stream had lost of it was never
+            // published again). The limits do not remove a message from the middle; what else does (a delete, a purge of its subject, a per-subject limit,
+            // interest or work-queue retention) removes what was acknowledged, which the audit already refuses to release log over: going back publishes again.
             states[receipt.Key] = await StateAsync(stream, seq, p[4], token) switch
             {
                 MessageState.There => ReceiptState.Present, MessageState.Gone => ReceiptState.Unknown, _ => ReceiptState.Lost,
@@ -333,7 +341,8 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
     private static async Task<StreamHolding?> NewestOfThisIdentityAsync(NatsJSContext js, INatsJSStream stream, string db, StreamQuery query, StoredMessage top,
         List<KeyValuePair<string, string>> headers, Kind kind, CancellationToken ct)
     {
-        // the receipt's message is still the one it names (the newest message itself: no request), or gone for an ordinary reason
+        // the receipt's message is still the one it names (the newest message itself: no request), or gone with everything before it (expired, purged); not
+        // when it is missing between messages that are there: the stream may have lost its tail and given that sequence to another message since
         ulong? stood = query.Receipt is { } receipt && SeqOf(receipt, stream) is { } at && receipt.Split('|', 5)[4] is var acknowledged
             && (at == top.Seq ? Id(headers) == acknowledged : await StateAsync(stream, at, acknowledged, ct) is MessageState.There or MessageState.Gone) ? at : null;
         var scan = new NewestChangeScan(query.StoredAt, stood);
