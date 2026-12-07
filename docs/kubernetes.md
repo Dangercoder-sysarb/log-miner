@@ -322,7 +322,7 @@ table), and a schema of another miner, are refused when a run starts (the log sa
 | `LogMiner__ServerName` | (required off Windows) | the instance's name in subjects, lease and positions; the same in both pods, never changed |
 | `LogMiner__Databases__0`, `__1`, ... | every CDC-enabled database | names to capture, `*` and `?` as wildcards |
 | `LogMiner__ExcludeDatabases__0`, ... | | names not to capture |
-| `LogMiner__StartPosition` | `Auto` | a database without a position: `Auto` (where SQL Server's replication state says, else the end), `Earliest`, `Latest` |
+| `LogMiner__StartPosition` | `Auto` | a database without a position: `Auto` (where SQL Server's replication state says, else the end), `Earliest` (from SQL Server's oldest unreleased transaction, else the end: what the log has from before was released and is not published), `Latest`; nothing is published before that start point is saved |
 | `LogMiner__OnGap` | `Resync` | when changes may be missing (log released by someone else, a restore): `Resync` loads the tables again, `Continue` goes on; always recorded in `logminer.dbo.gaps` |
 | `LogMiner__SelfTest` | `Require` | verify a new SQL Server build in a scratch database before capturing: `Require`, `Warn`, `Off`. Needs `sysadmin` |
 | `LogMiner__Workers` | 8 | databases read at the same time |

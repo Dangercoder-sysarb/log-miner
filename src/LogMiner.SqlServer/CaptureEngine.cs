@@ -715,14 +715,14 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
     /// <summary>
     /// No usable checkpoint: if the database has replicated transactions that were never released with sp_repldone it was being
     /// captured before (checkpoint lost, or a new host), so start from the oldest of them - SQL Server kept that log for us and
-    /// nothing is skipped. Otherwise start at the end of the log. Also returns from where on transactions are known to be unreleased.
+    /// nothing is skipped. Otherwise start at the end of the log. Also returns from where on transactions are known to be unreleased: the start point, which
+    /// <see cref="DatabaseCapture"/> saves before it publishes anything (what committed before it was released already). Static for the tests that show it.
     /// </summary>
-    private async Task<(StartPosition Start, Lsn HoldFrom)> ResolveStartAsync(SqlConnection conn, DatabaseRef database, CancellationToken ct)
+    internal static async Task<(StartPosition Start, Lsn HoldFrom)> ResolveStartAsync(SqlConnection conn, DatabaseRef database, StartPosition start, ILogger log, CancellationToken ct)
     {
-        var start = options.Settings.StartPosition;
         if (start != StartPosition.Latest && await ReplDoneClient.OldestUnreleasedAsync(conn, database, ct) is { } oldest)
         {
-            if (start == StartPosition.Auto) _log.LogInformation("{Database}: no checkpoint, resuming from SQL Server's oldest unreleased replicated transaction {Lsn}", database.Name, oldest);
+            if (start == StartPosition.Auto) log.LogInformation("{Database}: no checkpoint, resuming from SQL Server's oldest unreleased replicated transaction {Lsn}", database.Name, oldest);
             return (start == StartPosition.Auto ? StartPosition.Earliest : start, oldest);
         }
         await using var cmd = DatabaseIdentity.Held(conn, database, "SELECT log_end_lsn FROM sys.dm_db_log_stats(@dbid);");
@@ -1002,7 +1002,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
             else
             {
                 var open = await openAsync();
-                try { (start, holdFrom) = await ResolveStartAsync(open, database, ct); }
+                try { (start, holdFrom) = await ResolveStartAsync(open, database, options.Settings.StartPosition, _log, ct); }
                 catch (Exception ex) when (ex is DatabaseChangedException or SqlException && !ct.IsCancellationRequested)
                 {
                     if (_notOpened.TryAdd(name, ex.Message)) _log.LogError(ex, "{Database}: cannot be opened, so it is NOT captured yet; trying again (SQL Server keeps its log meanwhile)", name);

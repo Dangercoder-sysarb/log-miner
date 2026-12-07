@@ -121,7 +121,9 @@ public enum StartPosition
     /// <summary>Without a checkpoint: resume from SQL Server's own replication state when the database has undistributed
     /// transactions (it was captured before - nothing is skipped), otherwise start at the end of the log. Resolved by the engine.</summary>
     Auto,
-    /// <summary>Without a checkpoint, publish every replicated transaction still in the active log.</summary>
+    /// <summary>Without a checkpoint, publish every replicated transaction SQL Server holds: from its oldest unreleased one (the engine asks it), else
+    /// from the end of the log. What the log has from before was released already and is not published. Like Latest, nothing is published before that
+    /// start point is durable. (A caller that gives <see cref="DatabaseCapture"/> no start point gets what the log still has, and no such promise.)</summary>
     Earliest,
     /// <summary>Without a checkpoint, skip what is already in the log; publish transactions committed after the first catch-up.</summary>
     Latest,

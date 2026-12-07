@@ -61,6 +61,18 @@ public class CapturePipelineProperties
         Assert.True(missing.Count == 0, $"never reached: {string.Join(", ", missing)}; coverage: {report}");
     }
 
+    /// <summary>
+    /// Open, older than the work that found it (the blob fails the same way on c8546fa): the coverage test met, in 2 of 12 runs, a change stored at the
+    /// destination after a newer one ("out of order: 00000001:00000001:0010/0 after (00000001:00000002:000A, 0)"), behind a spool whose AckOn is switched
+    /// at restarts, with sends that fail and a destination restored from an older backup (docs/design.md section 6). Kept here to replay it.
+    /// </summary>
+    [Fact(Skip = "open: a change stored after a newer one behind a spool whose AckOn is switched (docs/design.md section 6)")]
+    public void A_change_stored_after_a_newer_one_behind_a_spool_whose_AckOn_is_switched() =>
+        Property.Test(tc => Every_committed_change_is_delivered_once_in_commit_order(tc), new Settings { ReproduceFailure = [OutOfOrderBehindASwitchedSpool], SuppressHealthCheck = HealthCheck.TooSlow });
+
+    private const string OutOfOrderBehindASwitchedSpool =
+        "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";
+
     [HegelTest(TestCases = 80)]
     public void Every_committed_change_is_delivered_once_in_commit_order(TestCase tc)
     {
@@ -498,6 +510,57 @@ public class CapturePipelineProperties
         m.CutATransactionAndRestart(pumpsBeforeRestart);
         m.Settle();
         Assert.True(m.Gaps > 0, "the cut transaction was not recorded");
+    }
+
+    /// <summary>
+    /// Found with the model's random rules (ReproduceFailure on <see cref="Every_committed_change_is_delivered_once_in_commit_order"/>, docs/design.md section 6):
+    /// an Earliest start published an insert before its first position was saved, then the stream faulted (<paramref name="how"/> 0: the sink failed; 2: it
+    /// stored half a batch) or the process ended (1), and somebody else released the log, with the row's delete in it, and it was backed up. The fault went
+    /// back to wherever the log began by then, the new process to wherever SQL Server said: the delete was never published and no gap was recorded. Now the
+    /// start point (SQL Server's oldest unreleased transaction) is durable before anything is published, and reading again from it finds the log truncated.
+    /// (The model looked at the destination's copy only when a load had been asked for, so it met this rarely, and the simpler cases looked harmless.)
+    /// </summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void What_was_published_before_a_position_was_saved_and_then_released_by_someone_else_is_a_gap(int how)
+    {
+        using var m = new PipelineMachine(useSpool: false, preexistingRows: 0);
+        m.PublishedBeforeAPositionWasSaved(how, releasedByOthers: true);
+        m.Settle();
+        m.Nothing_is_handed_over_before_a_position_is_durable(null!);
+        Assert.Equal(1, m.Gaps);
+    }
+
+    /// <summary>An Earliest start without a position publishes every transaction SQL Server holds (it begins at its oldest unreleased one), whatever
+    /// committed before the process started; what somebody else released before is not published. The model knows what it promises by itself: a start
+    /// point at the end of the log (a mutant) published nothing of it, and the first durable position, which completeness went by before, said so too.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void An_Earliest_start_without_a_position_publishes_what_SQL_Server_holds(bool releasedFirst)
+    {
+        using var m = new PipelineMachine(useSpool: false, preexistingRows: 0);
+        m.CommittedBeforeAnythingWasSaved(releasedFirst);
+        m.Settle();
+        m.Nothing_is_handed_over_before_a_position_is_durable(null!);
+        Assert.Equal(releasedFirst ? 1 : 2, m.Delivered);
+        Assert.Equal(0, m.Gaps);
+    }
+
+    /// <summary>The same with an ordinary log backup instead of a release by someone else: nothing is lost, and no gap is recorded (a gap means a load).</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void What_was_published_before_a_position_was_saved_is_no_gap_after_an_ordinary_log_backup(int how)
+    {
+        using var m = new PipelineMachine(useSpool: false, preexistingRows: 0);
+        m.PublishedBeforeAPositionWasSaved(how, releasedByOthers: false);
+        m.Settle();
+        m.Nothing_is_handed_over_before_a_position_is_durable(null!);
+        Assert.Equal(0, m.Gaps);
     }
 
     /// <summary>Found by the model: the start point of a "Latest" start is durable, and before the first read somebody else releases the log and it is
@@ -1226,6 +1289,9 @@ public class CapturePipelineProperties
             return oldest;
         }
 
+        /// <summary>DBCC OPENTRAN's REPL_NONDIST_OLD_LSN: where the oldest replicated transaction that is not released began (null: none).</summary>
+        public Lsn? OldestUnreleasedBegin => OldestUnreleased();
+
         public Task<(Lsn Oldest, Lsn End)> BoundsAsync(DatabaseRef database, CancellationToken ct) => Task.FromResult((Oldest, End()));
 
         public Task<LoggedCommit?> CommitAtAsync(DatabaseRef database, Lsn position, CancellationToken ct) =>
@@ -1376,7 +1442,7 @@ public class CapturePipelineProperties
             _start = preexistingRows > 0 ? StartPosition.Latest : StartPosition.Earliest;
             if (_start == StartPosition.Latest) Cover("latest-start");
             _capture = NewCapture();
-            _recorder = new AckRecorder(() => Sink, () => _capture);
+            _recorder = new AckRecorder(() => Sink, () => _capture, messages => _handedOverEarly ??= _store.First is null ? $"{messages.Count} message(s) handed over before any position was durable" : null);
             if (useSpool) OpenSpool();
         }
 
@@ -1439,12 +1505,19 @@ public class CapturePipelineProperties
                 _store.Rewinding = false;
             }
             if (position is null && _start == StartPosition.Latest && _latestUnknownEnd) Cover("latest-silent-catch-up");
-            var capture = new DatabaseCapture(5, "db", "inc1", position, _start, _start == StartPosition.Latest && !_latestUnknownEnd ? _db.LogEnd : default);
+            // where SQL Server holds the log from, as the engine asks it without a position (CaptureEngine.ResolveStartAsync): for Earliest its oldest unreleased
+            // transaction, or the end of the log; for Latest the end
+            var holdFrom = _start == StartPosition.Earliest ? _db.OldestUnreleasedBegin ?? _db.LogEnd : _latestUnknownEnd ? default : _db.LogEnd;
+            // what an Earliest start promises, as the model knows it (not from the engine's start point): every transaction that is not released
+            if (position is null && _store.First is null) _releasedBeforeTheStart = _db.ReleasedThrough;
+            var capture = new DatabaseCapture(5, "db", "inc1", position, _start, holdFrom);
             if (loadAgain) capture.RequestSnapshot(NewSnapshot($"again{++_snapshotCount}", 3));
             return capture;
         }
 
         private readonly bool _latestUnknownEnd, _switchSpool;
+        /// <summary>What was released when the Earliest start without a position that saved the first position was made: the rest is promised.</summary>
+        private Lsn _releasedBeforeTheStart;
         private bool _spoolDelivered; // changed at restarts, with _switchSpool
         private readonly int _heartbeats;
 
@@ -1467,6 +1540,7 @@ public class CapturePipelineProperties
         /// changed to Delivered at a restart, with them still in the spool: the stream catches up at once, and a heartbeat must wait until they are delivered.</summary>
         public void SwitchToDeliveredWithABacklog()
         {
+            SaveTheStartPoint();
             _remote.Paused = true;
             for (var i = 0; i < 3; i++) _db.CommitNewInsert();
             for (var i = 0; i < 20 && PumpOnce(); i++) { }
@@ -1491,6 +1565,7 @@ public class CapturePipelineProperties
         /// first change only, and AckOn is back at Delivered at the restart, the spool still holding what the Spooled run acknowledged.</summary>
         public void DestinationRestoredWhileTheSpoolHoldsWhatASpooledRunLeft(bool truncated)
         {
+            SaveTheStartPoint();
             for (var i = 0; i < 3; i++) _db.CommitNewInsert();
             for (var i = 0; i < 20 && PumpOnce(); i++) { }
             for (var look = 0; look < 2; look++) { _remote.Sync(); _now += Interval; Flush(); }
@@ -1575,7 +1650,7 @@ public class CapturePipelineProperties
                 if (_useSpool && !_spoolDelivered) return "a heartbeat through a spool that acknowledges what is on its own disk";
                 if (!_db.LastReadReachedEnd || _db.LastReadThrough != through)
                     return $"a heartbeat says the log was read through {through}, but the read before it {(_db.LastReadReachedEnd ? $"ended at {_db.LastReadThrough}" : "did not reach the end of the log")}";
-                if (_start == StartPosition.Latest && _store.First is null) return "a heartbeat before the start point of a Latest start was durable";
+                if (_store.First is null) return "a heartbeat before the start point was durable";
                 var acknowledged = new HashSet<(Lsn Commit, int Seq)>();
                 foreach (var a in _remote.Acknowledged)
                 {
@@ -1584,7 +1659,8 @@ public class CapturePipelineProperties
                     var src = change.RootElement.GetProperty("source");
                     acknowledged.Add((Lsn.Parse(src.GetProperty("commit_lsn").GetString()!), src.GetProperty("seq").GetInt32()));
                 }
-                var since = _start == StartPosition.Latest ? _store.First!.LastCommitLsn : default;
+                // what the start point promises: for Earliest every transaction that was not released when it was made
+                var since = _start == StartPosition.Latest ? _store.First!.LastCommitLsn : _releasedBeforeTheStart;
                 foreach (var e in _db.Expected)
                     if (e.CommitLsn <= through && e.CommitLsn > since && !InGap(e.CommitLsn) && !_db.GoneBeforeStart.Contains(e.CommitLsn) && !acknowledged.Contains((e.CommitLsn, e.Seq)))
                         return $"a heartbeat says the log was read through {through} and everything up to there is acknowledged, but {e} is not";
@@ -1602,7 +1678,7 @@ public class CapturePipelineProperties
         /// Between a capture and its sink: the changes each capture saw acknowledged. It waits for this sink's acknowledgements, so what it knows is here
         /// before it goes on; changes (not rows of a load), as the capture counts them for last_commit_lsn.
         /// </summary>
-        private sealed class AckRecorder(Func<ISink> inner, Func<DatabaseCapture> current) : ISink
+        private sealed class AckRecorder(Func<ISink> inner, Func<DatabaseCapture> current, Action<IReadOnlyList<SinkMessage>> handingOver) : ISink
         {
             private readonly Lock _gate = new();
             private readonly List<(DatabaseCapture Capture, Lsn Commit)> _acknowledged = [];
@@ -1618,6 +1694,7 @@ public class CapturePipelineProperties
             public async ValueTask<Task> SendAsync(IReadOnlyList<SinkMessage> messages, CancellationToken ct)
             {
                 var capture = current();
+                handingOver(messages);
                 var acknowledged = await inner().SendAsync(messages, ct);
                 return RecordAsync(acknowledged, capture, messages);
             }
@@ -1799,6 +1876,7 @@ public class CapturePipelineProperties
 
         public void UndecodableTransaction(TestCase tc)
         {
+            SaveTheStartPoint();
             for (var n = tc.Draw(Generators.Integers().Min(0).Max(3), "committedAndDelivered"); n > 0; n--) _db.CommitNewInsert();
             while (PumpOnce()) { }
             Flush();
@@ -1817,7 +1895,7 @@ public class CapturePipelineProperties
                 if (tc.Draw(Generators.Integers().Min(0).Max(3), "crash") == 0) Crash(tc);
                 var delivered = FirstDeliveries();
                 Assert.True(delivered.All(d => d.Commit <= lastGood), "something behind the undecodable transaction was delivered");
-                Assert.True(_store.Last is not { } cp || cp.LastCommitLsn <= lastGood, "the durable position passed the undecodable transaction");
+                Assert.True(_store.Last is not { } cp || cp.LastCommitLsn <= Lsn.Max(lastGood, _store.First!.LastCommitLsn), "the durable position passed the undecodable transaction"); // the start point names none
             }
             for (var i = 0; i < 200 && FirstDeliveries().Count < _db.Expected.Count(e => e.CommitLsn <= lastGood); i++) PumpOnce();
             Assert.Equal(_db.Expected.Where(e => e.CommitLsn <= lastGood).Select(e => e.Id), FirstDeliveries().Select(d => d.Id)); // not withheld
@@ -1830,6 +1908,7 @@ public class CapturePipelineProperties
 
         public void RestartTooLate(TestCase tc)
         {
+            SaveTheStartPoint();
             // one that was open when the position was saved: reading again from the last commit does not reach back to its beginning, only its commit
             // says what is missing
             var open = tc.Draw(Generators.Booleans(), "open at the checkpoint") ? _db.LongTransaction() : null;
@@ -1957,6 +2036,44 @@ public class CapturePipelineProperties
             _db.Truncate();
         }
 
+        /// <summary>Transactions commit before the first position is saved (somebody else releases the first one, <paramref name="releasedFirst"/>), and
+        /// the process ends: the next one starts without a position.</summary>
+        public void CommittedBeforeAnythingWasSaved(bool releasedFirst)
+        {
+            _db.CommitNewInsert();
+            if (releasedFirst) _db.ForeignRelease();
+            _db.CommitNewInsert();
+            Crash(null!);
+        }
+
+        /// <summary>What the engine does within its first checkpoint interval: the start point is saved (nothing is published before), and publishing begins.</summary>
+        public void SaveTheStartPoint()
+        {
+            for (var i = 0; i < 3 && _store.First is null; i++) { PumpOnce(); Flush(); }
+            Assert.NotNull(_store.First);
+        }
+
+        /// <summary>An insert is published (and acknowledged) before a position that has it is saved; its row is deleted, then the stream faults (<paramref
+        /// name="how"/> 0: the sink fails; 2: it stores half a batch) or the process ends (1). The log is backed up, released by someone else first or not.</summary>
+        public void PublishedBeforeAPositionWasSaved(int how, bool releasedByOthers)
+        {
+            SaveTheStartPoint();
+            _db.CommitNewInsert();
+            PumpOnce();
+            Assert.True(_capture.AcknowledgedCommit == _db.LastReplicatedCommit && (_store.Last?.LastCommitLsn ?? default) < _db.LastReplicatedCommit,
+                $"the premise: acknowledged, not saved: acknowledged {_capture.AcknowledgedCommit}, saved {_store.Last?.LastCommitLsn}");
+            _db.MutateCommittedRow(delete: true);
+            var delete = _db.LastReplicatedCommit;
+            if (how == 0) { _remote.Script([SinkOutcome.Throw]); _db.CommitNewInsert(); PumpOnce(); }
+            if (how == 1) Crash(null!);
+            if (how == 2) { _remote.Script([SinkOutcome.FailHalfStored]); _db.CommitNewInsert(); PumpOnce(); }
+            Assert.True(how == 1 || _capture.State == CaptureState.Faulted, "the premise: the stream faulted");
+            if (releasedByOthers) _db.ForeignRelease();
+            _db.UntrackedTransaction();
+            _db.Truncate();
+            Assert.True(_db.Oldest > _db.BeginOf(delete) == releasedByOthers, $"the premise: the delete is gone from the log (or not): the log begins at {_db.Oldest}");
+        }
+
         public void FaultWhileACheckpointIsSaved()
         {
             _db.CommitNewInsert();
@@ -2028,6 +2145,7 @@ public class CapturePipelineProperties
         /// with from then on.</summary>
         public void GoneFromTheBlockOfThePosition()
         {
+            SaveTheStartPoint();
             _db.CommitNewInsert();
             var first = _db.LastReplicatedCommit;
             _db.CommitNewInsert();
@@ -2154,6 +2272,7 @@ public class CapturePipelineProperties
         /// <summary>Rows are deleted while the miner is down, and that part of the log is released and truncated by somebody else.</summary>
         public void DeletesGoneInAGap(int rows, int deleted)
         {
+            SaveTheStartPoint();
             for (var i = 0; i < rows; i++) _db.CommitNewInsert();
             var sw = Stopwatch.StartNew();
             while (PumpOnce() && sw.Elapsed < TimeSpan.FromSeconds(5)) { }
@@ -2169,6 +2288,7 @@ public class CapturePipelineProperties
         /// <summary>Before anything was safe, somebody else releases the log and then the destination loses what it had acknowledged.</summary>
         public void LostAndTruncatedInTheFirstSeconds()
         {
+            SaveTheStartPoint();
             _db.CommitNewInsert();
             PumpOnce();
             Flush();
@@ -2223,6 +2343,7 @@ public class CapturePipelineProperties
         /// them (power), and the miner starts again, and again before anything more is read.</summary>
         public void LostBeforeAnythingWasWrittenAndStartedTwice()
         {
+            SaveTheStartPoint();
             _capture.RequestSnapshot(NewSnapshot($"s{++_snapshotCount}", 3));
             while (PumpOnce()) { }
             Flush();
@@ -2302,6 +2423,7 @@ public class CapturePipelineProperties
         }
 
         public int Gaps => _gaps.Count;
+        public int Delivered => FirstDeliveries().Count;
         private readonly List<CaptureGap> _gaps = [];
         public IReadOnlyList<CaptureGap> RecordedGaps => _gaps;
         private int _powerFailures;
@@ -2414,6 +2536,13 @@ public class CapturePipelineProperties
         [Invariant]
         public void The_durable_position_never_moves_back(TestCase tc) => Assert.Null(_store.Regression);
 
+        /// <summary>The start point is durable before anything is handed to the destination: a run that ends, or faults, after it published something
+        /// reads again from there, and log that is gone since is noticed.</summary>
+        [Invariant]
+        public void Nothing_is_handed_over_before_a_position_is_durable(TestCase tc) => Assert.Null(_handedOverEarly);
+
+        private string? _handedOverEarly;
+
         private List<(Lsn Commit, int Seq, string Op, int Id, int? Before, int? After)> FirstDeliveries()
         {
             var seen = new HashSet<string>();
@@ -2447,9 +2576,9 @@ public class CapturePipelineProperties
             }
             if (complete)
             {
-                // Earliest: everything. Latest: everything after the first durable position, and no gap once delivery started.
-                bool Required(Lsn commit) => _start == StartPosition.Earliest
-                    || (_store.First is { } f && commit > f.LastCommitLsn)
+                // Earliest: every transaction that was not released when the start without a position was made (what was released before is not published).
+                // Latest: everything after the first durable position. Both: no gap once delivery started.
+                bool Required(Lsn commit) => (_start == StartPosition.Earliest ? commit > _releasedBeforeTheStart : _store.First is { } f && commit > f.LastCommitLsn)
                     || (delivered.Count > 0 && commit >= delivered[0].Commit);
                 var missing = _db.Expected.Where(e => Required(e.CommitLsn) && !InGap(e.CommitLsn) && !_db.GoneBeforeStart.Contains(e.CommitLsn) && !delivered.Any(d => d.Commit == e.CommitLsn && d.Seq == e.Seq)).ToList();
                 Assert.True(missing.Count == 0, $"{missing.Count} committed change(s) never delivered, first: {missing.FirstOrDefault()} (last fault: {_lastFault})");
@@ -2467,14 +2596,17 @@ public class CapturePipelineProperties
             var sw = Stopwatch.StartNew();
             while (sw.Elapsed < TimeSpan.FromSeconds(10))
             {
+                var holding = _capture.HoldingForBaseline; // a pump that holds for the start point does nothing yet: not the end of the work
                 var more = PumpOnce();
                 Flush();
                 var spoolDrained = !_useSpool || _spool!.DeliveredSeq >= _spool.LastSeq;
-                if (!more && _capture.State != CaptureState.Faulted && spoolDrained && _capture.AcknowledgedCommit >= LastCommittedLsn()) break;
+                if (!more && !holding && _capture.State != CaptureState.Faulted && spoolDrained && _capture.AcknowledgedCommit >= LastCommittedLsn()) break;
                 if (!more) Thread.Sleep(1);
             }
             CheckDelivered(complete: true);
-            if (_gaps.Count > 0 || _start == StartPosition.Latest || _snapshotCount > 0) CheckReplica();
+            // also when log was gone before the first position: what was published before it may be in the destination's copy (a delete that is gone behind
+            // an insert that was published). Without that, the model met a change lost without a gap only when a load had been asked for as well
+            if (_gaps.Count > 0 || _start == StartPosition.Latest || _snapshotCount > 0 || _db.GoneBeforeStart.Count > 0) CheckReplica();
         }
 
         /// <summary>
