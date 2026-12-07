@@ -151,9 +151,11 @@ internal sealed class Oracle
                 }
                 else
                 {
-                    // the row this is the before image of; if none is, the stream said something else about this row before. Where a row came onto
-                    // one that may not be there, the one that came if it can be: that one is there
-                    var which = mayBe && !Contradict(rows[^1], before) ? rows.Count - 1 : rows.FindIndex(r => !Contradict(r, before));
+                    // the row this is the before image of; if none is, the stream said something else about this row before. Where rows came onto
+                    // one that may not be there, one that came if it can be: that one is there (had the one that may not be there left while two
+                    // came, two would stay)
+                    var came = mayBe ? rows.FindLastIndex(r => !Contradict(r, before)) : -1;
+                    var which = came > 0 ? came : rows.FindIndex(r => !Contradict(r, before));
                     if (which < 0 && db.OntoUnknown.Remove((t, kb))) { which = -2; db.MovedOnto.Remove((t, kb)); db.Spent.Add((t, kb)); } // the row that was there unseen
                     else if (which < 0) { See($"a before image differs: {e}", chain: true); which = rows.Count - 1; }
                     if (which >= 0) rows.RemoveAt(which);

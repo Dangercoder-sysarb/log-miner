@@ -809,6 +809,7 @@ public class StreamVerifierTests
     [InlineData("c2x u2x>2y", "2y", "no")]                                  // inserted and updated
     [InlineData("u1x>2x u2x>1x", "1x 2x", "no")]                            // alike rows exchanged keys
     [InlineData("u1x>2x u2x>1x", "1x", "no")]                               // or one changed and changed back: the same messages (9baae53)
+    [InlineData("u1x>2x u2x>1x / c5x / c6y / u5x>2x u6y>2y u2x>7x", "1x 2y 7x", "no")] // two came where one may not be, one alike left: one that came
     public void Once_the_stream_has_said_who_was_on_a_key_nothing_unseen_is_supposed_there_again(string story, string table, string shows)
     {
         var (seenFirst, first, seen, last, text) = Play(story, table);
