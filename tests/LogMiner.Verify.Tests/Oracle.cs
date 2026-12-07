@@ -43,8 +43,8 @@ internal sealed class Oracle
         /// that may not be there (the first of its rows): if a row alike leaves the key next, which of the two left nobody can tell (see
         /// <see cref="Table.Maybe"/>).</summary>
         public readonly HashSet<(Table, string)> MovedOnto = [];
-        /// <summary>Keys where that was told for once in this transaction: at most one row may have been there besides the one that came, so nothing
-        /// more may be there unseen.</summary>
+        /// <summary>Keys where the stream has said who was on them in this transaction: a row that may have been there left (or was kept as one that
+        /// may not be there), or a row left the key and none is there. Nothing more may be there unseen.</summary>
         public readonly HashSet<(Table, string)> Spent = [];
     }
 
@@ -154,7 +154,7 @@ internal sealed class Oracle
                     // the row this is the before image of; if none is, the stream said something else about this row before. Where a row came onto
                     // one that may not be there, the one that came if it can be: that one is there
                     var which = mayBe && !Contradict(rows[^1], before) ? rows.Count - 1 : rows.FindIndex(r => !Contradict(r, before));
-                    if (which < 0 && db.OntoUnknown.Remove((t, kb))) { which = -2; db.MovedOnto.Remove((t, kb)); } // the row that was there unseen
+                    if (which < 0 && db.OntoUnknown.Remove((t, kb))) { which = -2; db.MovedOnto.Remove((t, kb)); db.Spent.Add((t, kb)); } // the row that was there unseen
                     else if (which < 0) { See($"a before image differs: {e}", chain: true); which = rows.Count - 1; }
                     if (which >= 0) rows.RemoveAt(which);
                     if (mayBe && which == 0)
@@ -162,6 +162,7 @@ internal sealed class Oracle
                         // the row that may not have been there was, and it is what left: the one that came stays
                         t.Maybe.Remove(kb);
                         db.MovedOnto.Remove((t, kb));
+                        db.Spent.Add((t, kb));
                     }
                     else if (mayBe && leaves && which > 0)
                     {
@@ -169,7 +170,14 @@ internal sealed class Oracle
                         rows.RemoveAt(0);
                         db.MovedOnto.Remove((t, kb));
                     }
-                    if (rows.Count == 0) { t.Rows.Remove(kb); t.Maybe.Remove(kb); }
+                    if (rows.Count == 0)
+                    {
+                        t.Rows.Remove(kb);
+                        t.Maybe.Remove(kb);
+                        // a row left the key and none is there: nothing unseen may be there until the transaction ends (the row it had, the one
+                        // inserted, or the one that came and left as itself)
+                        if (leaves) { db.OntoUnknown.Remove((t, kb)); db.Spent.Add((t, kb)); }
+                    }
                 }
             }
             else if (t.Complete) See($"a change of a row that a complete replica lacks: {e}", chain: true);
@@ -180,9 +188,10 @@ internal sealed class Oracle
             if (!t.Rows.TryGetValue(ka, out var rows))
             {
                 t.Rows.Add(ka, rows = []);
-                // a row inserted on such a key is as one that came from another: a row may have been there (a MERGE that inserts first)
+                // a row inserted on such a key is as one that came from another: a row may have been there (a MERGE that inserts first). But a
+                // row alike that leaves next is the one inserted, so it is not as one that moved there
                 if (!t.Complete && !db.Spent.Contains((t, ka))) db.OntoUnknown.Add((t, ka));
-                if (!t.Complete && (e.Op == 'c' || leaves) && !db.Spent.Contains((t, ka))) db.MovedOnto.Add((t, ka));
+                if (!t.Complete && e.Op == 'u' && leaves && !db.Spent.Contains((t, ka))) db.MovedOnto.Add((t, ka));
             }
             else if (t.Maybe.Contains(ka) && (e.Op == 'c' || leaves))
             {

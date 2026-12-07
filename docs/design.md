@@ -936,16 +936,27 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
 * About 120,000 messages/s from a local NATS server and 82 bytes per row of five columns (*measured*, a million rows).
 * It cannot tell: what happened before a table's first whole load, tables without a key, a lost update that a later one hides in columns that are
   unavailable or were retyped in between, a delete that is missing at the very end of the stream (reported as undecided until the next message). Nor,
-  before a table's first whole load has ended, whether a row stays on a key that a row moved onto (or was inserted on) while a row with the same
-  values left it in the same transaction: two rows that exchange their keys in one statement, and one row that moves there and on in two, publish
-  the same changes (*measured*, `KeyChangeTests`), and a load that runs meanwhile drops both rows (the transaction changed them). That one row is
-  kept as one that may not be there until a load reads its key, a change says which, or a load ends without either; a lost delete or insert of it in
-  between shows only if a value differs. The doubt arises once for each row that comes onto the key: a further row that leaves it, a row that comes
-  and leaves as itself, and a before image of neither row show as they did before. (Before, the row was taken for gone and the next load's row
-  reported as a missing insert: found by the property tests. A review then found that every row leaving the key raised the doubt again, and that a
-  row coming onto such a key was taken for one onto a key nothing was known about, so a loss there passed without a word; the property's oracle did
-  the same.) It may report too much: when the first message the stream still holds is in the middle of a replay, for DDL that changes a value's text
-  but not its JSON kind, for a column dropped and added again. A renamed table is another table.
+  before a table's first whole load has ended, whether a row stays on a key that a row moved onto while a row with the same values left it in the
+  same transaction: two rows that exchange their keys in one statement, and one row that moves there and on in two, publish the same changes
+  (*measured*, `KeyChangeTests`), and a load that runs meanwhile drops both rows (the transaction changed them). That one row is kept as one that may
+  not be there until a load reads its key, a change says which, or a load ends without either; a lost delete or insert of it in between shows only
+  if a value differs. The doubt arises once for each row that comes onto the key: a further row that leaves it, a row that comes and leaves as
+  itself, and a before image of neither row show as they did before. (Before, the row was taken for gone and the next load's row reported as a
+  missing insert: found by the property tests. A review then found that every row leaving the key raised the doubt again, and that a row coming
+  onto such a key was taken for one onto a key nothing was known about, so a loss there passed without a word; the property's oracle did the same.)
+  A row inserted onto a key nothing was known about may have a row there unseen whose own change follows in the transaction (a `MERGE` on a heap
+  logs that insert first: 138aaa9), but a row alike that leaves is the one inserted, not one that may not be there: a `MERGE` that deletes a row
+  alike the one it inserts on its key would be reported as a missing insert at the next load (a false difference, chosen over the loss that
+  keeping the row hid; not measured). And once the stream has said who was on such a key in a transaction (the row unseen left, the row that came
+  left as itself, or the row the stream had there left), nothing unseen is supposed there again in it; that costs an entry per key a row left
+  until the transaction ends, only while the state is not complete. (Both were found with the merge of 138aaa9 into the corrections above, the
+  second for a move too: a before image of no row that can be there passed, or showed only at the next load as another kind, and a lost insert on
+  a key that can hold no row passed without a word; `StreamVerifierTests`.) Still not told: a key the stream emptied in an earlier transaction is
+  taken for one nothing is known about, so a change lost on it before a row is inserted or moved there can pass (an insert there was a
+  `BeforeImage` before 138aaa9; `A_change_lost_on_a_key_emptied_in_an_earlier_transaction_is_not_told_before_a_first_load_ends`). Telling it
+  would take remembering every emptied key until a load ends, without bound on a table that gets no load. It may report too much: when the first
+  message the stream still holds is in the middle of a replay, for DDL that changes a value's text but not its JSON kind, for a column dropped and
+  added again. A renamed table is another table.
 * **Measured** (open until now: the verifier and its tests took an update that moves a row to another key, a `u` with two keys, for something the
   stream carries, while [nats.md](nats.md#operations) said a key change arrives as a delete and an insert, measured for a clustered key only): a
   change of a primary key that is not the clustered index is a `u` with two keys. SQL Server logs it as one `LOP_MODIFY_ROW` of the whole row in

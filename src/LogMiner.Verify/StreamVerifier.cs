@@ -193,7 +193,7 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
             if (displaced is { Known: true } && Differing(t, displaced.Shape, displaced.Cells, before, count: false) == 0)
             {
                 // a row another one took the key of earlier in this transaction (1 -> 2 while 2 -> 3): it is this one that leaves now
-                t.Displaced!.GetAlternateLookup<ReadOnlySpan<byte>>().Remove(kb);
+                Spend(t, kb, sequence);
                 wasDisplaced = true;
             }
             else if ((address = t.Rows.Find(kb, hb)) >= 0 && !(Differing(t, t.Rows.Shape(address), t.Rows.Cells(address), before, count: false) > 0 && MayHaveLeft(t, displaced, before)))
@@ -202,21 +202,25 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
                 // values: two rows that exchange their keys in one statement and one row that moves there and on in two publish the same changes.
                 // Whether a row stays here cannot be told, and a load that runs meanwhile does not tell (it drops the rows the transaction
                 // touched): the row stays, as one that may not be there, until something about its key says. Once: at most one row may have been
-                // there besides the one that came, so a row that leaves after that one is the one that stayed
+                // there besides the one that came, so a row that leaves after that one is the one that stayed. Not for a row that was inserted
+                // there (Displaced.Inserted): one alike that leaves is that row
                 var leaves = op == (byte)'d' || moved;
-                var mayStay = leaves && MayHaveLeft(t, displaced, before);
+                var mayStay = leaves && MayHaveLeft(t, displaced, before) && displaced is not { Was: Waiting.Unseen, Inserted: true };
                 if (Differing(t, t.Rows.Shape(address), t.Rows.Cells(address), before, count: true) > 0)
                     Report(t, DifferenceKind.BeforeImage, kb, t.Rows.Shape(address), t.Rows.Cells(address), before, doc, in e, sequence, "the before image is not the row the stream had: a change to this row is missing");
                 if (mayStay)
                 {
                     t.Rows.SetStamp(address, (t.Rows.Stamp(address) & ~TableState.Read) | TableState.Maybe);
-                    t.Displaced!.GetAlternateLookup<ReadOnlySpan<byte>>()[kb] = Displaced.Spent(sequence);
+                    Spend(t, kb, sequence);
                 }
                 else if (leaves)
                 {
                     t.Rows.Remove(kb, hb);
-                    // the row that came leaves as itself, so the one that may not be there was not: it would have had to leave when this one came
-                    if (displaced is { Was: Waiting.Maybe }) t.Displaced!.GetAlternateLookup<ReadOnlySpan<byte>>().Remove(kb);
+                    // The key is empty, and nothing unseen may be there until the transaction ends: the row the stream had left (while the state is
+                    // not complete: an entry per such key until then), the row inserted left as itself, or the row that came left as itself, so the
+                    // one that may not be there was not (it would have had to leave when this one came). A row the stream had that the one that came
+                    // displaced still has to leave
+                    if (displaced is null ? !t.Complete : displaced.MayBeThere) Spend(t, kb, sequence);
                 }
             }
             else if (displaced is { Known: true } or { MayBeThere: true })
@@ -228,7 +232,7 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
                     Differing(t, displaced.Shape, displaced.Cells, before, count: true);
                     Report(t, DifferenceKind.BeforeImage, kb, displaced.Shape, displaced.Cells, before, doc, in e, sequence, "the before image is not the row the stream had: a change to this row is missing");
                 }
-                t.Displaced!.GetAlternateLookup<ReadOnlySpan<byte>>().Remove(kb);
+                Spend(t, kb, sequence);
                 wasDisplaced = true;
             }
             else if (t.Complete)
@@ -247,8 +251,9 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
             else if (!t.Complete)
             {
                 // a row moves onto, or is inserted on, a key the stream said nothing about yet: there may be a row, whose own change follows in
-                // this transaction (a MERGE on a heap logs the insert of a row before the delete of the row that had its key: KeyChangeTests)
-                (t.Displaced ??= new Dictionary<byte[], Displaced>(Bytes.Comparer)).TryAdd(ka.ToArray(), Displaced.Unseen(sequence));
+                // this transaction (a MERGE on a heap logs the insert of a row before the delete of the row that had its key: KeyChangeTests). Not
+                // where the stream has said who was on the key in this transaction (Waiting.Spent)
+                (t.Displaced ??= new Dictionary<byte[], Displaced>(Bytes.Comparer)).TryAdd(ka.ToArray(), Displaced.Unseen(sequence, inserted: op == (byte)'c'));
                 if (!t.Db.Pending.Contains(t)) t.Db.Pending.Add(t);
             }
         }
@@ -288,6 +293,13 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
     {
         if (!Counted(t, kind)) return;
         Publish(t, new Difference(t.Name, kind, Canon.KeyText(key, t.KeyNames()), [], position, sequence, "an insert or a key change onto a key that is there: the delete of the row that was there is missing"));
+    }
+
+    /// <summary>The stream has said who was on the key in this transaction: nothing more may be there unseen until it ends.</summary>
+    private static void Spend(TableState t, ReadOnlySpan<byte> key, ulong sequence)
+    {
+        (t.Displaced ??= new Dictionary<byte[], Displaced>(Bytes.Comparer)).GetAlternateLookup<ReadOnlySpan<byte>>()[key] = Displaced.Spent(sequence);
+        if (!t.Db.Pending.Contains(t)) t.Db.Pending.Add(t);
     }
 
     /// <summary>May the row that may have been on the key when a row came there be the one this before image is of? One the stream never said anything
@@ -726,23 +738,30 @@ internal enum Waiting : byte
 {
     /// <summary>The row the stream had: if it does not leave before the transaction ends, its delete is missing.</summary>
     Known,
-    /// <summary>A row the stream never said anything about may have been there (a state that is not complete), with any values.</summary>
+    /// <summary>A row the stream never said anything about may have been there (a state that is not complete), with any values
+    /// (<see cref="Displaced.Inserted"/>: how the row that came did).</summary>
     Unseen,
     /// <summary>A row that may not be there (<see cref="TableState.Maybe"/>), with these values.</summary>
     Maybe,
-    /// <summary>A row that may have been there was told for already (a row with its values left, and the one that stays may not be there): no other
-    /// may be there until the transaction ends.</summary>
+    /// <summary>The stream has said who was on the key in this transaction: a row that may have been there left (or was kept as one that may not be
+    /// there) or was not there, the row that came left as itself, or the row the stream had left. No other may be there unseen until the
+    /// transaction ends.</summary>
     Spent,
 }
 
 /// <summary>A row that was on a key when another arrived there, until its transaction ends.</summary>
 internal sealed record Displaced(Waiting Was, int Shape, byte[] Cells, string Position, ulong Sequence)
 {
-    public static Displaced Unseen(ulong sequence) => new(Waiting.Unseen, -1, [], "", sequence);
+    public static Displaced Unseen(ulong sequence, bool inserted) => new(Waiting.Unseen, -1, [], "", sequence) { Inserted = inserted };
     public static Displaced Spent(ulong sequence) => new(Waiting.Spent, -1, [], "", sequence);
     public bool Known => Was == Waiting.Known;
     /// <summary>A row that may have been on the key, and may leave yet: if it does not, nothing was deleted.</summary>
     public bool MayBeThere => Was is Waiting.Unseen or Waiting.Maybe;
+    /// <summary>Of an <see cref="Waiting.Unseen"/> one: the row that came was inserted, not moved there. A row alike that leaves is taken for it (an
+    /// insert and a delete of a row in one transaction are common), not kept as one that may not be there, which let a lost insert on a key that
+    /// can hold no row pass. The cost: a MERGE that deletes a row alike the one it inserts on its key, the insert logged first, is reported as a
+    /// missing insert at the next load.</summary>
+    public bool Inserted { get; init; }
 }
 
 internal sealed class Load

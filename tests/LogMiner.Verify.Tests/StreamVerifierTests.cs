@@ -731,6 +731,132 @@ public class StreamVerifierTests
         Assert.True((verifier.Differences > 0) == seen, verifier.Report().ToText());
     }
 
+    /// <summary>
+    /// Plays a story on a table whose first load runs meanwhile, to the oracle of <see cref="StreamVerifierProperties.Nothing_is_missed"/> and to the
+    /// verifier alike. Transactions are parted by " / ", their changes by spaces: "c2x" inserts row 2 with v "x", "d2x" deletes it (its before image),
+    /// "u5x>2x" changes row 5 "x" into row 2 "x". Then that load ends having read nothing, and a second load reads <paramref name="table"/> ("2x 3y").
+    /// What each said after the first load and after the second.
+    /// </summary>
+    private static (string? SeenFirst, TableReport First, string? Seen, TableReport Last, string Text) Play(string story, string table)
+    {
+        var db = new SimDb { Server = "srv", Name = "db" };
+        var t = new SimTable { Db = db, Schema = "dbo", Name = "t", Cols = [new SimCol("id", ColType.Int), new SimCol("v", ColType.Text)], KeyCols = ["id"], KeyKind = 0 };
+        db.Tables.Add(t);
+        var (oracle, verifier, block, n) = (new Oracle(), new StreamVerifier(), 0x10, 0);
+        void Add(Ev e)
+        {
+            e.Id = e.IsChange ? $"{e.CommitLsn}:{e.Seq}" : $"m{n}";
+            oracle.Add(e);
+            verifier.Add(e.Subject, e.Payload, e.Id, (ulong)++n);
+        }
+        static List<(string, string)> Key(char id) => [("id", new string(id, 1))];
+        static List<(string, string)> Image(char id, char v) => [("id", new string(id, 1)), ("v", $"\"{v}\"")];
+        void Marker(string load, string phase, long rows = -1) => Add(new Ev { Table = t, Incarnation = "i1", Op = 'l', Snapshot = load, Phase = phase, Rows = rows });
+        Marker("L1", "begin");
+        foreach (var transaction in story.Split(" / "))
+        {
+            var lsn = $"0000002A:{++block:X8}:0001";
+            var seq = 0;
+            foreach (var c in transaction.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var e = new Ev { Table = t, Incarnation = "i1", Op = c[0], Lsn = lsn, CommitLsn = lsn, Seq = seq++ };
+                if (c[0] == 'c') (e.Key, e.After) = (Key(c[1]), Image(c[1], c[2]));
+                else if (c[0] == 'd') (e.Key, e.Before) = (Key(c[1]), Image(c[1], c[2]));
+                else (e.Key, e.Before, e.After) = (Key(c[4]), Image(c[1], c[2]), Image(c[4], c[5]));
+                Add(e);
+            }
+        }
+        Marker("L1", "end", rows: 0);
+        var (seenFirst, first, firstText) = (oracle.Seen, verifier.Report().Tables.Single(), verifier.Report().ToText());
+        var read = table.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        Marker("L2", "begin");
+        foreach (var r in read) Add(new Ev { Table = t, Incarnation = "i1", Op = 'r', Key = Key(r[0]), After = Image(r[0], r[1]), Snapshot = "L2" });
+        Marker("L2", "end", rows: read.Length);
+        return (seenFirst, first, oracle.Seen, verifier.Report().Tables.Single(),
+            $"the oracle sees: {seenFirst ?? "nothing"}, after the second load: {oracle.Seen ?? "nothing"}\nafter the first load:\n{firstText}\nafter the second:\n{verifier.Report().ToText()}");
+    }
+
+    /// <summary>
+    /// A row came onto a key nothing was known about: inserted (a MERGE on a heap logs that insert before the delete of the row that had the key,
+    /// 138aaa9) or moved there (9baae53). Once the stream has said who was on that key, nothing unseen is supposed there again in the transaction: the
+    /// row unseen left, the row that came left as itself, or the row the stream had there left first. And a row inserted there that leaves with its
+    /// own values is the one inserted, not one that may not be there. Found with the merge of 138aaa9 into the corrections of 7a72fab: for an insert
+    /// the doubt came back on such a key, so a before image of no row that can be there passed (or showed only at the next load, as another kind),
+    /// and a row was kept as one that may not be there on a key that can hold none, so a lost insert of it passed without a word. The stories with
+    /// "u" were so on next too. The property's oracle did the same. Each story: its first difference, at once ("now") or at the next load ("load"), or
+    /// none ("no"), from the verifier and from the oracle.
+    /// </summary>
+    [Theory]
+    [InlineData("c2x d2x", "2x", "load")]                                   // inserted and deleted again: no row; its insert, lost later, shows
+    [InlineData("c2x u2x>3x", "2x 3x", "load")]                             // inserted and moved on: the same
+    [InlineData("c2x d2x d2x", "2x", "load")]                               // and a row alike left after it: none is there either
+    [InlineData("c2m d2q d2m c2x d2x", "2x", "load")]                       // the row unseen left, then the one inserted: nothing unseen is there now
+    [InlineData("c2m d2q d2m c2n d2r", "", "now")]
+    [InlineData("c2x d2x c2y d2y c2z d2w", "", "now")]
+    [InlineData("c2x / d2x c2x d2x", "2x", "load")]                         // the row the stream had left first
+    [InlineData("c2x / d2x c2a d2b", "", "now")]
+    [InlineData("c2x / d2x / c2x d2x", "2x", "load")]                       // or in a transaction before
+    [InlineData("c2b / c1a / u1a>2a u2a>3a d2b c2n d2q", "", "now")]        // the row the stream had left after the one that came
+    [InlineData("c2m d2q u2m>2n d2r", "", "now")]                           // the row unseen left, the one inserted was updated
+    [InlineData("c5m / c6x / u5m>2m d2q d2m u6x>2x d2x", "2x", "load")]     // the same where the rows moved there
+    [InlineData("c5m / c6n / u5m>2m d2q d2m u6n>2n d2r", "", "now")]
+    [InlineData("c2x / c5x / d2x u5x>2x d2x", "2x", "load")]
+    [InlineData("c5x / c6y / c7z / u5x>2x d2x u6y>2y d2y u7z>2z d2w", "", "now")] // one moved there may not be; the next leaves as itself
+    [InlineData("c2m d2b", "2m", "no")]                                     // a MERGE inserts onto the key of a row unseen that it deletes (138aaa9)
+    [InlineData("c2m u2b>3b", "2m 3b", "no")]                               // or moves on
+    [InlineData("c3c u3c>6c", "6c", "no")]                                  // an insert whose key changes, on a heap (KeyChangeTests)
+    [InlineData("c3c d3c c6c", "6c", "no")]                                 // the same on a clustered key
+    [InlineData("c2x u2x>2y", "2y", "no")]                                  // inserted and updated
+    [InlineData("u1x>2x u2x>1x", "1x 2x", "no")]                            // alike rows exchanged keys
+    [InlineData("u1x>2x u2x>1x", "1x", "no")]                               // or one changed and changed back: the same messages (9baae53)
+    public void Once_the_stream_has_said_who_was_on_a_key_nothing_unseen_is_supposed_there_again(string story, string table, string shows)
+    {
+        var (seenFirst, first, seen, last, text) = Play(story, table);
+        switch (shows)
+        {
+            case "now":
+                Assert.True(first.Differences == 1 && first.ByKind[DifferenceKind.BeforeImage] == 1 && seenFirst is not null, text);
+                break;
+            case "load":
+                Assert.True(first.Differences == 0 && last.Differences == 1 && last.ByKind[DifferenceKind.LoadRowNotInStream] == 1 && seenFirst is null && seen is not null, text);
+                break;
+            default:
+                Assert.True(last.Differences == 0 && last.Verdict == Verdict.Verified && seen is null, text);
+                break;
+        }
+    }
+
+    /// <summary>
+    /// The cost of taking a row inserted onto a key nothing was known about, that leaves with its own values, for the one inserted
+    /// (<see cref="Once_the_stream_has_said_who_was_on_a_key_nothing_unseen_is_supposed_there_again"/>): a MERGE on a heap that inserts row 2 and deletes
+    /// a row 2 alike that the stream never showed, the insert logged first, publishes c 2x, d 2x, the same as a row inserted and deleted again. The row
+    /// it inserted stays, and the next load's row 2 is reported as a missing insert: a false difference, chosen over keeping the row as one that may
+    /// not be there, which let a lost insert on a key that can hold no row pass without a word. Not measured: KeyChangeTests has the MERGE with rows
+    /// that differ, none that deletes a row alike the one it inserts.
+    /// </summary>
+    [Fact]
+    public void A_MERGE_that_inserts_a_row_alike_one_unseen_it_deletes_is_reported_as_a_missing_insert()
+    {
+        var (_, first, _, last, text) = Play("c2x d2x", "2x");
+        Assert.True(first.Differences == 0 && last.Differences == 1 && last.ByKind[DifferenceKind.LoadRowNotInStream] == 1, text);
+    }
+
+    /// <summary>
+    /// What the verifier still cannot tell before a table's first load ends: a key the stream emptied in an earlier transaction is taken for one
+    /// nothing is known about, so a row inserted (138aaa9) or moved (9baae53) onto it may have a row unseen there. A change lost between the two
+    /// transactions then passes: the delete of the row it brought is taken for the row unseen leaving, or a row alike that came and left is kept as
+    /// one that may not be there and the next load's row settles it. On next before the merge the first was a BeforeImage, as an insert there had
+    /// no row unseen. Telling them would take remembering every key emptied until a load ends: without bound on a table that gets no load.
+    /// </summary>
+    [Theory]
+    [InlineData("c2x / d2x / c2a d2b", "2a")]          // the insert of 2b in between is lost
+    [InlineData("c2x / c5x / d2x / u5x>2x d2x", "2x")] // an insert of 2x after it is lost
+    public void A_change_lost_on_a_key_emptied_in_an_earlier_transaction_is_not_told_before_a_first_load_ends(string story, string table)
+    {
+        var (_, first, seen, last, text) = Play(story, table);
+        Assert.True(first.Differences == 0 && last.Differences == 0 && seen is null, text);
+    }
+
     [Fact]
     public void A_key_too_long_to_keep_still_tells_its_rows_apart()
     {
