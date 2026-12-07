@@ -704,7 +704,8 @@ online (recovering, restoring, offline, read-only) and may have CDC enabled. The
   the reason in a sentence and a pointer here; once per database and process;
 * `IsClustered` = 1: a warning, once per process (below);
 * `IsHadrEnabled` = 1 with nothing of logminer's in a group: an information line, once per process;
-* `logminer_databases_in_availability_group` counts the captured databases in a group at the last check ([monitoring.md](monitoring.md)). No alert rule.
+* `logminer_databases_in_availability_group` counts those databases, and the state database, in a group at the run's last check
+  ([monitoring.md](monitoring.md)). No alert rule.
 
 The check has a timeout of its own over the whole of it (10 s, connection included) and ends then even if the client library does not; the run neither
 waits for it nor can be ended by it. A check that fails is a warning, `could not check for availability groups: ...`, once until a check answers again; it
