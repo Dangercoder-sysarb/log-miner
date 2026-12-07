@@ -870,6 +870,12 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
   the first login after a start it was the old one); `streams` replaced by an older change sent again (`PostgresSinkTests`), the memory sink answering
   with the last change it stored (`ReconciliationTests`). The survivor (the start time checked on new connections only, not by
   every read) lives because in that test the client did not open the dropped connection again by itself: the check on every read is for when it does.
+* **The merge of the reconciliation into the reviewed sinks and the metrics (6 of 6 caught):** the spool answering only with `AckOn=Spooled` (after a
+  switch to `Delivered`), a gap of the reconciliation not counted, the engine not passing its totals to the reconciliation (caught once the test
+  compared the counter with the gaps exactly: before, gaps recorded while the database was read from where its log begins made up the count), the gap
+  of a destination that cannot tell how much it lost not counted, a heartbeat taken for a change by the JetStream look-back, a Postgres schema of four
+  tables taken as complete (no `streams`). The gap of a database found restored, counted by the metrics review, is still caught after the merge
+  rewrote the take-over.
 * Five of these survived the first run and were only caught after the tests were strengthened (a model that tolerated self-healing faults, no
   `DROP COLUMN` inside a transaction, no real mid-page split, no second capture instance created while down).
 
