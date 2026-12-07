@@ -56,6 +56,9 @@ Implement `ISink` (in `LogMiner.Core/Sinks`) and an `ISinkProvider`. What the pi
   destination acknowledged of a stream; it is saved with the stream's position. At every start the source shows the destination its receipts
   (`VerifyAsync`): one it no longer has means it lost what it acknowledged, and the stream goes back to its safe position, which SQL Server still
   holds (further, when the destination's newest change says that it lost more: below), and publishes it again; another destination is a recorded gap.
+  A destination that removes messages by itself, and so cannot tell one it removed from one it lost, answers `NotChecked`: the stream goes on from its
+  position and is reported `NOT COMPARED`; `UnsupportedRetention` then says so in a sentence, which the source logs at every start and in every health
+  line (`JetStreamSink`: a stream with interest or work-queue retention or a limit per subject).
   Before the source lets go of its log for good, it asks `AuditAsync` whether the destination still holds what it acknowledged; while it does not, the
   log of those streams is not released (`THE LOG OF <n> DATABASE(S) IS NOT RELEASED`). A sink without them is trusted. `JetStreamSink` has all three
   (stream, its creation time, sequence and message id).
