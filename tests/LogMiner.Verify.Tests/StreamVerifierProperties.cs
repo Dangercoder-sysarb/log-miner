@@ -158,6 +158,9 @@ public class StreamVerifierProperties
     /// <item>in a table without a complete load, a change of a row whose key another row moved onto earlier in the same transaction: the
     /// row that was there may be one the stream never showed;</item>
     /// <item>changes of a row the stream had said nothing about yet in a table without a complete load: "only once the key's state is known";</item>
+    /// <item>in a table without a complete load, a row moves onto a key nothing was known about and a row alike leaves it in the same transaction
+    /// (two rows that exchange their keys, or one that moves there and on): whether a row stays there is not known until a load reads the key,
+    /// a change names it or a load ends without either, so a lost delete or insert of that one row in between shows only if a value differs;</item>
     /// <item>a value altered into the value the table has, or in an image nothing is compared with (a row of a load for a key that is new);</item>
     /// <item>a value altered to another JSON kind: that is a retyped column by the rules, so the damage never does that;</item>
     /// <item>markers: a lost begin or end loses a comparison, not an event; rows of a load exchanged with rows of other keys;</item>
