@@ -38,7 +38,7 @@ logminer creates the stream when it is missing (`ManageStream`, default `true`),
 A stream you manage yourself (`ManageStream=false`) must keep messages the same way: retention `limits`, and no limit per subject. A stream that removes
 messages by itself (interest or work-queue retention: what its consumers acknowledged; `max_msgs_per_subject`: the older messages of a subject) is not
 supported. logminer says so at every start and in every health line, as an error (`the stream ... removes messages by itself (...), which logminer does
-not support: ...`), and in the sink's health; it reads how the stream keeps messages at every connect, audit and check of receipts, so an edit of the
+not support: ...`); it reads how the stream keeps messages at every connect, audit and check of receipts, so an edit of the
 stream is noticed. It cannot keep its promises on such a stream:
 
 - What the stream removes of what logminer acknowledged cannot be told from what it lost. At a start, a database whose receipt's message is not there any
