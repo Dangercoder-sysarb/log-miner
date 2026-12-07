@@ -903,7 +903,12 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
   5,507 messages, all three tables verified; **600 of 600** events taken away one at a time are noticed.
 * About 120,000 messages/s from a local NATS server and 82 bytes per row of five columns (*measured*, a million rows).
 * It cannot tell: what happened before a table's first whole load, tables without a key, a lost update that a later one hides in columns that are
-  unavailable or were retyped in between, a delete that is missing at the very end of the stream (reported as undecided until the next message). It may
+  unavailable or were retyped in between, a delete that is missing at the very end of the stream (reported as undecided until the next message). Nor,
+  before a table's first whole load has ended, whether a row stays on a key that a row moved onto while a row with the same values left it in the same
+  transaction: two rows that exchange their keys in one statement, and one row that moves there and on in two, publish the same changes, and a load
+  that runs meanwhile drops both rows (the transaction changed them). That one row is kept as one that may not be there until a load reads its key, a
+  change names it, or a load ends without either; a lost delete or insert of it in between shows only if a value differs. (Before, the row was taken
+  for gone and the next load's row reported as a missing insert: found by the property tests.) It may
   report too much: when the first message the stream still holds is in the middle of a replay, for DDL that changes a value's text but not its JSON
   kind, for a column dropped and added again. A renamed table is another table.
 
