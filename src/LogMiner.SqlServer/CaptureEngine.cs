@@ -747,7 +747,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
         // how far back a destination went that lost what it acknowledged: its receipt says that it did, its newest change of the stream how far
         var lostReceipts = states.Where(s => s.Value == ReceiptState.Lost).Select(s => s.Key).ToList();
         var held = lostReceipts.Count == 0 ? new Dictionary<string, StreamHolding>()
-            : await sink.NewestChangesAsync(lostReceipts.ToDictionary(name => name, name => encoder.QueryOf(name, positions[name].Incarnation, positions[name].Receipt), StringComparer.Ordinal), ct);
+            : await sink.NewestChangesAsync(lostReceipts.ToDictionary(name => name, name => encoder.QueryOf(name, positions[name].Incarnation, positions[name].Receipt, positions[name].LastCommitLsn), StringComparer.Ordinal), ct);
         var loadsSince = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
         foreach (var (name, state) in states.Where(s => s.Value is ReceiptState.Lost or ReceiptState.OtherDestination))
         {
@@ -919,7 +919,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
         // before anything is sent: did a database go back without a new incarnation (a whole-server restore)? Then it goes on as a new generation of its
         // stream, saved before anything is published under it. One whose log cannot be asked is not started now: it may have gone back
         var (went, notChecked, notCompared) = await Reconciliation.ReconcileAsync(positions, refs.Where(r => positions.ContainsKey(r.Key)).ToDictionary(r => r.Key, r => r.Value, StringComparer.Ordinal),
-            sink, cp => encoder.QueryOf(cp.Database, cp.Incarnation, cp.Receipt), new EngineLogHistory(options.ConnectionString), checkpoints, options.Gaps, options.Settings.OnGap, ct, options.Workers, Totals);
+            sink, cp => encoder.QueryOf(cp.Database, cp.Incarnation, cp.Receipt, cp.LastCommitLsn), new EngineLogHistory(options.ConnectionString), checkpoints, options.Gaps, options.Settings.OnGap, ct, options.Workers, Totals);
         var wentBack = new HashSet<string>(StringComparer.Ordinal);
         foreach (var (name, why) in went)
         {

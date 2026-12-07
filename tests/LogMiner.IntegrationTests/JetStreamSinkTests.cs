@@ -1097,7 +1097,7 @@ public sealed class JetStreamSinkTests(ITestOutputHelper output) : IDisposable
         await sink.StartAsync(CancellationToken.None);
         Assert.Null(sink.HeartbeatRetention); // it rolls them up
         var encoder = new EventEncoder(new EncoderOptions { ServerName = "s" });
-        var query = encoder.QueryOf("a", "inc1", null);
+        var query = encoder.QueryOf("a", "inc1", null, default);
         SinkMessage Changed(string id, string op) => new()
         {
             Database = "a", Stream = query.Stream, Position = StreamPosition.FromBytes(Encoding.UTF8.GetBytes(id)), Destination = "cdc.s.a.dbo.t1", Key = "a",
@@ -1124,27 +1124,75 @@ public sealed class JetStreamSinkTests(ITestOutputHelper output) : IDisposable
         Assert.Equal("cdc.s.a._heartbeat", last.Message?.Subject);
     }
 
+    /// <summary>A change as the encoder makes it, with the id and the commit position of a real one (the stream keeps the position in the id only).</summary>
+    private static SinkMessage Committed(string db, uint block, string identity = "1")
+    {
+        var commit = new Lsn(0x2F, block, 3);
+        return new()
+        {
+            Database = db, Stream = $"{db}#{identity}", Position = SqlServerPosition.Of(commit, 0), Destination = $"cdc.s.{EventEncoder.Token(db)}.dbo.t1", Key = db,
+            MessageId = $"{db}:{identity}:{commit}:0", Payload = Encoding.UTF8.GetBytes(commit.ToString()),
+            Headers = [new("lm-db", EventEncoder.HeaderValue(db)), new("lm-table", "dbo.t1"), new("lm-op", "c"), new("lm-commit-lsn", commit.ToString())],
+        };
+    }
+
     /// <summary>
-    /// A change sent again (its acknowledgement was lost): inside the stream's duplicate window JetStream drops it, and the stream's newest change is the
-    /// newest it holds; after the window it is stored again, after the newer ones, and the stream's newest change of the identity is that older one, until
-    /// the source has sent the newer ones again. What a whole-server restore is compared with then (design.md, "Not covered"); the model's destination
-    /// answers with the newest change it holds. *Measured* (nats-server 2.15.3, a window of 2 s).
+    /// A change sent again (its acknowledgement was lost): inside the stream's duplicate window JetStream drops it; after the window it stores it again,
+    /// after newer ones (*measured*, nats-server 2.15.3, a window of 2 s). Changes A and B, a position saved before A (what a backup taken between A and B
+    /// holds), A sent again after the window and B inside it: the stream ends A, B, A. Read back from its last message the newest change is B, with the
+    /// receipt saved with the position as the bound, with the position alone (a receipt of another stream says nothing), and with neither; B's receipt is
+    /// the stream's. Before, the answer was the last change, A, and a whole-server restore to a backup between A and B was compared with A and went
+    /// unnoticed (design.md, "Not covered", which this test measured then). Inside the window the answer was B before, too.
+    /// <para>And why the receipt is the bound when the stream stands by it: a database whose position was saved at its change 0x1A0 (the receipt that
+    /// change's), 0x1B0 and 0x1C0 stored after it, then 0x1A0 sent again after the window (the stream went back below the position: a destination that lost
+    /// what came after them is sent again from its safe position) and stored after them. Read back to the receipt the newest change is 0x1C0; the position
+    /// alone ends the read at the 0x1A0 sent again, and so does a receipt whose sequence holds another message.</para>
     /// </summary>
     [Fact]
-    public async Task A_change_sent_again_after_the_duplicate_window_is_the_newest_message_of_the_stream()
+    public async Task A_change_sent_again_after_the_duplicate_window_does_not_hide_a_newer_one()
     {
         if (Exe is null) return;
         await StartServerAsync();
         await using var sink = Sink(duplicateWindow: 2);
         await sink.StartAsync(CancellationToken.None);
-        foreach (var id in new[] { "c1", "c2", "c3" }) await SendAsync(sink, Change(id, "a", "t1"));
-        async Task<string?> NewestAsync() => (await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["a"] = Ask("a") }, CancellationToken.None))["a"].Newest?.MessageId;
-        await SendAsync(sink, Change("c1", "a", "t1"));
-        var inside = await NewestAsync();
+        await SendAsync(sink, Committed("a", 0x100));
+        var saved = sink.ReceiptOf("a")!;
+        var at = SqlServerPosition.Of(new Lsn(0x2F, 0x100, 3), int.MaxValue); // as EventEncoder.QueryOf asks with that position
+        await SendAsync(sink, Committed("b", 0x180));
+        await SendAsync(sink, Committed("b", 0x1A0));
+        var savedB = sink.ReceiptOf("b")!;
+        async Task<StreamHolding> AskAsync(string db, string? receipt, StreamPosition? storedAt) =>
+            (await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { [db] = Ask(db, receipt: receipt) with { StoredAt = storedAt } }, CancellationToken.None))[db];
+        var (a, b) = (Committed("a", 0x200), Committed("a", 0x210));
+        await SendAsync(sink, a);
         await Task.Delay(TimeSpan.FromSeconds(3));
-        await SendAsync(sink, Change("c1", "a", "t1"));
-        var after = await NewestAsync();
-        Assert.Equal(("a:1:c3", "a:1:c1"), (inside, after));
+        await SendAsync(sink, b);
+        await SendAsync(sink, a); // after the window: stored again
+        await SendAsync(sink, b); // inside it: dropped
+        await SendAsync(sink, Committed("b", 0x1B0));
+        await SendAsync(sink, Committed("b", 0x1C0));
+        await SendAsync(sink, Committed("b", 0x1A0)); // after the window: stored again
+        await using var nats = new NatsConnection(new NatsOpts { Url = Url });
+        var stream = await new NatsJSContext(nats).GetStreamAsync("T");
+        Assert.Equal(9UL, stream.Info.State.LastSeq); // B sent again was dropped
+        async Task<string> LastAsync(string db) => (await stream.GetAsync(new StreamMsgGetRequest { LastBySubj = $"cdc.s.{db}.>" })).Message?.Hdrs is { } hdrs
+            ? Encoding.UTF8.GetString(Convert.FromBase64String(hdrs)) : "";
+        Assert.True((await LastAsync("a")).Contains($"Nats-Msg-Id: {a.MessageId}\r\n", StringComparison.Ordinal), "the premise: the stream's last message of a is A");
+        Assert.True((await LastAsync("b")).Contains($"Nats-Msg-Id: {Committed("b", 0x1A0).MessageId}\r\n", StringComparison.Ordinal), "the premise: b's last message is 0x1A0");
+        foreach (var (receipt, storedAt) in new (string? Receipt, StreamPosition? StoredAt)[] { (saved, at), ("js|T|1|1|other", at), (null, at), (null, null) })
+        {
+            var held = await AskAsync("a", receipt, storedAt);
+            Assert.True(held is { Newest.MessageId: var id, Later: null, Failure: null } && id == b.MessageId, $"{receipt} {storedAt}: {held}");
+            Assert.Equal(b.Position, held.Newest!.Position);
+            Assert.Equal(ReceiptState.Present, (await sink.VerifyAsync(new Dictionary<string, string> { ["a"] = held.Newest.Receipt! }, CancellationToken.None))["a"]);
+            Assert.EndsWith($"|{b.MessageId}", held.Newest.Receipt!, StringComparison.Ordinal);
+        }
+        var atB = SqlServerPosition.Of(new Lsn(0x2F, 0x1A0, 3), int.MaxValue);
+        Assert.Equal(Committed("b", 0x1C0).MessageId, (await AskAsync("b", savedB, atB)).Newest?.MessageId);
+        Assert.Equal(Committed("b", 0x1A0).MessageId, (await AskAsync("b", null, atB)).Newest?.MessageId); // what the position alone says
+        // a receipt whose sequence holds another message (a stream that went back and was written again) bounds nothing: the position does
+        var p = savedB.Split('|');
+        Assert.Equal(Committed("b", 0x1A0).MessageId, (await AskAsync("b", string.Join('|', p[0], p[1], p[2], p[3], "b:1:another"), atB)).Newest?.MessageId);
     }
 
     /// <summary>Two databases whose names come to the same subject (<c>x.y</c> and <c>x_y</c>): a message says whose it is (lm-db), so the newest one is

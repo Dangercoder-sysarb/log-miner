@@ -60,22 +60,24 @@ Implement `ISink` (in `LogMiner.Core/Sinks`) and an `ISinkProvider`. What the pi
   log of those streams is not released (`THE LOG OF <n> DATABASE(S) IS NOT RELEASED`). A sink without them is trusted. `JetStreamSink` has all three
   (stream, its creation time, sequence and message id).
 - **What it holds of a stream** (optional: `NewestChangesAsync`). For given streams, each with a `StreamQuery` (where its changes go, as a pattern
-  with the parts that vary as `*`; the stream's identity as its changes carry it, `SinkMessage.Stream`; what the ids of its messages begin with; and
-  the receipt stored with its position), a `StreamHolding`: the newest *change* of that identity the destination holds, as it holds it (message id,
+  with the parts that vary as `*`; the stream's identity as its changes carry it, `SinkMessage.Stream`; what the ids of its messages begin with; the
+  receipt stored with its position; and the position as a bound, `StoredAt`), a `StreamHolding`: the newest *change* of that identity the destination holds, as it holds it (message id,
   headers, payload, and the position if it keeps one; never a heartbeat, never a row or marker of a load), and `Later`, a message of the same
   database but another identity that it stored after everything of this one (the source made a new identity of the database from a durable
   position; a state from before that came back). Left out: it cannot tell (the default, and the answer when it would be ambiguous). `Failure`: it
   cannot be asked now (slow, a permission missing); the source does not start the stream until it can be. **Newest** is the newest change of the
-  identity it holds (the highest position): a destination that stores messages in the order they were sent and drops one it already holds has it last
-  (JetStream only inside its duplicate window: a change sent again after that is stored again, after newer ones, and the comparison of a start sees
-  the older one, design.md); what it holds after it went back must be a prefix of what it had stored (a tail lost, nothing in the middle);
+  identity it holds (the highest position), at least among those it stored after the position was saved: a destination that stores messages in the
+  order they were sent and drops one it already holds has it last; one that stores a change sent again after newer ones (JetStream after its duplicate
+  window) reads back from its last message with `NewestChangeScan`, which says where nothing further back can have been stored after the position was
+  saved (the receipt's sequence while the destination stands by it, otherwise the first change at or below `StoredAt`); what it holds after it went back
+  must be a prefix of what it had stored (a tail lost, nothing in the middle);
   with more than one key per database (`PartitionKey` `Table` or `RowKey`) a destination with a lane per key may store a later commit before an earlier
   one, and the source records a gap when such a destination went back further than the safe position. Before anything is sent, the source compares the
   answer with its own history: a source that went back without saying so (a whole-server restore, design.md) and a destination that went back further
   than the safe position are found that way. Without it a whole-server restore is noticed only from the log (a position beyond its end, or not of it),
   each start logs every database it could not compare, and a destination that lost what it acknowledged is taken back to the safe position with a gap.
-  `JetStreamSink` reads the newest message on the database's subjects (one request), and further back past loads and other identities through a
-  consumer; `PostgresSink` keeps the newest change of each stream in `streams`, with its row.
+  `JetStreamSink` reads the newest message on the database's subjects (one request), and further back past loads, other identities and changes sent
+  again through a consumer; `PostgresSink` keeps the newest change of each stream in `streams`, with its row, replaced only by a higher position.
   A sink that wraps another (a spool, a recorder, a test double around a real sink) forwards it: the interface has a default, so the build does not
   notice one that does not, and the wrapped destination would then say nothing (`SpoolSink` forwards it and adds what an earlier run with
   `AckOn=Spooled` left on its disk). A sink that cannot answer keeps the default: `FileSink`, and `CollectingSink` of `tests/LogMiner.TestPlugins`,

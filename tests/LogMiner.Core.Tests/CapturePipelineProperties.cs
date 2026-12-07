@@ -1255,7 +1255,7 @@ public class CapturePipelineProperties
             {
                 var positions = new Dictionary<string, Checkpoint>(StringComparer.Ordinal) { ["db"] = position };
                 var (went, notChecked, _) = Sync(() => Reconciliation.ReconcileAsync(positions, new Dictionary<string, DatabaseRef>(StringComparer.Ordinal) { ["db"] = new(5, "db", "inc1") }, Sink,
-                    cp => _encoder.QueryOf(cp.Database, cp.Incarnation, cp.Receipt), _db, _store, new GapRecorder(this), GapPolicy.Resync, CancellationToken.None));
+                    cp => _encoder.QueryOf(cp.Database, cp.Incarnation, cp.Receipt, cp.LastCommitLsn), _db, _store, new GapRecorder(this), GapPolicy.Resync, CancellationToken.None));
                 Assert.True(went.Count == 0 && notChecked.Count == 0, $"a restart was taken for a server that went back: {string.Join("; ", went.Select(w => w.Why))}{string.Join("; ", notChecked.Select(n => n.Error.ToString()))}");
                 Cover("compared-on-restart");
             }
@@ -1263,7 +1263,7 @@ public class CapturePipelineProperties
             if (position?.Receipt is { } receipt && Sync(() => _remote.VerifyAsync(new Dictionary<string, string> { ["db"] = receipt }, CancellationToken.None).AsTask())["db"] == ReceiptState.Lost)
             {
                 // how far back the destination went: its newest change of the stream
-                var held = Sync(() => _remote.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["db"] = _encoder.QueryOf("db", position.Incarnation, position.Receipt) }, CancellationToken.None).AsTask());
+                var held = Sync(() => _remote.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["db"] = _encoder.QueryOf("db", position.Incarnation, position.Receipt, position.LastCommitLsn) }, CancellationToken.None).AsTask());
                 var decision = Reconciliation.AfterLoss(position, held.TryGetValue("db", out var holding), holding);
                 if (decision is { Gap: { } extent, Position: not null })
                 {
@@ -2327,7 +2327,7 @@ public class CapturePipelineProperties
             if (_store.Current is { } p) positions["db"] = p;
             var databases = new Dictionary<string, DatabaseRef>(StringComparer.Ordinal) { ["db"] = new DatabaseRef(5, "db", "inc1") };
             var gaps = _gaps.Count;
-            var (went, notChecked, _) = Sync(() => Reconciliation.ReconcileAsync(positions, databases, _remote, cp => _encoder.QueryOf(cp.Database, cp.Incarnation, cp.Receipt), _db, _store, new Recorder(this), GapPolicy.Resync, CancellationToken.None));
+            var (went, notChecked, _) = Sync(() => Reconciliation.ReconcileAsync(positions, databases, _remote, cp => _encoder.QueryOf(cp.Database, cp.Incarnation, cp.Receipt, cp.LastCommitLsn), _db, _store, new Recorder(this), GapPolicy.Resync, CancellationToken.None));
             Assert.Empty(notChecked);
             if (went.Count == 0 && _gaps.Count == gaps) Cover("restart-noticed-nothing");
             foreach (var (_, why) in went)

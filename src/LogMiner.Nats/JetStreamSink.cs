@@ -236,10 +236,11 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
     /// database's subjects, in one request ($JS.API.STREAM.MSG.GET with <c>last_by_subj</c> and the wildcard filter; measured on nats-server 2.15.3: the highest
     /// sequence of all subjects that match, a heartbeat's subject does not). Its <c>Nats-Msg-Id</c> says its identity (<see cref="StreamQuery.IdPrefix"/>).
     /// <list type="bullet">
-    /// <item>A change of this identity: that is the newest.</item>
+    /// <item>A change, or a row or a marker of a load, of this identity: the newest change is the highest that was stored after the position was saved
+    /// (a change sent again after the duplicate window is stored again, after newer ones), read back as far as that can be (<see cref="NewestChangeScan"/>):
+    /// mostly one request, or a window.</item>
     /// <item>A message of another identity: it came after everything of this one there is (<see cref="StreamHolding.Later"/>), if there is any. The receipt
     /// names a message of this one: when that is still there, it says so in one more request; otherwise further back.</item>
-    /// <item>A row or a marker of a load of this identity: the newest change is before it, further back.</item>
     /// </list>
     /// Further back is read in windows that grow, through an ephemeral consumer of the filter that delivers headers only (a request per message would take
     /// minutes after a load of every database) and is deleted after each window, up to <see cref="LookBackLimit"/> messages of the database. That needs
@@ -283,21 +284,20 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
         var (headers, kind) = Read(top, db);
         if (kind == Kind.Other) return null;
         bool Own(string? id) => id?.StartsWith(query.IdPrefix, StringComparison.Ordinal) == true;
-        var mine = Own(Id(headers));
-        if (mine && kind == Kind.Change) return new StreamHolding(Held(stream, top, headers));
+        if (Own(Id(headers))) return await NewestOfThisIdentityAsync(js, stream, db, query, top, headers, kind, ct);
         // of another identity, and the newest: after everything of this one there is. The receipt names a message of this one
-        if (!mine && query.Receipt is { } receipt && SeqOf(receipt, stream) is { } at && at < top.Seq && await MessageAsync(stream, new StreamMsgGetRequest { Seq = at }, ct) is { } acknowledged)
+        if (query.Receipt is { } receipt && SeqOf(receipt, stream) is { } at && at < top.Seq && await MessageAsync(stream, new StreamMsgGetRequest { Seq = at }, ct) is { } acknowledged)
         {
             var (h, k) = Read(acknowledged, db);
-            if (k != Kind.Other && Own(Id(h))) return new StreamHolding(k == Kind.Change ? Held(stream, acknowledged, h) : null, Held(stream, top, headers));
+            if (k != Kind.Other && Own(Id(h))) return new StreamHolding(k == Kind.Change ? Held(stream, acknowledged, h, query.IdPrefix) : null, Held(stream, top, headers, query.IdPrefix));
         }
-        // further back: to the newest change of this identity (past rows of its loads), or, when the newest message is another identity's, to anything of this one
+        // further back, to anything of this one: its newest change (past rows of its loads), and the newest message is stored after it
         var end = top.Seq;
         var first = Math.Max(1, stream.Info.State.FirstSeq);
         var looked = 0;
         ulong? found = null;
-        var any = mine;
-        for (ulong span = 256; end > first && found is null && (mine || !any); span = Math.Min(span * 16, ulong.MaxValue / 32))
+        var any = false;
+        for (ulong span = 256; end > first && !any; span = Math.Min(span * 16, ulong.MaxValue / 32))
         {
             var from = end - first > span ? end - span : first;
             var window = await WindowAsync(js, stream, query.Destinations, from, end, LookBackLimit - looked, ct);
@@ -312,10 +312,56 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
             }
             end = from;
         }
-        var later = mine || !any ? null : Held(stream, top, headers);
+        var later = !any ? null : Held(stream, top, headers, query.IdPrefix);
         if (found is not { } change) return new StreamHolding(null, later);
-        return await MessageAsync(stream, new StreamMsgGetRequest { Seq = change }, ct) is { } newest ? new StreamHolding(Held(stream, newest, Read(newest, db).Headers), later)
+        return await MessageAsync(stream, new StreamMsgGetRequest { Seq = change }, ct) is { } newest ? new StreamHolding(Held(stream, newest, Read(newest, db).Headers, query.IdPrefix), later)
             : throw new NatsJSException($"message {change} of the stream went away while it was read");
+    }
+
+    /// <summary>
+    /// The newest message on the database's subjects is of this identity (a change, or a row or marker of one of its loads). A change sent again more than
+    /// the stream's duplicate window after it was stored is stored again, after newer ones (and one sent again inside it is dropped), so the newest change
+    /// is not always the last: read back from the top until nothing further back can have been stored after the position was saved
+    /// (<see cref="NewestChangeScan"/>; the receipt the position was saved with is the bound while the stream stands by it), the highest position on the way.
+    /// That is one request when the newest message is a change at or below the position, or the receipt's own message. More than
+    /// <see cref="LookBackLimit"/> messages: the highest of those it looked at (the newest of them is a change after the position, and every one stored after
+    /// it with a higher position is among them: found after more than that many changes sent again, not otherwise), or, with no change among them, it cannot
+    /// tell. A message of another database on the way: it cannot tell.
+    /// </summary>
+    private static async Task<StreamHolding?> NewestOfThisIdentityAsync(NatsJSContext js, INatsJSStream stream, string db, StreamQuery query, StoredMessage top,
+        List<KeyValuePair<string, string>> headers, Kind kind, CancellationToken ct)
+    {
+        // the receipt's message is still the one it names (the newest message itself: no request), or gone for an ordinary reason
+        ulong? stood = query.Receipt is { } receipt && SeqOf(receipt, stream) is { } at && receipt.Split('|', 5)[4] is var acknowledged
+            && (at == top.Seq ? Id(headers) == acknowledged : await StateAsync(stream, at, acknowledged, ct) is MessageState.There or MessageState.Gone) ? at : null;
+        var scan = new NewestChangeScan(query.StoredAt, stood);
+        var more = scan.Add(top.Seq, kind == Kind.Change, EventEncoder.PositionOf(Id(headers), query.IdPrefix));
+        var end = top.Seq;
+        var first = Math.Max(1, stream.Info.State.FirstSeq);
+        var looked = 0;
+        for (ulong span = 256; more && end > first; span = Math.Min(span * 16, ulong.MaxValue / 32))
+        {
+            var from = end - first > span ? end - span : first;
+            var window = await WindowAsync(js, stream, query.Destinations, from, end, LookBackLimit - looked, ct);
+            if (window is null)
+            {
+                if (scan.Newest is null) return null; // more than it looks at
+                break;
+            }
+            looked += window.Count;
+            for (var i = window.Count - 1; i >= 0 && more; i--)
+            {
+                var m = window[i];
+                if (m.Db != db) return null;
+                var own = m.Id?.StartsWith(query.IdPrefix, StringComparison.Ordinal) == true;
+                more = scan.Add(m.Seq, own && m.Op is "c" or "u" or "d", own ? EventEncoder.PositionOf(m.Id, query.IdPrefix) : null);
+            }
+            end = from;
+        }
+        if (scan.Newest is not { } newest) return new StreamHolding(null);
+        if (newest == top.Seq) return new StreamHolding(Held(stream, top, headers, query.IdPrefix));
+        return await MessageAsync(stream, new StreamMsgGetRequest { Seq = newest }, ct) is { } change ? new StreamHolding(Held(stream, change, Read(change, db).Headers, query.IdPrefix))
+            : throw new NatsJSException($"message {newest} of the stream went away while it was read");
     }
 
     private sealed record Seen(ulong Seq, string? Db, string? Op, string? Id);
@@ -384,11 +430,13 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
         return (headers, Get("lm-db") != db ? Kind.Other : Get("lm-op") is "c" or "u" or "d" ? Kind.Change : Kind.Load);
     }
 
-    /// <summary>With the receipt <see cref="ReceiptOf"/> would give for it.</summary>
-    private static HeldChange Held(INatsJSStream stream, StoredMessage m, List<KeyValuePair<string, string>> headers)
+    /// <summary>With the receipt <see cref="ReceiptOf"/> would give for it, and its position when it is a change of the identity whose ids begin with
+    /// <paramref name="idPrefix"/> (from its id: the stream keeps no other).</summary>
+    private static HeldChange Held(INatsJSStream stream, StoredMessage m, List<KeyValuePair<string, string>> headers, string idPrefix)
     {
         var id = headers.FirstOrDefault(h => h.Key == "Nats-Msg-Id").Value ?? "";
-        return new(id, headers, m.Data.ToArray(), Receipt: string.Join('|', "js", Uri.EscapeDataString(stream.Info.Config.Name!),
+        var change = headers.FirstOrDefault(h => h.Key == "lm-op").Value is "c" or "u" or "d";
+        return new(id, headers, m.Data.ToArray(), change ? EventEncoder.PositionOf(id, idPrefix) : null, string.Join('|', "js", Uri.EscapeDataString(stream.Info.Config.Name!),
             stream.Info.Created.UtcTicks.ToString(System.Globalization.CultureInfo.InvariantCulture), m.Seq.ToString(System.Globalization.CultureInfo.InvariantCulture), id));
     }
 

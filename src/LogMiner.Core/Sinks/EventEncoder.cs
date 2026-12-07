@@ -190,9 +190,24 @@ public sealed class EventEncoder(EncoderOptions options)
         : part.Replace("{server}", Token(Options.ServerName), StringComparison.Ordinal).Replace("{db}", Token(database), StringComparison.Ordinal)));
 
     /// <summary>What a destination is asked about a stream (<see cref="ISink.NewestChangesAsync"/>): where its changes go, what the ids of its identity begin
-    /// with, and the receipt stored with its position.</summary>
-    public StreamQuery QueryOf(string database, string incarnation, string? receipt) =>
-        new(DestinationsOf(database), $"{database}#{incarnation}", ChangeEvent.StreamIdPrefix(Options.ServerName, database, incarnation), receipt);
+    /// with, and the receipt and the last acknowledged commit stored with its position (every change sent after the position was saved committed after it).</summary>
+    public StreamQuery QueryOf(string database, string incarnation, string? receipt, Lsn lastCommit) =>
+        new(DestinationsOf(database), $"{database}#{incarnation}", ChangeEvent.StreamIdPrefix(Options.ServerName, database, incarnation), receipt,
+            lastCommit.IsZero ? null : SqlServerPosition.Of(lastCommit, int.MaxValue));
+
+    /// <summary>The position of a change of the stream whose ids begin with <paramref name="idPrefix"/>, from its message id (<see cref="ChangeEvent.MessageId"/>:
+    /// the commit LSN and the sequence follow the prefix), as <see cref="SinkMessage.Position"/> has it: for a destination that keeps the id and not the
+    /// position. Null for any other id (a row or a marker of a load, another stream's).</summary>
+    public static StreamPosition? PositionOf(string? messageId, string idPrefix)
+    {
+        ArgumentNullException.ThrowIfNull(idPrefix);
+        if (messageId is null || !messageId.StartsWith(idPrefix, StringComparison.Ordinal)) return null;
+        var rest = messageId.AsSpan(idPrefix.Length);
+        var colon = rest.LastIndexOf(':');
+        return colon > 0 && Lsn.TryParse(rest[..colon], out var commit) && !commit.IsZero
+            && int.TryParse(rest[(colon + 1)..], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var sequence)
+            ? SqlServerPosition.Of(commit, sequence) : null;
+    }
 
     /// <summary>Several databases share the destinations of the template (no part of it renders the database's name without a table's or an operation's in
     /// it, <see cref="DestinationsOf"/>): a destination then finds a database's newest change among every database's, and cannot tell when it meets another's.</summary>

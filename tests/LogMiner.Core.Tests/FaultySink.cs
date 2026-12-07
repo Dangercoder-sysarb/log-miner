@@ -118,9 +118,11 @@ public sealed class FaultySink : ISink
             }));
     }
 
-    /// <summary>What it holds of each stream: the newest change of the stream's identity it holds (the highest position; never a heartbeat, never a row or
-    /// marker of a load: they have no position), with its receipt, and the newest message of another identity of the database if it was stored after every
-    /// message of this one.</summary>
+    /// <summary>What it holds of each stream: the newest change of the stream's identity (never a heartbeat, never a row or marker of a load: they have no
+    /// position), with its receipt, and the newest message of another identity of the database if it was stored after every message of this one. It keeps
+    /// every message it stores, a change sent again too, after newer ones (as JetStream after its duplicate window), so its last change may be an older one:
+    /// the newest is found as JetStream finds it, read back from the last message until nothing further back was stored after the position was saved
+    /// (<see cref="NewestChangeScan"/>, with the receipt as the bound while it still names the message it named). The model then checks that reading.</summary>
     public ValueTask<IReadOnlyDictionary<string, StreamHolding>> NewestChangesAsync(IReadOnlyDictionary<string, StreamQuery> streams, CancellationToken ct)
     {
         lock (_gate)
@@ -128,15 +130,15 @@ public sealed class FaultySink : ISink
             {
                 bool Of(SinkMessage m) => m.Kind == SinkMessageKind.Change && m.Database == s.Key;
                 bool Own(SinkMessage m) => m.MessageId.StartsWith(s.Value.IdPrefix, StringComparison.Ordinal);
-                // the newest change it holds: the highest position (where it was stored first). A destination that drops what it already holds (JetStream
-                // inside its duplicate window, Postgres) stores it last. Not modelled: one whose last message is an older change stored again, after newer
-                // ones (JetStream after its duplicate window): design.md, "Not covered".
-                var newest = -1;
-                for (var i = 0; i < _stored.Count; i++)
-                    if (Of(_stored[i]) && Own(_stored[i]) && _stored[i].Position is { } p && (newest < 0 || p > _stored[newest].Position!.Value)) newest = i;
+                // the receipt's message is still the one it named (a destination restored from an older backup may have stored another one there since)
+                ulong? stood = s.Value.Receipt?.Split('|', 2) is [var n, var id] && int.TryParse(n, System.Globalization.CultureInfo.InvariantCulture, out var seq)
+                               && seq >= 1 && seq <= _stored.Count && _stored[seq - 1].MessageId == id ? (ulong)seq : null;
+                var scan = new NewestChangeScan(s.Value.StoredAt, stood);
+                for (var i = _stored.Count - 1; i >= 0; i--)
+                    if (Of(_stored[i]) && !scan.Add((ulong)(i + 1), Own(_stored[i]) && _stored[i].Position is not null, Own(_stored[i]) ? _stored[i].Position : null)) break;
                 var own = _stored.FindLastIndex(m => Of(m) && Own(m));
                 var later = own < 0 ? -1 : _stored.FindLastIndex(m => Of(m) && !Own(m));
-                return new StreamHolding(newest < 0 ? null : Held(newest), later > own ? Held(later) : null);
+                return new StreamHolding(scan.Newest is { } newest ? Held((int)newest - 1) : null, later > own ? Held(later) : null);
             }));
     }
 
