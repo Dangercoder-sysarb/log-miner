@@ -53,7 +53,7 @@ public class CapturePipelineProperties
             "settled-in-block", "refused-in-block", "load-arrived-whole",
             "heartbeat", "heartbeat(spool)", "heartbeats-fail", "heartbeat-failed, stream on", "latest-silent-catch-up", "pump-while-a-heartbeat-is-unanswered",
             "spool-spooled-to-delivered", "spool-delivered-to-spooled",
-            "compared-on-restart", "destination-lost-before-safe", "rewound-beyond-safe",
+            "compared-on-restart", "destination-lost-before-safe", "rewound-beyond-safe", "lost-receipt(spool)",
         ];
         var report = string.Join(" | ", Coverage.OrderBy(k => k.Key).Select(k => $"{k.Key}={k.Value}"));
         File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "model-coverage.txt"), report.Replace(" | ", "\n", StringComparison.Ordinal));
@@ -1249,7 +1249,7 @@ public class CapturePipelineProperties
                                bool spoolDelivered = false, bool latestUnknownEnd = false, bool switchSpool = false)
         {
             _switchSpool = switchSpool && useSpool;
-            _delayed = delayed && !useSpool;
+            _delayed = delayed; // with a spool too: the destination loses what it acknowledged behind it (while it acknowledges on delivery, below)
             _heartbeats = heartbeats;
             var (interval, clock) = heartbeats switch { 1 => (TimeSpan.FromTicks(1), TimeProvider.System), 2 => (Interval, (TimeProvider)new ModelClock(this)), _ => (TimeSpan.Zero, TimeProvider.System) };
             _settings = new() { StartPosition = StartPosition.Earliest, MaxRowsPerRead = maxRows, MaxBatchEvents = maxBatch, HeartbeatInterval = interval, Time = clock };
@@ -1291,10 +1291,12 @@ public class CapturePipelineProperties
                 Cover("compared-on-restart");
             }
             // what the engine does before anything is sent (CaptureEngine.CheckReceiptsAsync)
-            if (position?.Receipt is { } receipt && Sync(() => _remote.VerifyAsync(new Dictionary<string, string> { ["db"] = receipt }, CancellationToken.None).AsTask())["db"] == ReceiptState.Lost)
+            // through the sink, as the engine asks: a spool drops what it holds of a database whose receipt is lost, and answers with what the destination holds
+            if (position?.Receipt is { } receipt && Sync(() => Sink.VerifyAsync(new Dictionary<string, string> { ["db"] = receipt }, CancellationToken.None).AsTask())["db"] == ReceiptState.Lost)
             {
+                if (_useSpool) Cover(_spool!.DeliveredSeq < _spool.LastSeq ? "lost-receipt(spool, records not delivered)" : "lost-receipt(spool)");
                 // how far back the destination went: its newest change of the stream
-                var held = Sync(() => _remote.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["db"] = _encoder.QueryOf("db", position.Incarnation, position.Receipt, position.LastCommitLsn) }, CancellationToken.None).AsTask());
+                var held = Sync(() => Sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["db"] = _encoder.QueryOf("db", position.Incarnation, position.Receipt, position.LastCommitLsn) with { Lost = true } }, CancellationToken.None).AsTask());
                 var decision = Reconciliation.AfterLoss(position, held.TryGetValue("db", out var holding), holding);
                 if (decision is { Gap: { } extent, Position: not null })
                 {
@@ -1525,7 +1527,7 @@ public class CapturePipelineProperties
         [Rule]
         public void DestinationRestoredFromAnOlderBackup(TestCase tc)
         {
-            if (!_delayed || _remote.Stored.Count == 0) return;
+            if (!Losing || _remote.Stored.Count == 0) return;
             // time passes first: the destination syncs, and two looks move the safe position on to what was acknowledged (and release what is behind it)
             for (var look = 0; look < 2; look++) { _remote.Sync(); _now += Interval; Flush(); }
             if (tc.Draw(Generators.Booleans(), "log backup first")) { _db.UntrackedTransaction(); _db.Truncate(); }
@@ -1549,12 +1551,17 @@ public class CapturePipelineProperties
         [Rule]
         public void PowerFailure(TestCase tc)
         {
-            if (!_delayed) return;
+            if (!Losing) return;
             var flush = tc.Draw(Generators.Booleans(), "a checkpoint just before");
             if (flush) Flush();
             if (_remote.LoseTail(tc.Draw(Generators.Integers().Min(0).Max(12), "lost")) > 0) { Cover("power-failure-with-loss"); _powerFailures++; }
             Crash(tc);
         }
+
+        /// <summary>The destination may lose what it acknowledged: with a release interval, and behind a spool only while it acknowledges on delivery. With
+        /// AckOn=Spooled positions keep no receipt of the destination's (an earlier one at most), so a destination that loses what it acknowledged then is not
+        /// noticed (not modelled; docs/design.md).</summary>
+        private bool Losing => _delayed && (!_useSpool || _spoolDelivered);
 
         private void OpenSpool()
         {
@@ -1562,6 +1569,7 @@ public class CapturePipelineProperties
             {
                 Directory = _spoolDir, AckOn = _spoolDelivered ? SpoolAck.Delivered : SpoolAck.Spooled, SegmentBytes = 4096, ForwardBatchMessages = 3, LiveQueueMessages = 4,
                 CursorFlushInterval = TimeSpan.FromMilliseconds(5), RetryMin = TimeSpan.FromMilliseconds(1), RetryMax = TimeSpan.FromMilliseconds(5),
+                HoldAtStart = TimeSpan.FromSeconds(3), // the service holds for 5 minutes; the take-over comes at once here
             });
             Sync(() => _spool.StartAsync(CancellationToken.None));
         }
@@ -1736,7 +1744,7 @@ public class CapturePipelineProperties
         [Rule(Weight = 2)]
         public void Checkpoint(TestCase tc) => Flush();
 
-        private Task FlushAsync() => CheckpointCoordinator.FlushAsync([_capture], _store, _db, _delayed ? Interval : TimeSpan.Zero, null, CancellationToken.None, _remote.ReceiptOf, _now);
+        private Task FlushAsync() => CheckpointCoordinator.FlushAsync([_capture], _store, _db, _delayed ? Interval : TimeSpan.Zero, null, CancellationToken.None, Sink.ReceiptOf, _now); // the sink's, as the engine's (a spool with AckOn=Spooled gives none)
         private void Flush() => Sync(FlushAsync);
 
         [Rule]
