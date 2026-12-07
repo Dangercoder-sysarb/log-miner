@@ -326,7 +326,12 @@ the lab: in a database set up as the integration tests do, CDC is enabled on the
 from a start point with nothing acknowledged is saved only once its read caught up or passed those layouts, so that a later run compares with what the
 stream had seen: a table enabled with rows while the miner was down is still one that is captured later. Not covered: a table enabled after the first
 layouts while nothing was acknowledged and no read caught up (the destination did not answer since the start), then a new process, is taken into the set
-(read from the code). And a destination that lost everything it held of a stream whose safe position is its start point goes back there without a gap.
+(read from the code). A partition `SWITCH` (or a rename) after an `Earliest` start point is still compared with it: a gap with a load at the first start,
+where the code before the start point was saved first compared nothing at an `Earliest` start's first layouts and recorded none. That is deliberate: the
+start point promises every transaction from it on, and rows switched in or out are in none (rows inserted after it and switched out would stay at the
+destination without a delete); a table enabled later published nothing before its capture began, so exempting it hides nothing (pinned by
+`StartPointTests`; found by a review). It repeats at each new process while the stored position is still the start point. And a destination that lost
+everything it held of a stream whose safe position is its start point goes back there without a gap.
 `Latest` silently skips the existing log, then goes live. A `Latest` start point depends on *when* the catch-up ended. If the process crashed
 before saving it, the restart would choose a different one. The result would be a gap after events already delivered, or
 older history delivered after newer events, which leaves a deduplicating consumer with stale rows. The model test found
@@ -641,9 +646,13 @@ restore), which the load the gap requests deletes (the engine alone, without loa
 * JetStream, a change of the lost history hidden behind more than 100,000 messages of the database, all stored after the position was saved, with lower
   changes sent again after the duplicate window among them (a replay of that many after the window: the state database alone restored from an older
   backup, then the server restored to a newer one before the replay was over): the read back from the last message ends there and answers with the
-  highest of what it read. And without a receipt the stream still stands by (`AckOn=Spooled` stores none; or the stream lost the receipt's message), the
-  read ends at the first change at or below the position, which hides a newer one behind a change sent again only if the source went back below its
-  position after it was saved, for which a state from before it must have come back as well. The model's destination reads back as JetStream does
+  highest of what it read. And without a receipt the stream still stands by (`AckOn=Spooled` stores none of its own; or the stream lost the receipt's
+  message), the read ends at the first change at or below the position, which hides a newer one behind a change sent again only if the source went back
+  below its position after it was saved, for which a state from before it must have come back as well. A position saved with `AckOn=Spooled` keeps the
+  receipt an earlier `Delivered` run (or a sink without the spool) saved, for good, and the read then goes back to that receipt, also once it has
+  expired (to the stream's first message, or 100,000 messages of the database): each start reads up to the database's whole retained history,
+  where one message would do. The answer is the same; the cost was not measured (read from the code; found by a review). Not changed: using the
+  position as the bound instead would lose what the receipt is for, a stream that went back below its position. The model's destination reads back as JetStream does
   (`NewestChangeScan`, with the receipt as the bound), without the limit; it has whole-server restores or destinations that lose what they acknowledged,
   not both in one run.
 * A spool switched from `AckOn=Delivered` to `Spooled` while it holds records the `Delivered` run wrote and the destination never acknowledged: a

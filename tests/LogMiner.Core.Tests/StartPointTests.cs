@@ -27,6 +27,7 @@ public class StartPointTests
         public List<Lsn> Records { get; } = [];
         public List<TableLayout> Tables { get; } = [];
         public Dictionary<int, IReadOnlyList<Lsn>> CaptureStarts { get; } = [];
+        public List<RowsetMove> Moves { get; } = [];
         public Lsn AsOf { get; set; }
 
         public async IAsyncEnumerable<LogRecord> ReadAsync(DatabaseRef database, Lsn? start, int maxRows, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct, bool settled = false)
@@ -44,7 +45,8 @@ public class StartPointTests
         public Task VerifyAsync(DatabaseRef database, CancellationToken ct) => Task.CompletedTask;
 
         public Task<DatabaseSchema> LoadSchemaAsync(DatabaseRef database, Lsn? from, IReadOnlySet<long> unresolvedRowsets, CancellationToken ct) =>
-            Task.FromResult(new DatabaseSchema(database.Id, database.Name, [.. Tables], AsOf, captureStarts: new Dictionary<int, IReadOnlyList<Lsn>>(CaptureStarts)));
+            Task.FromResult(new DatabaseSchema(database.Id, database.Name, [.. Tables], AsOf, history: new LayoutHistory(default, new Dictionary<long, IReadOnlyList<LayoutVersion>>(), [.. Moves]),
+                captureStarts: new Dictionary<int, IReadOnlyList<Lsn>>(CaptureStarts)));
 
         public Task<(LogContinuity Continuity, string Detail)> CheckContinuityAsync(DatabaseRef database, Checkpoint position, CancellationToken ct) =>
             Task.FromResult((LogContinuity.Unknown, "not held"));
@@ -82,6 +84,28 @@ public class StartPointTests
         capture = new DatabaseCapture(5, "db", "inc", await store.LoadAsync("db", CancellationToken.None), StartPosition.Auto);
         await PumpAsync(capture, log, gaps);
         Assert.Empty(gaps.Recorded);
+    }
+
+    /// <summary>
+    /// Unlike a table enabled after it, an ALTER TABLE ... SWITCH after an Earliest start point is a gap (with a load) at the first layouts: the start point
+    /// promises every transaction from it on, and rows switched in or out are in none (rows inserted after it and switched out would stay at the destination
+    /// with no delete). A table enabled later published nothing before its capture began, so that exemption hides nothing; this one would. Pinned by a review
+    /// (it passes on the code as it was; before the start point was saved first, an Earliest start compared nothing at its first layouts and recorded none).
+    /// </summary>
+    [Fact]
+    public async Task A_switch_after_an_Earliest_start_point_is_a_gap_at_the_first_layouts()
+    {
+        var log = new QuietLog { AsOf = L(3, 1) };
+        log.Records.AddRange([L(1, 1), L(1, 2), L(2, 1), L(2, 2)]);
+        log.Tables.Add(Table(1, "t", 100));
+        log.CaptureStarts[1] = [L(1, 1)];
+        log.Moves.Add(new RowsetMove(L(2, 1), 100, 2, 1));
+        var store = new MemoryCheckpointStore();
+        var gaps = new Gaps();
+        var capture = new DatabaseCapture(5, "db", "inc", null, StartPosition.Earliest, holdFrom: L(1, 2));
+        await CheckpointCoordinator.SaveAsync([capture], store, CancellationToken.None);
+        await PumpAsync(capture, log, gaps);
+        Assert.Equal(("dbo.t", LogContinuity.Switched), (Assert.Single(gaps.Recorded).Table, gaps.Recorded[0].Continuity));
     }
 
     [Theory]
