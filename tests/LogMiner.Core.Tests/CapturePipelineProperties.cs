@@ -570,10 +570,12 @@ public class CapturePipelineProperties
     /// start point's restart (PendingCheckpoint), and every reset (a fault, or <paramref name="newProcess"/>: a new process) read from where the log begins,
     /// found it beginning after the start point and recorded the same gap again: a row in the gaps table, a critical line and possibly a load each time, at
     /// the fault backoff for as long as the destination refused. Where reading resumed after the gap is part of the saved position: what lies before it is in
-    /// the gap already: it is the restart of the position saved after it, as before the clamp. (A Latest start, <paramref name="preexisting"/> 3, and an
-    /// Earliest one, 0, behave alike.) Nothing holds the log where reading resumed: an ordinary log backup after it (<paramref name="backupAfter"/>) truncates
-    /// past it, and the next reset records one more gap, which loses nothing (older than this work: so it was with the restart point before the clamp); then
-    /// reading resumes at the oldest unreleased transaction, which SQL Server holds, and that is the last.
+    /// the gap already: a reset to the start point reads on from there, and it is the restart of the position saved after it, as before the clamp. Also when
+    /// the pump that faults comes before the save (<paramref name="saveAfterEachPump"/> false: found by a review of the first version of this fix, which went
+    /// by the saved place of resuming, and a save after the fault had none). (A Latest start, <paramref name="preexisting"/> 3, and an Earliest one, 0,
+    /// behave alike.) Nothing holds the log where reading resumed: an ordinary log backup after it (<paramref name="backupAfter"/>) truncates past it, and the
+    /// next reset records one more gap, which loses nothing (read from the code: so it was with the restart point before the clamp); then reading resumes at
+    /// the oldest unreleased transaction, which SQL Server holds, and that is the last.
     /// </summary>
     [Theory]
     [InlineData(0, false, false)]
@@ -582,10 +584,13 @@ public class CapturePipelineProperties
     [InlineData(3, true, false)]
     [InlineData(0, false, true)]
     [InlineData(3, true, true)]
-    public void A_start_point_the_log_was_truncated_past_is_one_gap_however_often_reading_starts_again(int preexisting, bool newProcess, bool backupAfter)
+    [InlineData(0, false, false, false)]
+    [InlineData(3, false, false, false)]
+    [InlineData(0, true, false, false)]
+    public void A_start_point_the_log_was_truncated_past_is_one_gap_however_often_reading_starts_again(int preexisting, bool newProcess, bool backupAfter, bool saveAfterEachPump = true)
     {
         using var m = new PipelineMachine(useSpool: false, preexistingRows: preexisting);
-        var trace = m.StartPointTruncatedWhileTheDestinationRefuses(pumps: 8, newProcess, backupAfter);
+        var trace = m.StartPointTruncatedWhileTheDestinationRefuses(pumps: 8, newProcess, backupAfter, saveAfterEachPump);
         var gaps = backupAfter ? 2 : 1;
         Assert.True(m.Gaps == gaps, $"{m.Gaps} gaps while the destination refused: {trace}");
         m.HealTheDestination();
@@ -2120,7 +2125,7 @@ public class CapturePipelineProperties
         /// <summary>The start point is durable; an insert, then somebody else releases the log and it is backed up beyond the start point; two inserts follow,
         /// and the destination refuses <paramref name="pumps"/> sends, a checkpoint after each pump (<paramref name="newProcess"/>: halfway the process ends).
         /// Returns the gaps counted after each pump.</summary>
-        public string StartPointTruncatedWhileTheDestinationRefuses(int pumps, bool newProcess, bool backupAfter)
+        public string StartPointTruncatedWhileTheDestinationRefuses(int pumps, bool newProcess, bool backupAfter, bool saveAfterEachPump = true)
         {
             SaveTheStartPoint();
             var start = _store.Last!;
@@ -2140,7 +2145,7 @@ public class CapturePipelineProperties
                 if (newProcess && i == pumps / 2) Crash(null!);
                 if (backupAfter && i == 3) { _db.UntrackedTransaction(); _db.Truncate(); } // an ordinary log backup after the gap
                 PumpOnce();
-                Flush();
+                if (saveAfterEachPump || i % 2 == 1) Flush(); // or after every second: the pump that faults comes before the save
                 trace.Append(System.Globalization.CultureInfo.InvariantCulture, $"{_gaps.Count} ");
             }
             return trace.Append(System.Globalization.CultureInfo.InvariantCulture, $"(saved: {_store.Last?.Serialize()})").ToString();
@@ -2168,7 +2173,8 @@ public class CapturePipelineProperties
             _db.CommitNewInsert();
             while (PumpOnce()) { }
             Flush();
-            // (recorded twice: the fault came before where reading resumed was saved, and the position's restart point is gone; older than this work)
+            // (recorded twice: the fault came before where reading resumed was saved, and the position's restart point is gone; read from the code, the same
+            // before this work, which changed only what a start point does)
             Assert.True(_gaps.Count > 0 && _gaps.All(g => g.AfterCommit == t0) && _store.Last is { ResumedInGap: true } q && q.LastCommitLsn > t0,
                 $"the premise: a gap after T0, a position beyond it: {string.Join(" | ", _gaps)}; {_store.Last?.Serialize()}");
             Assert.True(_remote.LoseTail(_remote.Stored.Count) > 0);

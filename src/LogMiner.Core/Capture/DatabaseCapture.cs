@@ -397,6 +397,9 @@ public sealed class DatabaseCapture
             _ackedBefore = null;
             _held = cp.Held;
             if (cp.ResumedAt > _resumedAt) (_resumedAt, _resumedInGap) = (cp.ResumedAt, cp.ResumedInGap);
+            // a start point whose truncation this capture dealt with already (a gap, or nothing lost): reading goes on from where it resumed, not from where
+            // the log begins, which would find the same truncation again (see _resumedFor)
+            if (_resumedFor is { } f && f == cp.LastCommitLsn && IsStartPoint(cp) && !_resumedAt.IsZero) (_scanFrom, _scanSettled, _settledAt) = (_resumedAt, false, default);
             _silent = false;
         }
         else
@@ -412,6 +415,19 @@ public sealed class DatabaseCapture
         }
     }
 
+    /// <summary>
+    /// The start point (its commit) whose truncation this capture recorded (ResumeAfterTruncationAsync). While nothing is acknowledged since a start point
+    /// the position keeps its restart (<see cref="PendingCheckpoint"/>), and every fault or new process read from where the log begins, found it after the
+    /// start point and recorded the same gap again, at the fault backoff for as long as the destination refused (found by a review). After the gap a reset
+    /// to that start point reads on from where reading resumed, and the position saved restarts there. Memory only, and only for the start point the gap was
+    /// recorded for: a stream that goes back to its start point later (a new capture, after the destination lost what it had) must find the log truncated
+    /// past it again, or a change published before the gap is lost without one (found by a review of the first fix, which took a stored place of resuming as
+    /// covering any position).
+    /// </summary>
+    private Lsn? _resumedFor;
+
+    private static bool IsStartPoint(Checkpoint cp) => cp is { RestartLsn.IsZero: true, LastBeginLsn.IsZero: true, Held: false, LastCommitLsn.IsZero: false };
+
     /// <summary>Checkpoint covering everything acknowledged so far, or null when nothing changed since the last durable one.</summary>
     public Checkpoint? PendingCheckpoint()
     {
@@ -426,12 +442,10 @@ public sealed class DatabaseCapture
             // transaction is not acknowledged yet: the destination is down, say): the restart stays the start point's, and everything after it is read again.
             // A later run compares the tables it finds with its position (ReloadSchemaAsync), and from a restart point behind those layouts it would take
             // tables that were there from the start for ones that are captured later: a gap and a load each, at every start while the destination is down.
-            // Caught up, its last record is behind every table the stream knows of, and what is captured after it is captured later. Not once reading resumed
-            // after the start point was truncated (a gap, ResumeAfterTruncationAsync): from the start point's restart every fault and every new process read
-            // from where the log begins, found it after the start point and recorded the same gap again, at the fault backoff for as long as the destination
-            // refused (found by a review). Where reading resumed is the restart then, as before the clamp.
+            // Caught up, its last record is behind every table the stream knows of, and what is captured after it is captured later. Not once this capture
+            // dealt with a truncation of the start point (_resumedFor): where reading resumed is the restart then, as before the clamp.
             if (_durable is { RestartLsn.IsZero: true, LastBeginLsn.IsZero: true, Held: false } start && cp.LastCommitLsn == start.LastCommitLsn && !cp.Settled && cp.RestartLsn < _tablesSetAt
-                && cp.ResumedAt <= start.ResumedAt)
+                && _resumedFor != start.LastCommitLsn)
                 cp = cp with { RestartLsn = default, Settled = false };
             if (_durable is { } d && d.LastCommitLsn == cp.LastCommitLsn && d.RestartLsn == cp.RestartLsn && d.Held == cp.Held && d.ResumedAt == cp.ResumedAt && d.ResumedInGap == cp.ResumedInGap && d.Settled == cp.Settled && d.Safe == cp.Safe) return null;
             return cp;
@@ -645,6 +659,7 @@ public sealed class DatabaseCapture
             _scanSettled = false;
             _resumedAt = truncated.Oldest;
             _resumedInGap = continuity != LogContinuity.Intact;
+            if (IsStartPoint(position) && (ReferenceEquals(position, _durable) || ReferenceEquals(position, _baseline))) _resumedFor = position.LastCommitLsn;
             if (_resumedInGap) _held = false; // the bookmark is gone; the next captured change becomes the new one
             _schemaStale = true;
         }

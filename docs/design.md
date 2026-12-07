@@ -305,12 +305,19 @@ Both starts know where SQL Server holds the log from (the engine asks it: `Captu
 `REPL_NONDIST_OLD_LSN`), else the end of the log. That is the **start point**, and **nothing is published until it is a durable checkpoint**. A run that
 ends or faults after it published something reads again from there, and a start point whose log was truncated (released by someone else, or for `Latest`
 ordinarily: nothing holds it yet) is a recorded gap: the log has no holes, so the first record that is read must reach back to it (found by the pipeline
-model; before, those changes were lost without a word). It is one gap: the position saved after it restarts where reading resumed, also while nothing
-is acknowledged since the start point (found by a review: with the start point's restart kept, every fault and every new process read from where the log
-begins again and recorded the same gap, at the fault backoff for as long as the destination refused; `CapturePipelineProperties`, a fixed case). Nothing
-holds the log where reading resumed, so an ordinary log backup can truncate past it before anything is acknowledged: the next reset records one more gap,
-which loses nothing, and resumes where the log then begins, at or before SQL Server's oldest unreleased transaction, which ordinary backups do not
-truncate past (older than this: so it was before the start point kept its restart; the model's fixed case pins it).
+model; before, those changes were lost without a word). It is one gap: the capture remembers the start point it recorded the gap for, a reset to it
+(a fault) reads on from where reading resumed, and the position saved after it restarts there, also while nothing is acknowledged since the start point,
+so a new process does too (found by a review: with the start point's restart kept, every fault and every new process read from where the log begins
+again and recorded the same gap, at the fault backoff for as long as the destination refused; `CapturePipelineProperties`, fixed cases with the save
+before and after the fault). Only in that capture and only for that start point: a stream that goes back to its start point later (a new capture, after
+the destination lost everything while its safe position was the start point) finds the log truncated past it again and records a gap from there,
+or a change published before the first gap would be lost without one (found by a review of the first version of the fix, which went by the place of
+resuming stored with any position). Nothing holds the log where reading resumed, so an ordinary log backup can truncate past it before anything is
+acknowledged: the next reset records one more gap, which loses nothing, and resumes where the log then begins, at or before SQL Server's oldest
+unreleased transaction, which ordinary backups do not truncate past (read from the code: so it was before the start point kept its restart; the model's
+fixed case pins it). And a position whose restart is where reading resumed is behind the first layouts again, which the start point's restart was kept
+for: a table whose CDC was enabled between where reading resumed and those layouts is one captured later to each new process while nothing is
+acknowledged, a gap and a load each (read from the code, not tested; the gap of the truncation asks for a load of the database already).
 `Earliest` publishes every transaction SQL Server holds; what committed before its oldest unreleased transaction was released already and is not
 published. It used to publish whatever the log still had, at once, and saved nothing before a change was acknowledged: a fault in that time went back to
 wherever the log began by then, a new process to wherever SQL Server said then, and a delete that somebody else released and that was backed up meanwhile
