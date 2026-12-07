@@ -209,6 +209,10 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
     {
         var c = _current ?? throw new InvalidOperationException("sink not started");
         var stream = await new NatsJSContext(c.Nats).GetStreamAsync(options.StreamName, cancellationToken: ct);
+        // A stream managed elsewhere that removes messages from between others by itself (interest or work-queue retention: what its consumers acknowledged;
+        // a limit per subject) cannot tell a receipt whose message it removed from one it lost: not compared. Found by a review: every receipt a consumer had
+        // taken was a loss there, a gap and a load per database at every start (docs/nats.md: such a stream is not supported).
+        var removesByItself = stream.Info.Config.Retention != StreamConfigRetention.Limits || stream.Info.Config.MaxMsgsPerSubject > 0;
         var states = new ConcurrentDictionary<string, ReceiptState>(StringComparer.Ordinal);
         await Parallel.ForEachAsync(receipts, new ParallelOptions { MaxDegreeOfParallelism = 16, CancellationToken = ct }, async (receipt, token) =>
         {
@@ -220,11 +224,12 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
             // Gone with everything before it: expired or purged, an ordinary reason. Not there inside the stream's range (Removed) is lost: a stream that lost
             // its tail gives the sequences again, and a heartbeat that took this one is purged by the next one of its database when the stream allows roll-ups
             // (found by a review: taken for an ordinary reason, the database went on from its position, and what the stream had lost of it was never
-            // published again). The limits do not remove a message from the middle; what else does (a delete, a purge of its subject, a per-subject limit,
-            // interest or work-queue retention) removes what was acknowledged, which the audit already refuses to release log over: going back publishes again.
+            // published again). The limits do not remove a message from the middle; a delete or a purge of its subject removes what was acknowledged, which
+            // the audit already refuses to release log over: going back publishes again. A stream that removes messages by itself: above.
             states[receipt.Key] = await StateAsync(stream, seq, p[4], token) switch
             {
-                MessageState.There => ReceiptState.Present, MessageState.Gone => ReceiptState.Unknown, _ => ReceiptState.Lost,
+                MessageState.There => ReceiptState.Present, MessageState.Gone => ReceiptState.Unknown, MessageState.Removed when removesByItself => ReceiptState.Unknown,
+                _ => ReceiptState.Lost,
             };
             // from now on every new connection is checked against it, too: it may be in memory only
             if (states[receipt.Key] == ReceiptState.Present) lock (_gate) if (seq > _newest.Seq) _newest = (seq, p[4]);

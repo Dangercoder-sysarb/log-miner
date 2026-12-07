@@ -35,6 +35,12 @@ logminer creates the stream when it is missing (`ManageStream`, default `true`),
 | largest message | 8 MiB, but never more than the server's `max_payload` (1 MiB by default) |
 | roll-ups | not allowed, unless `AllowRollup` (see [heartbeats](#heartbeats)) |
 
+A stream you manage yourself (`ManageStream=false`) must keep messages the same way: retention `limits`, and no limit per subject. A stream that removes
+messages by itself (interest or work-queue retention: what its consumers acknowledged; `max_msgs_per_subject`) removes changes logminer has
+acknowledged. Their log is then not released (`THE LOG OF n DATABASE(S) IS NOT RELEASED`, on every pass), and at a start a receipt whose message is not
+there any more cannot be told from a stream that lost it, so it is not compared (`NOT COMPARED`; on a stream kept by limits it is a loss: the database
+goes back and publishes again).
+
 A message's subject is rendered from `LogMiner:Routing:DestinationTemplate`, by default `cdc.{server}.{db}.{schema}.{table}`; `{op}` is
 available too. For example: `cdc.sql01.lm_doc_sample.dbo.orders`. `{server}` is `LogMiner:ServerName`, the same for every instance that captures
 one SQL Server.

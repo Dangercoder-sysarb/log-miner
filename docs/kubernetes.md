@@ -103,7 +103,8 @@ groups and failover cluster instances are not supported yet ([design.md](design.
   sync interval is shorter than that.
 - **The stream.** logminer creates it when it is missing: `LOGMINER`, subjects `cdc.>`, file storage, 7 days, `Replicas` from the settings. It never
   changes a stream that already exists. To manage the stream yourself, set `LogMiner__Sink__NatsJetStream__ManageStream=false`; it must capture the
-  subjects of `Routing:DestinationTemplate`.
+  subjects of `Routing:DestinationTemplate` and keep messages by limits (retention `limits`, no limit per subject): one that removes what its consumers
+  acknowledged is not supported ([nats.md](nats.md#stream-and-subjects)).
 - **Credentials.** Choose one way to log in, and put its secret in `secret.env`. A file (a credentials file or an NKey seed) is mounted as described
   in step 4 of [4. Configure](#4-configure).
 

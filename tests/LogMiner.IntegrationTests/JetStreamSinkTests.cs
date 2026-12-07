@@ -695,6 +695,37 @@ public sealed class JetStreamSinkTests(ITestOutputHelper output) : IDisposable
         Assert.Equal(ReceiptState.Unknown, (await verifier.VerifyAsync(new Dictionary<string, string> { ["db"] = b }, CancellationToken.None))["db"]);
     }
 
+    /// <summary>
+    /// A receipt whose message is not there inside the stream's range: lost on a stream that keeps messages by its limits (a delete is no ordinary reason), not
+    /// compared on one managed elsewhere that removes messages by itself (work-queue retention: what its consumers acknowledged; a limit per subject), which
+    /// cannot tell. Found by a review: every receipt a consumer had taken was a loss there, a gap and a load per database at every start.
+    /// </summary>
+    [Theory]
+    [InlineData("limits", ReceiptState.Lost)]
+    [InlineData("workqueue", ReceiptState.Unknown)]
+    [InlineData("per subject", ReceiptState.Unknown)]
+    public async Task A_receipt_removed_from_the_middle_is_lost_only_on_a_stream_that_keeps_messages_by_its_limits(string kind, ReceiptState expected)
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using (var nats = new NatsConnection(new NatsOpts { Url = Url }))
+            await new NatsJSContext(nats).CreateStreamAsync(new StreamConfig("T", ["cdc.>"])
+            {
+                Storage = StreamConfigStorage.File, DuplicateWindow = TimeSpan.FromSeconds(120),
+                Retention = kind == "workqueue" ? StreamConfigRetention.Workqueue : StreamConfigRetention.Limits, MaxMsgsPerSubject = kind == "per subject" ? 10 : -1,
+            });
+        string b;
+        await using var sink = Sink();
+        await sink.StartAsync(CancellationToken.None);
+        await SendAsync(sink, Msg("a"));
+        await SendAsync(sink, Msg("b"));
+        b = sink.ReceiptOf("db")!;
+        await SendAsync(sink, Msg("c"));
+        await using (var nats = new NatsConnection(new NatsOpts { Url = Url }))
+            await (await new NatsJSContext(nats).GetStreamAsync("T")).DeleteMessageAsync(new StreamMsgDeleteRequest { Seq = ulong.Parse(b.Split('|')[3], System.Globalization.CultureInfo.InvariantCulture) });
+        Assert.Equal(expected, (await sink.VerifyAsync(new Dictionary<string, string> { ["db"] = b }, CancellationToken.None))["db"]);
+    }
+
     /// <summary>A receipt of an earlier process that was verified: from then on every new connection is checked against it, too.</summary>
     [Theory]
     [InlineData(true)]
