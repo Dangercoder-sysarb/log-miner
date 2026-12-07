@@ -960,6 +960,12 @@ tables had no captured change yet since the miner took it on (it has acknowledge
 for one that went quiet after a catch-up saved in one checkpoint (after a takeover or a restart: the previous saved position is made releasable, never
 the newest transaction). *Measured* only at lab settings (`MaxHeldLogMb` 1, SIMPLE recovery: 14 MB for about 100 hold checks; 3,600 transactions,
 about 30 MB, for minutes). The remedy until then is a captured change: `Heartbeat:ActionQuery`. [monitoring.md](monitoring.md) describes both.
+**Open**, read from the code and not tested: a release pass that began before SQL Server started again can still send `sp_repldone` after it. The release
+loop asks whether SQL Server started again once per pass, before its audit, and `SqlLogReleaser` opens its connection again without asking (a pass over
+many databases whose connections time out while the server is down can last until it is back). Beyond the end of the restored log SQL Server refuses
+it (error 9003, *measured*). At a position that is a commit of the history written after the restore (the same positions come again) it would release
+log the miner has not read; a log backup then truncates it, and the Broken gap with a load that the next run records covers those changes (recorded,
+not silent; a database the destination cannot compare is as with any restore), but they are not published one by one. Checking SQL Server's start time in the release's own batch, as every read does, would close it.
 
 ## 7. Measured end-to-end (lab host, 1,200 databases, 200 transactions/s spread over all of them)
 
