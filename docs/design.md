@@ -907,7 +907,7 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
 * **After a review of the merge (9 of 9 caught):** behind a spool, a database handed over before its receipt was found lost not "cannot tell", the
   spool's records in the answer to a lost receipt, no hold at start, dropped records forwarded, de-duplicated against, or not written down before
   the answer, the ids of delivered records remembered after a restart, the records a `Delivered` run left forwarded (`ReconciliationTests`; every
-  case of the review's probe fails on the spool before the fix); a JetStream receipt whose sequence is inside the stream's range with nothing there
+  case of the review's probe fails on the spool before the fix, and so does the model's fixed case: out of order); a JetStream receipt whose sequence is inside the stream's range with nothing there
   taken as gone (`JetStreamSinkTests`, on a real server: a tail lost, the sequence given to a heartbeat and rolled up). The other tests added with
   them failed on the code before: a refresh inside the housekeeping loop (`TakeOverTests`: 5 heartbeats of a quiet database in 14 s at an interval
   of 1 s while another was asked about), a database switched to another destination left `NOT COMPARED`.
