@@ -575,8 +575,8 @@ restore), which the load the gap requests deletes (the engine alone, without loa
 **Not covered** (each a scenario that would lose changes without a gap):
 * A database without a stored position from before the restore (nothing to compare).
 * A position that went back with the server while the destination holds nothing of the lost history any more: it cannot tell (a sink without
-  `NewestChangesAsync`; a JetStream subject shared with another database: a destination template whose database has no part of its own, warned at the
-  start; more than 100,000 messages of loads or of another identity behind the newest change, *measured*: found in 0.3 s on this host, a load of 101,000
+  `NewestChangesAsync`; a JetStream subject shared with another database, when the other's message is the newest or is met on the way back from a
+  message of another identity: a destination template whose database has no part of its own, warned at the start; more than 100,000 messages of loads or of another identity behind the newest change, *measured*: found in 0.3 s on this host, a load of 101,000
   rows), or what it held of the lost history is gone (a JetStream `MaxAge` or another limit took it: a restore to a backup older than that, or a database
   quiet for longer; deleted by hand). Then only the log is asked (a position beyond its end, or not of it, above), and every such database is logged
   at every start (`NOT COMPARED`; `logminer_databases_not_compared` and the health line). The Postgres sink keeps the newest change apart from the rows (`streams`), so a consumer's

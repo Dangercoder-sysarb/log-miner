@@ -247,8 +247,8 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
     /// <c>$JS.API.CONSUMER.CREATE</c>, <c>MSG.NEXT</c> and <c>DELETE</c> on the stream (docs/kubernetes.md). A fetch that delivers nothing before the window's
     /// end is waited for again, longer; one that still does not, or a database that takes longer than <see cref="LookBackTimeout"/> altogether, is no answer
     /// (<see cref="StreamHolding.Failure"/>): before, an empty fetch was taken for the end of the window, and an older change (or none) came back as the newest.
-    /// A subject is not an identity: two databases can share a sanitised one, so a message of another database (<c>lm-db</c>) makes the answer ambiguous
-    /// (left out: cannot tell).
+    /// A subject is not an identity: two databases can share a sanitised one, so a message of another database (<c>lm-db</c>) as the newest, or met on the
+    /// way back from another identity's, makes the answer ambiguous (left out: cannot tell); met on the way back from this identity's it is passed over.
     /// </summary>
     public async ValueTask<IReadOnlyDictionary<string, StreamHolding>> NewestChangesAsync(IReadOnlyDictionary<string, StreamQuery> streams, CancellationToken ct)
     {
