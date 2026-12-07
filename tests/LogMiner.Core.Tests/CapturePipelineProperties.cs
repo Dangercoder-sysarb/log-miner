@@ -95,13 +95,19 @@ public class CapturePipelineProperties
 
     /// <summary>Found by a review: a destination restored from an older backup while the spool still held changes a run with AckOn=Spooled had acknowledged
     /// because they were on its disk, with AckOn back at Delivered. The spool answered with those changes, so the stream went back to its safe position only,
-    /// and stored them behind the destination's new end before it was asked. The random rules lose behind a spool, but not while it holds such changes.</summary>
-    [Fact]
-    public void A_destination_restored_while_the_spool_holds_what_a_Spooled_run_left_gets_everything_again_in_order()
+    /// and stored them behind the destination's new end before it was asked. The random rules lose behind a spool, but not while it holds such changes.
+    /// With <paramref name="truncated"/> the log was released behind the safe position and backed up (truncated) before the restore: what the spool drops for
+    /// the database may have been its only copy, so it must be published again or be in a recorded gap.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_destination_restored_while_the_spool_holds_what_a_Spooled_run_left_gets_everything_again_in_order(bool truncated)
     {
         using var m = new PipelineMachine(useSpool: true, preexistingRows: 0, delayed: true, spoolDelivered: true);
-        m.DestinationRestoredWhileTheSpoolHoldsWhatASpooledRunLeft();
+        m.DestinationRestoredWhileTheSpoolHoldsWhatASpooledRunLeft(truncated);
         m.Settle();
+        // with the log truncated, what the stream goes back to is no longer in it: a recorded gap (Settle allows nothing missing outside one)
+        Assert.Equal(truncated, m.RecordedGaps.Any(g => g.Continuity == LogContinuity.Unknown));
     }
 
     /// <summary>
@@ -1394,7 +1400,7 @@ public class CapturePipelineProperties
         /// <summary>AckOn=Delivered: changes delivered, acknowledged and synced, with a receipt saved. Then AckOn=Spooled while the destination is down: more
         /// changes acknowledged on the spool's disk, the position past them with the receipt it had. The destination is restored from a backup that has its
         /// first change only, and AckOn is back at Delivered at the restart, the spool still holding what the Spooled run acknowledged.</summary>
-        public void DestinationRestoredWhileTheSpoolHoldsWhatASpooledRunLeft()
+        public void DestinationRestoredWhileTheSpoolHoldsWhatASpooledRunLeft(bool truncated)
         {
             for (var i = 0; i < 3; i++) _db.CommitNewInsert();
             for (var i = 0; i < 20 && PumpOnce(); i++) { }
@@ -1410,6 +1416,15 @@ public class CapturePipelineProperties
             for (var i = 0; i < 20 && PumpOnce(); i++) { }
             Flush();
             Assert.Equal(_db.LastReplicatedCommit, _capture.AcknowledgedCommit); // on the spool's disk only
+            if (truncated)
+            {
+                // release intervals pass (what is behind the safe position is released), and the log is backed up: what was released is gone from it
+                for (var look = 0; look < 2; look++) { _now += Interval; Flush(); }
+                var released = _db.ReleasedThrough;
+                _db.UntrackedTransaction();
+                _db.Truncate();
+                Assert.False(released.IsZero, "nothing was released before the backup of the log");
+            }
             Assert.True(_remote.LoseBeyondSync(_remote.Stored.Count - 1) > 0);
             _powerFailures++;
             Sync(async () => await _spool!.DisposeAsync());
@@ -2114,6 +2129,7 @@ public class CapturePipelineProperties
 
         public int Gaps => _gaps.Count;
         private readonly List<CaptureGap> _gaps = [];
+        public IReadOnlyList<CaptureGap> RecordedGaps => _gaps;
         private int _powerFailures;
 
         private sealed class GapRecorder(PipelineMachine m) : IGapLog
