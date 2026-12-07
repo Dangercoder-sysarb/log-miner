@@ -36,10 +36,19 @@ logminer creates the stream when it is missing (`ManageStream`, default `true`),
 | roll-ups | not allowed, unless `AllowRollup` (see [heartbeats](#heartbeats)) |
 
 A stream you manage yourself (`ManageStream=false`) must keep messages the same way: retention `limits`, and no limit per subject. A stream that removes
-messages by itself (interest or work-queue retention: what its consumers acknowledged; `max_msgs_per_subject`) removes changes logminer has
-acknowledged. Their log is then not released (`THE LOG OF n DATABASE(S) IS NOT RELEASED`, on every pass), and at a start a receipt whose message is not
-there any more cannot be told from a stream that lost it, so it is not compared (`NOT COMPARED`; on a stream kept by limits it is a loss: the database
-goes back and publishes again).
+messages by itself (interest or work-queue retention: what its consumers acknowledged; `max_msgs_per_subject`: the older messages of a subject) is not
+supported. logminer says so at every start and in every health line, as an error (`the stream ... removes messages by itself (...), which logminer does
+not support: ...`), and in the sink's health; it reads how the stream keeps messages at every connect, audit and check of receipts, so an edit of the
+stream is noticed. It cannot keep its promises on such a stream:
+
+- What the stream removes of what logminer acknowledged cannot be told from what it lost. At a start, a database whose receipt's message is not there any
+  more goes on from its position and is not compared (`NOT COMPARED` in the log, `logminer_databases_not_compared`): a loss of the stream's, such as its
+  tail after a power failure, is not noticed for it. (On a stream kept by limits that is a loss: the database goes back and publishes again.) A database
+  whose receipt's message is still there is compared as on any stream.
+- Before the log is released, the audit looks at the newest message logminer acknowledged of each database, and only at that one. A limit per subject
+  keeps the newest of a subject, so the log is released as on any stream, and what the limit removed is gone without a line: the error above is the only
+  sign. With interest or work-queue retention the release is refused (`THE LOG OF n DATABASE(S) IS NOT RELEASED`) whenever that newest message was
+  consumed already, which with consumers that keep up is most passes; while no consumer has taken it yet, the log is released.
 
 A message's subject is rendered from `LogMiner:Routing:DestinationTemplate`, by default `cdc.{server}.{db}.{schema}.{table}`; `{op}` is
 available too. For example: `cdc.sql01.lm_doc_sample.dbo.orders`. `{server}` is `LogMiner:ServerName`, the same for every instance that captures
