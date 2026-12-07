@@ -1049,20 +1049,24 @@ was gone after the first backup.
 Hegel's TooSlow health check (8 inputs in 30 s: slow cases are older than this work, on c8546fa the same seeds' slowest cases took up to 51 s), in one
 the coverage test met an order of delivery that is wrong (below). Hunting the random rules with seeds of their own (six of 300 cases) then found two
 failures of the model's own after the fix (c05cdc5: Settle stopped at a pump that held for the start point, so a load asked for meanwhile never ran;
-the heartbeats' check required what an `Earliest` start does not publish), and nothing in six more. On c05cdc5, six runs: four passed whole, in one the
-coverage test met the wrong order again, and in one the test host stood still in the coverage test for 20 minutes without using the processor (a pump
-waited for the spool's acknowledgement, and neither the model's 20 s limit nor the spool's own timed wait ended, read from a dump; it was ended by hand
-after 188 of the 195 tests had passed; not met again, cause not established). The coverage test met neither the open case nor a lost change.
+the heartbeats' check required what an `Earliest` start does not publish), and nothing in six more. On c05cdc5, six runs: four passed whole; in run 5
+the test host ran the coverage test for 20 minutes at almost no processor time and was ended by hand, 188 of the 195 tests run and passed (a dump showed
+a pump waiting for the spool's acknowledgement); in run 6 the coverage test failed within 73 s on an example the Hegel database held, most likely what
+run 5 had found and was shrinking (a case of it takes minutes): the wrong order again. The coverage test met neither the open case nor a lost change.
 **Open**, older than this work (each blob fails the same way on c8546fa, replayed there with the new invariant as a no-op so that the draws line up):
 * `out of order: 00000001:00000001:0010/0 after (00000001:00000002:000A, 0)`: a change stored at the destination after a newer one, behind a spool
   whose `AckOn` is switched at restarts (Spooled, Delivered, Spooled, Delivered after a crash), with sends that fail and a destination restored from an
   older backup. It has the shape of the switch from `Delivered` to `Spooled` under *Not covered* (*Backups and restores*); not shown to be it. Met by the
-  coverage test in 2 of 12 runs (the other one, `00000001:00000001:0017/0 after (00000001:00000002:0010, 0)`, left no blob); the blob of this one is
-  kept in the skipped fact `A_change_stored_after_a_newer_one_behind_a_spool_whose_AckOn_is_switched`.
+  coverage test in the first series' run 4 (`00000001:00000001:0017/0 after (00000001:00000002:0010, 0)`, no blob kept) and in the second series'
+  run 5 into run 6; the blob of that one is kept in the skipped fact `A_change_stored_after_a_newer_one_behind_a_spool_whose_AckOn_is_switched` (it
+  replays only while the model's rules and invariants stay as they are).
 * A run that ends with more log than its stream reads in 10 s (Settle's limit: four rows a pump behind a spool that acknowledges on delivery, the
   capture still reading and idle between pumps) is taken for 24 changes never delivered; and a final load that has 11 loads queued before it is
   taken for one that did not finish in 30 s. The first is the model's limit of time, not a loss (the pumps were still reading when it ran out); the
   second was not looked into further. Both were found by hunting under load.
+Also open: the model's completeness still excuses what was truncated before the first position was saved (`GoneBeforeStart`), although the engine
+now records a gap there (the fixed cases assert that gap; the random rules do not); and a start point whose LSN has slot 0 (not seen: `DBCC OPENTRAN`
+named slot 1 in every measurement) takes the start point itself, which no test reaches.
 Still open (read from the code, not tested): a restart from a stored start point is given no start point of its own, so the first transaction it
 acknowledges is held as the bookmark even when it began before SQL Server's oldest unreleased transaction (released before the start, spanning it): a
 later truncation would then be reported as a release by someone else (a false `Broken` gap). It needs a transaction that was released while one that
