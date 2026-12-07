@@ -219,8 +219,9 @@ SQL Server log ──read──> DatabaseCapture ──SendAsync──> [SpoolSi
    "The log scan number (56:232:1) passed to log scan in database '...' is not valid. This error may indicate data corruption ...", nothing released.
    The restore model's random rules then found a release there: a capture that outlived a whole-server restore saved its position before its run
    ended, and the model saved and released in one step, the transaction acknowledged before the newest, on a log that ends before it. The engine does
-   not send that: it saves positions apart from releases, and its release loop asks on a new connection whether SQL Server started again before it
-   releases; the model now saves only there, `A_capture_that_outlives_a_restore_releases_nothing_on_the_restored_server`). A
+   not normally send that: it saves positions apart from releases, and its release loop asks on a new connection whether SQL Server started again before
+   each pass (a pass already under way when it starts again can still send it: the Open item in section 6); the model now saves only there,
+   `A_capture_that_outlives_a_restore_releases_nothing_on_the_restored_server`, and so no longer exercises that release). A
    `Latest` start point names no transaction either (the record before the end of the log): `sp_repldone` at it was accepted on the lab and released
    nothing (*measured*: `log_end_lsn` was the first slot of a block, so the point was slot 0, where there is no record, and SQL Server's oldest
    unreleased transaction stayed); it is not made releasable any more, and what such a start passed over is released with the first transaction
@@ -1100,6 +1101,11 @@ newest stays the bookmark, which the hold check releases, as before, once it hol
 for the transaction before the newest (`MonitoringTests.The_log_of_a_database_that_went_quiet_after_a_catch_up_is_released_without_a_new_transaction`:
 1,000 rows of 4 KB in 50 transactions written while the service was stopped, SIMPLE recovery, checkpoints only after the catch-up): before, 9.2 MB held
 by REPLICATION, still 6.6 MB 90 s after the catch-up; after, 0.4 MB 12 s after it, below `MaxHeldLogMb` (the bookmark's release did not come into it).
+Still open (read from the code, not tested): what makes the catch-up releasable is the process's alone, in memory, and the release needs two looks and a
+save of the new safe position after the catch-up's checkpoint (about 12 s here, longer while release is withheld or fails). A process that ends in that
+window (a rollout that replaces the pod which just took over, a crash loop) leaves the next one the position and nothing releasable behind it: that
+log stays held until the next captured change, as before, and the hold check's release of the bookmark frees it only where the log begins in the
+bookmark's VLF. The remedy is the same: a captured change (`Heartbeat:ActionQuery`).
 The model: `After_a_catch_up_saved_in_one_checkpoint_the_log_is_released_without_a_new_transaction` (fails on the code before), and its invariants
 (nothing released beyond the durable position, only at a commit) over its random rules. Mutants (2 of 2 caught): the substitute only for a position that names no transaction (the code before:
 by that fixed case), and the substitute not required to be below the durable position (by
@@ -1299,9 +1305,10 @@ pod can read (not measured yet), or when the ~20 s catch-up after a takeover mat
   `/metrics` and over OTLP (one meter, the same names on both ways; the standby reports the log too, by the same statement as the hold check), with
   example alert rules and a runbook per alert: [monitoring.md](monitoring.md). Besides the size, how long a database has held more than `MaxHeldLogMb`
   (sampled; the alert takes the hour from Prometheus' history, which a restart of both pods does not start over) and how long a position the miner
-  made releasable has waited for `sp_repldone` (normally up to two release intervals) tell a log held *too long*. Two states keep log until a
-  database's next captured change, by the bookmark's design: no captured change yet, and quiet after a catch-up saved in one checkpoint
-  (`Heartbeat:ActionQuery` makes the change; [monitoring.md](monitoring.md#the-log-of-the-sql-server-instance-every-phase)).
+  made releasable has waited for `sp_repldone` (normally up to two release intervals) tell a log held *too long*. One state keeps log until a
+  database's next captured change, by the bookmark's design: no captured change yet. Quiet after a catch-up saved in one checkpoint is released by the
+  process that caught up, if it lives the few seconds that takes; otherwise it is held the same way (section 6, Open). `Heartbeat:ActionQuery` makes
+  the change ([monitoring.md](monitoring.md#the-log-of-the-sql-server-instance-every-phase)).
 * A stream that stops with `UndecodableChangeException` (a layout that cannot be derived) keeps its log. To give up the undecodable part:
   stop the service, `EXEC sp_repldone NULL, NULL, 0, 0, 1; EXEC sp_replflush` in that database, delete its row in `logminer.dbo.checkpoints`,
   start the service, request a historical load.

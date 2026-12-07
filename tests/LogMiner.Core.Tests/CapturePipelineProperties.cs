@@ -237,7 +237,8 @@ public class CapturePipelineProperties
     /// its run ends: nothing is released on the restored server. Found with the restore model's random rules (the coverage test; ReproduceFailure
     /// "AXicnYxRCgAgCEN92JfQgbr/xTKNID+d4OBtbInL8KdppAlwg4HEPWAVaAVU0NiY/9hRNDZ95AEq"): the model saved and released in one step there, and released the
     /// transaction acknowledged before the newest on a log that ends before it. SQL Server refuses that (error 9003, measured on lmlab2); the engine does
-    /// not send it: it saves positions apart from releases, and asks whether SQL Server started again before it releases.
+    /// not normally send it: it saves positions apart from releases, and asks whether SQL Server started again before each release pass (a pass already
+    /// under way when it starts again can still send it, docs/design.md section 6, Open; the model no longer exercises that release).
     /// </summary>
     [Fact]
     public void A_capture_that_outlives_a_restore_releases_nothing_on_the_restored_server()
@@ -2900,8 +2901,9 @@ public class CapturePipelineProperties
 
         /// <summary>
         /// What the engine does while its run outlives a restore of the server, before the run ends: a checkpoint may still be saved (positions are saved apart
-        /// from releases, CaptureEngine.CheckpointLoopAsync), and nothing is released (the release loop asks on a new connection whether SQL Server started
-        /// again before it releases, CaptureEngine.ReleaseLoopAsync, and the run ends instead). Found with the model: it saved and released in one step here,
+        /// from releases, CaptureEngine.CheckpointLoopAsync), and normally nothing is released (the release loop asks on a new connection whether SQL Server
+        /// started again before each pass, CaptureEngine.ReleaseLoopAsync, and the run ends instead; a pass already under way can still release, which this
+        /// model does not exercise: docs/design.md section 6, Open). Found with the model: it saved and released in one step here,
         /// and released the transaction acknowledged before the newest on the restored server, whose log ends before it (SQL Server refuses that: error 9003).
         /// </summary>
         private void SaveBeforeTheRunEnds() => Sync(() => CheckpointCoordinator.SaveAsync([_capture], _store, CancellationToken.None, _remote.ReceiptOf));

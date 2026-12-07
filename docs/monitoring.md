@@ -193,7 +193,11 @@ A database that went quiet after a catch-up saved in one checkpoint (after a tak
 transactions, about 30 MB, held for minutes): the miner made the previous saved position releasable and nothing more. It now makes the transaction
 acknowledged before the newest releasable too, so after a catch-up only the newest (the bookmark) stays, which the hold check releases, as before, once
 it holds more than `MaxHeldLogMb` (*measured* on the lab: 9.2 MB held before, still 6.6 MB 90 s after the catch-up; now 0.4 MB 12 s after it, below the
-limit, so the bookmark's release did not come into it).
+limit, so the bookmark's release did not come into it). Only by the process that caught up: what it made releasable is kept in memory, and the release
+takes two looks and a save after the catch-up's checkpoint (about 12 s there; longer while release is withheld or fails). A process that ends in that
+time (a rollout that replaces the pod which just took over, a crash loop) leaves that log held until the next captured change, as before, and the hold
+check's release of the bookmark frees it only where the log begins in the bookmark's VLF (read from the code, not tested). The remedy is the same
+captured change.
 
 **Held over the limit** (`logminer_log_held_over_limit_max_seconds`) is an age by sampling: from the first sample that saw a database over the limit, as
 long as no three samples in a row miss it (SQL Server names one wait reason, and that of a held log can change for a sample: one or two that miss are no
@@ -495,9 +499,9 @@ pods does not start it over, as it does the age a process reports). Normally a b
 * Is release withheld or failing? [LogMinerReleaseBlocked](#logminerreleaseblocked), [LogMinerReleaseLag](#logminerreleaselag).
 * Do log backups fail? SQL Server names one wait reason, and while log backups fail it may still say REPLICATION: `logminer_log_wait_databases{reason="log_backup"}`,
   `logminer_log_backup_age_max_seconds`, the backup jobs ([LogMinerLogBackupsNotRunning](#logminerlogbackupsnotrunning)).
-* A database whose CDC tables had no captured change since logminer took it on: this does not end by itself
-  ([REPLICATION as such is normal](#the-log-of-the-sql-server-instance-every-phase)). The remedy is a captured change: `Heartbeat:ActionQuery`, a statement
-  that changes a CDC-enabled table in every database once per interval.
+* A database whose CDC tables had no captured change since logminer took it on, or one that went quiet after a catch-up whose process ended within
+  seconds of it (a rollout, a crash loop): this does not end by itself ([REPLICATION as such is normal](#the-log-of-the-sql-server-instance-every-phase)).
+  The remedy is a captured change: `Heartbeat:ActionQuery`, a statement that changes a CDC-enabled table in every database once per interval.
 * In the database: `DBCC OPENTRAN` shows the oldest unreleased replicated transaction; `SELECT log_reuse_wait_desc FROM sys.databases`.
 * Never `sp_repldone`, never CDC off ([Runbook](#runbook)).
 
@@ -620,4 +624,5 @@ round of bookmark checks is not tested at that size), SQL Server on Windows. `Lo
 measured; nor is it measured that a JetStream destination that stops acknowledging trips `LogMinerSinkUnhealthy` (the sink breaks such a connection
 after `AckTimeoutSeconds`: read from the code). The state that keeps log until the next captured change (no captured change yet) is the engine's
 design; the review measured it, and whether the engine should release that log by itself is open. The other one the review measured (quiet after a
-catch-up) is released since (`MonitoringTests`).
+catch-up) is released since (`MonitoringTests`), by the process that caught up: one that ends within seconds of it leaves the log held as before (read
+from the code, not tested).
