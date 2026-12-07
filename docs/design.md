@@ -936,8 +936,9 @@ the log was re-read after a restart, or a sink failure during a checkpoint save,
 truncation a gap that was none); a restart right after a truncated position forgot that transactions were cut and published the rest of one; when
 the destination lost what it had acknowledged before there was a safe position, the gap that was recorded reached up to the lost position only, and
 changes behind it that somebody else had released meanwhile were missing outside any recorded gap (the branch is hard to reach: a read of the engine
-always returns the record it starts at, so a stream has a safe position from its first read on); while log backups failed, SQL Server still said
-REPLICATION and the hold check released the bookmark (nothing lost; a later truncation could not be verified); a gap the engine records itself (a
+always returns the record it starts at, so a stream has a safe position from its first read on; the model reached it at the start of an empty log,
+which SQL Server's never is, and now through a position written back after a destination's loss, which has none until two looks have passed);
+while log backups failed, SQL Server still said REPLICATION and the hold check released the bookmark (nothing lost; a later truncation could not be verified); a gap the engine records itself (a
 database found restored, a destination that lost what it acknowledged) was counted neither in `logminer_gaps_total` nor in the health line (recorded
 and logged as critical all the same; an alert on the counter would not have fired); after a whole-server restore what was
 written was published under ids and positions used before, and lost without a gap, and a destination restored from a backup older than the safe

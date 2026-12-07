@@ -384,9 +384,10 @@ public class CapturePipelineProperties
         Assert.Equal(1, m.Gaps);
     }
 
-    /// <summary>Found by the model: a load's markers are acknowledged before any log was read, so the position that is saved has no safe position to go
-    /// back to, and the destination loses them in a power failure. What the engine does then (CaptureEngine.CheckReceiptsAsync): a gap of unknown
-    /// extent is recorded, everything SQL Server still holds is published again, and the load is requested again.</summary>
+    /// <summary>Found by the model: the position that is saved has no safe position to go back to (then a load's markers acknowledged before any log was
+    /// read, which only the model's empty log allowed; now a position written back after a destination's loss, which has none until two looks have
+    /// passed), and the destination loses everything it holds of the stream. What the engine does then (CaptureEngine.CheckReceiptsAsync): a gap of
+    /// unknown extent is recorded, everything SQL Server still holds is published again, and the load is requested again.</summary>
     [Fact]
     public void What_is_lost_before_there_is_a_safe_position_is_published_again()
     {
@@ -394,6 +395,22 @@ public class CapturePipelineProperties
         m.LostBeforeThereIsASafePosition();
         m.Settle();
         Assert.Equal(1, m.Gaps);
+    }
+
+    /// <summary>
+    /// Found with the model's random rules (ReproduceFailure "AXichU45DoAwDLNBXWBi4ZBg45fwMl5HIXXaoVIVRXZSx/UNgLEwxMZpEAxIYugieT5KW14Gi+ZVt51Bb/CbelGiOf8V6opDxpsb/8+syz3HJLITDSlE2mnc1Y/HlEVt2cSyQcnLjWyUIM3hBQHtBOg="),
+    /// a false alarm of the model: its log was empty before the first write and said that its oldest record was its end. A load's markers acknowledged
+    /// before anything was written and lost by the destination made the stream start over from where the log begins, that is at its end, and the next
+    /// start took the position for one beyond the end of the log: a server that went back. SQL Server's log is never empty, nor is the model's now: the
+    /// first read returns a record, the stream has a safe position from it on, and goes back there.
+    /// </summary>
+    [Fact]
+    public void A_destination_that_lost_what_it_acknowledged_before_anything_was_written_is_no_server_that_went_back()
+    {
+        using var m = new PipelineMachine(useSpool: false, preexistingRows: 0, delayed: true);
+        m.LostBeforeAnythingWasWrittenAndStartedTwice();
+        m.Settle();
+        Assert.Equal(0, m.Gaps);
     }
 
     /// <summary>Found with the model: the same, and somebody else has released the log meanwhile, also beyond the position, and it was truncated. The gap
@@ -738,7 +755,15 @@ public class CapturePipelineProperties
         private ulong _nextXid = 0x400;
         private int _nextId = 1, _nextValue = 1;
 
-        public SimulatedLog(Func<Lsn> durableCommit) => _durableCommit = durableCommit;
+        /// <summary>SQL Server's log is never empty: it holds at least its active part (a checkpoint's records, say), so log_min_lsn is a record before
+        /// log_end_lsn. An empty simulated log said that its oldest record was its end: a stream started over from where the log begins (the destination
+        /// lost what it acknowledged before anything was read) was at the end of the log, and the next start took that for a server that went back (found
+        /// with the model's random rules: a false alarm).</summary>
+        public SimulatedLog(Func<Lsn> durableCommit)
+        {
+            _durableCommit = durableCommit;
+            Append(new LogRecord { Lsn = Next(), Operation = LogOperation.Other, Context = LogContext.Null, TransactionId = 0 });
+        }
 
         public List<Expected> Expected { get; } = [];
         public Lsn ReleasedThrough { get; private set; }
@@ -2058,18 +2083,30 @@ public class CapturePipelineProperties
             _capture = NewCapture();
         }
 
-        /// <summary>A load of an empty table in an empty log: its markers are acknowledged before anything was read, and changes after them, before the
-        /// first look; then the power fails. <paramref name="releasedByOthers"/>: before that, somebody else released the log, also two changes behind the
-        /// position that were not read yet, and it was truncated.</summary>
+        /// <summary>A position without a safe one: four changes, each looked at twice, then the destination is restored from a backup that has the first only,
+        /// and the stream goes back to that change's transaction (the position written back has no safe position until two looks have passed). A load and
+        /// three changes are published again and saved, before the first look; then the destination loses everything it holds of the stream (restored once
+        /// more, from a backup older still). <paramref name="releasedByOthers"/>: before that, somebody else released the log, also two changes behind the
+        /// position that were not read yet, and it was truncated. (Before SQL Server's log was never empty in the model, this began with a load of an empty
+        /// table in an empty log, acknowledged before anything was read. A stream that starts without a position has a safe one from its first read on: a
+        /// read returns the record it starts at.)</summary>
         public void LostBeforeThereIsASafePosition(bool releasedByOthers = false)
         {
+            for (var i = 0; i < 4; i++)
+            {
+                _db.CommitNewInsert();
+                PumpOnce();
+                for (var look = 0; look < 2; look++) { _remote.Sync(); _now += Interval; Flush(); }
+            }
+            Assert.Equal(3, _remote.LoseBeyondSync(3));
+            _powerFailures++;
+            _capture = NewCapture();
+            Assert.True(_store.Last is { Safe: null, LastBeginLsn.IsZero: true }, $"the premise: back to the first change's transaction, without a safe position: {_store.Last}");
             _capture.RequestSnapshot(NewSnapshot($"s{++_snapshotCount}", 3));
-            while (PumpOnce()) { }
-            Flush();
             for (var i = 0; i < 3; i++) _db.CommitNewInsert();
             while (PumpOnce()) { }
             Flush();
-            Assert.Null(_capture.Durable!.Safe); // the premise
+            Assert.True(_capture.Durable is { Safe: null } d && d.LastCommitLsn == _db.LastReplicatedCommit, $"the premise: published again and saved, before a safe position: {_capture.Durable}");
             if (releasedByOthers)
             {
                 for (var i = 0; i < 2; i++) _db.CommitNewInsert();
@@ -2077,9 +2114,25 @@ public class CapturePipelineProperties
                 _db.UntrackedTransaction();
                 _db.Truncate();
             }
+            Assert.True(_remote.LoseBeyondSync(_remote.Stored.Count) > 0);
+            _powerFailures++;
+            var reached = Coverage.TryGetValue("lost-before-safe", out var n) ? n : 0;
+            _capture = NewCapture();
+            Assert.True(Coverage.TryGetValue("lost-before-safe", out var now) && now > reached, "the premise: nothing to go back to");
+        }
+
+        /// <summary>A load of an empty table before anything else was written: its markers are acknowledged and saved with a receipt; the destination loses
+        /// them (power), and the miner starts again, and again before anything more is read.</summary>
+        public void LostBeforeAnythingWasWrittenAndStartedTwice()
+        {
+            _capture.RequestSnapshot(NewSnapshot($"s{++_snapshotCount}", 3));
+            while (PumpOnce()) { }
+            Flush();
+            Assert.NotNull(_store.Last?.Receipt); // the premise: the markers were acknowledged, and saved with the destination's receipt
             Assert.True(_remote.LoseTail(12) > 0);
             _powerFailures++;
             _capture = NewCapture();
+            _capture = NewCapture(); // compared with the log once more: never a server that went back
         }
 
         public void TruncateBeforeTheFirstRead(bool releasedByOthers)
