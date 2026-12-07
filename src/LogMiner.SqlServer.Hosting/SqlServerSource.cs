@@ -93,6 +93,8 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
     private readonly ILogger _log = context.Log;
     private readonly LogHolds _holds = holds ?? new LogHolds(settings.MaxHeldLogMb, BuildFilter(settings.Databases, settings.ExcludeDatabases));
     private readonly AvailabilityGroupCheck _availability = availability ?? AvailabilityGroupCheck.ForServer(connectionString);
+    /// <summary>The check of availability groups this run makes (the provider gives every run of the process the same one).</summary>
+    internal AvailabilityGroupCheck Availability => _availability;
     private readonly TimeSpan _holdCheck = TimeSpan.FromSeconds(Math.Max(1, settings.HoldCheckIntervalSeconds));
     private CaptureEngine? _engine;
     private DoorbellSignal? _signal;

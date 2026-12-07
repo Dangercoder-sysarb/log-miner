@@ -156,6 +156,25 @@ public sealed class AvailabilityGroupTests : IAsyncLifetime
         Assert.Equal(0, check.InAvailabilityGroup);
     }
 
+    /// <summary>Once per process holds because the provider gives every run of the process the same check (each run is a new source); another process
+    /// (another provider) has its own.</summary>
+    [Fact]
+    public void Every_run_of_a_process_has_the_same_check()
+    {
+        var section = new ConfigurationBuilder()
+            .AddInMemoryCollection([new("LogMiner:ServerName", "ag"), new("LogMiner:ConnectionString", "Data Source=127.0.0.1,1;Initial Catalog=master;Encrypt=false")]).Build().GetSection("LogMiner");
+        var context = new SourceContext
+        {
+            Settings = section, Section = section.GetSection("Source:Sqlserver"), Loggers = Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+            Log = Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance,
+        };
+        var provider = new SqlServerSourceProvider();
+        var (first, second) = ((SqlServerSource)provider.Create(context), (SqlServerSource)provider.Create(context)); // nothing connects before a start
+        Assert.NotSame(first, second);
+        Assert.Same(first.Availability, second.Availability);
+        Assert.NotSame(first.Availability, ((SqlServerSource)new SqlServerSourceProvider().Create(context)).Availability);
+    }
+
     /// <summary>The gauge is there once a check has answered, 0 included; not before, and not after a check that did not answer.</summary>
     [Fact]
     public void The_gauge_is_there_only_with_a_count()

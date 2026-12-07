@@ -52,7 +52,7 @@ public sealed class AvailabilityGroupCheck
         await conn.OpenAsync(ct);
         await using var cmd = new SqlCommand("""
             SELECT ISNULL(CONVERT(int, SERVERPROPERTY('IsHadrEnabled')), 0), ISNULL(CONVERT(int, SERVERPROPERTY('IsClustered')), 0);
-            SELECT d.name, CONVERT(bit, CASE WHEN d.database_id = DB_ID(@state) THEN 1 ELSE 0 END) FROM sys.databases d WHERE d.replica_id IS NOT NULL;
+            SELECT d.name, CONVERT(bit, CASE WHEN @state IS NOT NULL AND d.database_id = DB_ID(@state) THEN 1 ELSE 0 END) FROM sys.databases d WHERE d.replica_id IS NOT NULL;
             """, conn) { CommandTimeout = seconds };
         cmd.Parameters.Add(new SqlParameter("@state", System.Data.SqlDbType.NVarChar, 128) { Value = (object?)stateDatabase ?? DBNull.Value });
         await using var r = await cmd.ExecuteReaderAsync(ct);
