@@ -563,6 +563,29 @@ public class CapturePipelineProperties
         Assert.Equal(0, m.Gaps);
     }
 
+    /// <summary>
+    /// Found by a review: the start point is durable, somebody else releases the log and it is backed up beyond the start point, and changes follow that the
+    /// destination refuses. The first read records the gap and goes on from where the log begins; nothing is acknowledged, so the position saved keeps the
+    /// start point's restart (PendingCheckpoint), and every reset (a fault, or <paramref name="newProcess"/>: a new process) read from where the log begins,
+    /// found it beginning after the start point and recorded the same gap again: a row in the gaps table, a critical line and possibly a load each time, at
+    /// the fault backoff for as long as the destination refused. Where reading resumed after the gap is part of the saved position: what lies before it is in
+    /// the gap already. (Without a gap to remember, a Latest start, <paramref name="preexisting"/> 3, and an Earliest one, 0, behave alike.)
+    /// </summary>
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(0, true)]
+    [InlineData(3, false)]
+    [InlineData(3, true)]
+    public void A_start_point_the_log_was_truncated_past_is_one_gap_however_often_reading_starts_again(int preexisting, bool newProcess)
+    {
+        using var m = new PipelineMachine(useSpool: false, preexistingRows: preexisting);
+        var trace = m.StartPointTruncatedWhileTheDestinationRefuses(pumps: 8, newProcess);
+        Assert.True(m.Gaps == 1, $"{m.Gaps} gaps while the destination refused: {trace}");
+        m.HealTheDestination();
+        m.Settle();
+        Assert.True(m.Gaps == 1 && m.Delivered == 2, $"{m.Gaps} gaps, {m.Delivered} delivered: {trace}");
+    }
+
     /// <summary>Found by the model: the start point of a "Latest" start is durable, and before the first read somebody else releases the log and it is
     /// truncated. The read then begins behind the changes that are gone, which must be reported.</summary>
     [Theory]
@@ -2073,6 +2096,36 @@ public class CapturePipelineProperties
             _db.Truncate();
             Assert.True(_db.Oldest > _db.BeginOf(delete) == releasedByOthers, $"the premise: the delete is gone from the log (or not): the log begins at {_db.Oldest}");
         }
+
+        /// <summary>The start point is durable; an insert, then somebody else releases the log and it is backed up beyond the start point; two inserts follow,
+        /// and the destination refuses <paramref name="pumps"/> sends, a checkpoint after each pump (<paramref name="newProcess"/>: halfway the process ends).
+        /// Returns the gaps counted after each pump.</summary>
+        public string StartPointTruncatedWhileTheDestinationRefuses(int pumps, bool newProcess)
+        {
+            SaveTheStartPoint();
+            var start = _store.Last!;
+            _db.CommitNewInsert();
+            _db.ForeignRelease();
+            _db.UntrackedTransaction();
+            _db.Truncate();
+            Assert.True(_db.Oldest > new Lsn(start.LastCommitLsn.Vlf, start.LastCommitLsn.Block, (ushort)(start.LastCommitLsn.Slot + 1)), $"the premise: the log begins after the start point {start.LastCommitLsn}: at {_db.Oldest}");
+            for (var i = 0; i < 4; i++) _db.UntrackedTransaction(); // more than one read: a reset reads from where the log begins again
+            _db.CommitNewInsert();
+            _db.CommitNewInsert();
+            for (var i = 0; i < 4; i++) _db.UntrackedTransaction();
+            _remote.Script(Enumerable.Repeat(SinkOutcome.Throw, pumps));
+            var trace = new System.Text.StringBuilder();
+            for (var i = 0; i < pumps; i++)
+            {
+                if (newProcess && i == pumps / 2) Crash(null!);
+                PumpOnce();
+                Flush();
+                trace.Append(System.Globalization.CultureInfo.InvariantCulture, $"{_gaps.Count} ");
+            }
+            return trace.Append(System.Globalization.CultureInfo.InvariantCulture, $"(saved: {_store.Last?.Serialize()})").ToString();
+        }
+
+        public void HealTheDestination() => _remote.Heal();
 
         public void FaultWhileACheckpointIsSaved()
         {

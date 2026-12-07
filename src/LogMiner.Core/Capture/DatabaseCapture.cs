@@ -667,10 +667,13 @@ public sealed class DatabaseCapture
         {
             rows++;
             // Only the start point is durable, and the read began wherever the log begins now. The log has no holes, so it must reach back to that
-            // point; otherwise somebody else released it before the first read.
+            // point; otherwise somebody else released it before the first read. Or to where reading resumed after a truncation that was dealt with
+            // (ResumeAfterTruncationAsync: a gap, or nothing lost): while nothing is acknowledged since the start point the position saved keeps its restart
+            // (PendingCheckpoint) with where reading resumed, and every fault or new process read from where the log begins, found it after the start point
+            // and recorded the same gap again, at the fault backoff for as long as the destination refused (found by a review).
             if (rows == 1 && _scanFrom is null && _skipThrough.IsZero && !_silent)
                 lock (_gate) if (_durable is null && _baseline is null) _safe ??= new SafePosition(r.Lsn, default, default, false); // this is where the stream begins
-            if (rows == 1 && _scanFrom is null && !_skipThrough.IsZero && r.Lsn > new Lsn(_skipThrough.Vlf, _skipThrough.Block, (ushort)(_skipThrough.Slot + 1)))
+            if (rows == 1 && _scanFrom is null && !_skipThrough.IsZero && r.Lsn > new Lsn(_skipThrough.Vlf, _skipThrough.Block, (ushort)(_skipThrough.Slot + 1)) && r.Lsn > _resumedAt)
                 throw new LogTruncatedException(_skipThrough, r.Lsn);
             lock (_gate)
             {

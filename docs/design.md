@@ -304,7 +304,9 @@ Both starts know where SQL Server holds the log from (the engine asks it: `Captu
 `REPL_NONDIST_OLD_LSN`), else the end of the log. That is the **start point**, and **nothing is published until it is a durable checkpoint**. A run that
 ends or faults after it published something reads again from there, and a start point whose log was truncated (released by someone else, or for `Latest`
 ordinarily: nothing holds it yet) is a recorded gap: the log has no holes, so the first record that is read must reach back to it (found by the pipeline
-model; before, those changes were lost without a word).
+model; before, those changes were lost without a word). It is one gap: where reading resumed after it is saved with the position, and a read that begins
+there again (a fault or a new process while nothing is acknowledged, so the position keeps the start point's restart) is no new truncation. Found by a
+review: the same gap was recorded at every fault while the destination refused, at the fault backoff (`CapturePipelineProperties`, a fixed case).
 `Earliest` publishes every transaction SQL Server holds; what committed before its oldest unreleased transaction was released already and is not
 published. It used to publish whatever the log still had, at once, and saved nothing before a change was acknowledged: a fault in that time went back to
 wherever the log began by then, a new process to wherever SQL Server said then, and a delete that somebody else released and that was backed up meanwhile
