@@ -74,6 +74,9 @@ public sealed class DatabaseCapture
     private Lsn _skipThrough;
     private bool _silent;
     private Lsn _ackedCommit, _ackedBegin;
+    /// <summary>The transaction acknowledged before the newest one (<see cref="_ackedCommit"/>), when there is one since the capture began or was rewound: what
+    /// a durable position beyond it may release when the durable position before names no transaction (<see cref="MarkDurable"/>).</summary>
+    private (Lsn Begin, Lsn Commit)? _ackedBefore;
     private bool _held;
     private readonly Lsn _holdFrom;
     private Lsn _fullRelease;
@@ -378,6 +381,7 @@ public sealed class DatabaseCapture
             _skipThrough = cp.LastCommitLsn;
             _ackedCommit = cp.LastCommitLsn;
             _ackedBegin = cp.LastBeginLsn;
+            _ackedBefore = null;
             _held = cp.Held;
             if (cp.ResumedAt > _resumedAt) (_resumedAt, _resumedInGap) = (cp.ResumedAt, cp.ResumedInGap);
             _silent = false;
@@ -389,6 +393,7 @@ public sealed class DatabaseCapture
             _settledAt = default;
             _skipThrough = default;
             _ackedCommit = _ackedBegin = default;
+            _ackedBefore = null;
             _held = false;
             _silent = _start == StartPosition.Latest;
         }
@@ -470,11 +475,21 @@ public sealed class DatabaseCapture
                 _dirty = true; // publishing was held for this: pump again
                 _safe ??= new SafePosition(cp.RestartLsn, cp.LastCommitLsn, cp.LastBeginLsn, cp.Held); // nothing was published before it
             }
-            // the previous position may be released now; the newest transaction stays, as the bookmark, unless a full release was asked for
+            // The previous position may be released now; the newest transaction stays, as the bookmark, unless a full release was asked for. Only a
+            // transaction can be released: sp_repldone refuses a position that is no commit ("The specified LSN ... for repldone log scan is not a
+            // replicated commit record", measured), and a position written back to read a transaction again from its beginning (Reconciliation.AfterLoss:
+            // its last acknowledged commit is the record before that transaction's commit) names none. Made releasable, it was refused at every release
+            // interval until the next transaction, and a quiet database kept its log held (found after the review of the reconciliation). The transaction
+            // acknowledged before the newest takes its place, when this position is beyond it.
             if (_durable is { } old && !old.LastCommitLsn.IsZero && old.LastCommitLsn < cp.LastCommitLsn)
             {
-                _releasable = (old.LastBeginLsn, old.LastCommitLsn);
-                WaitsForRelease(old.LastCommitLsn, now);
+                (Lsn Begin, Lsn Commit)? release = !old.LastBeginLsn.IsZero ? (old.LastBeginLsn, old.LastCommitLsn)
+                    : _ackedBefore is { } before && before.Commit < cp.LastCommitLsn ? before : null;
+                if (release is { } r && (_releasable is not { } current || r.Commit > current.Commit))
+                {
+                    _releasable = r;
+                    WaitsForRelease(r.Commit, now);
+                }
             }
             if (cp.LastCommitLsn > _ackedCommit)
             {
@@ -482,7 +497,7 @@ public sealed class DatabaseCapture
                 (_ackedCommit, _ackedBegin, _held) = (cp.LastCommitLsn, cp.LastBeginLsn, cp.Held);
                 _skipThrough = cp.LastCommitLsn;
             }
-            if (!cp.Held && !_fullRelease.IsZero && _fullRelease == cp.LastCommitLsn)
+            if (!cp.Held && !_fullRelease.IsZero && _fullRelease == cp.LastCommitLsn && !cp.LastBeginLsn.IsZero)
             {
                 _releasable = (cp.LastBeginLsn, cp.LastCommitLsn);
                 WaitsForRelease(cp.LastCommitLsn, now);
@@ -984,6 +999,10 @@ public sealed class DatabaseCapture
                 // re-reading behind the restart point passes over what was published before: that must not take the position back
                 if (lastTxn.Commit > _ackedCommit)
                 {
+                    // the transaction acknowledged before the new newest one: of this batch, or the newest before it (not a position that names none)
+                    var before = batch.LastOrDefault(r => !r.IsSnapshot && r.Commit < lastTxn.Commit);
+                    if (before is not null) _ackedBefore = (before.Begin, before.Commit);
+                    else if (!_ackedBegin.IsZero && !_ackedCommit.IsZero) _ackedBefore = (_ackedBegin, _ackedCommit);
                     _held = lastTxn.Begin >= _holdFrom; // a new newest transaction: not released by us
                     _ackedCommit = lastTxn.Commit;
                     _ackedBegin = lastTxn.Begin;

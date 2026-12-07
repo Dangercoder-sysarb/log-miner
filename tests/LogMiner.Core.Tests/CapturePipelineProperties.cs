@@ -230,6 +230,22 @@ public class CapturePipelineProperties
         Assert.Equal(0, m.Gaps);
     }
 
+    /// <summary>
+    /// The same: the stream goes back to the transaction of the newest change the destination still has, and publishes it again. The position written
+    /// back names no transaction (its last acknowledged commit is the record before that change's commit), and SQL Server refuses to release at it; once
+    /// what was published again is durable, the log is released up to the transaction before the newest, without a new one. Found after the review of the
+    /// reconciliation (before, that position was made releasable: every release was refused until the next transaction, and a quiet database kept its log
+    /// held; PostgresSinkTests.What_an_older_backup_lost_is_published_again failed in about a third of runs).
+    /// </summary>
+    [Fact]
+    public void After_a_destination_restored_from_an_older_backup_the_log_is_released_again_without_a_new_transaction()
+    {
+        using var m = new PipelineMachine(useSpool: false, preexistingRows: 0, maxRows: 40, delayed: true);
+        m.LostMoreThanTheSafeWindow(truncated: false);
+        m.Settle();
+        m.ReleasedAgainWithoutANewTransaction();
+    }
+
     /// <summary>The same, and the log was released behind the safe position and backed up meanwhile: what the destination lost and the log no longer has
     /// is inside a recorded gap (Unknown, with a load); the rest is published again.</summary>
     [Fact]
@@ -1084,6 +1100,9 @@ public class CapturePipelineProperties
         public Lsn LastReplicatedCommitNot(Func<Lsn, bool> excluded) => _replicatedCommits.LastOrDefault(c => !excluded(c.Commit)).Commit;
 
         public Lsn LastReplicatedCommit => _replicatedCommits.Count == 0 ? default : _replicatedCommits[^1].Commit;
+
+        /// <summary>The replicated commit before <paramref name="commit"/> (zero: none).</summary>
+        public Lsn ReplicatedCommitBefore(Lsn commit) => _replicatedCommits.LastOrDefault(c => c.Commit < commit).Commit;
         public void NewTransaction(int rows, bool ddl)
         {
             var t = BeginTxn();
@@ -1182,10 +1201,22 @@ public class CapturePipelineProperties
         /// swallows release errors - an assertion thrown here would never reach the test).</summary>
         public string? ReleaseViolation { get; private set; }
 
+        /// <summary>The first sp_repldone that SQL Server refuses: beyond what is released, at a record that is no commit ("The specified LSN
+        /// {00000038:00000150:0002} for repldone log scan is not a replicated commit record", measured on the lab with the position written back to read a
+        /// transaction again from its beginning). A commit behind what is released is a no-op (experiments/08); one that is not replicated is taken here
+        /// (not measured; nothing the miner releases is one).</summary>
+        public string? ReleaseRefused { get; private set; }
+
         public Task ReleaseAsync(DatabaseRef database, Lsn beginLsn, Lsn commitLsn, CancellationToken ct)
         {
             var durable = _durableCommit();
             if (commitLsn > durable) ReleaseViolation ??= $"sp_repldone({commitLsn}) beyond the durable checkpoint {durable}";
+            if (commitLsn > ReleasedThrough && !_replicatedCommits.Any(c => c.Commit == commitLsn) && !(_log.Count > 0 && commitLsn < _log[0].Lsn)
+                && !_log.Any(r => r.Lsn == commitLsn && r.Operation == LogOperation.CommitXact))
+            {
+                ReleaseRefused ??= $"sp_repldone({beginLsn}, {commitLsn}) refused: no commit there (released through {ReleasedThrough})";
+                return Task.FromException(new InvalidOperationException($"The specified LSN {commitLsn} for repldone log scan is not a replicated commit record."));
+            }
             if (commitLsn > ReleasedThrough) ReleasedThrough = commitLsn;
             return Task.CompletedTask;
         }
@@ -2125,6 +2156,20 @@ public class CapturePipelineProperties
         [Invariant]
         public void Log_is_never_released_beyond_the_durable_checkpoint(TestCase tc) => Assert.Null(_db.ReleaseViolation);
 
+        /// <summary>Only at a transaction: SQL Server refuses a position that is no commit, and what such a position held back stays held.</summary>
+        [Invariant]
+        public void Log_is_released_only_at_a_commit(TestCase tc) => Assert.Null(_db.ReleaseRefused);
+
+        /// <summary>Release intervals pass with nothing new written (the destination synced): the log is released up to the transaction before the newest
+        /// (the bookmark), and SQL Server refused nothing on the way.</summary>
+        public void ReleasedAgainWithoutANewTransaction()
+        {
+            for (var look = 0; look < 4; look++) { _remote.Sync(); _now += Interval; Flush(); }
+            Assert.Null(_db.ReleaseRefused);
+            var before = _db.ReplicatedCommitBefore(_db.LastReplicatedCommit);
+            Assert.True(_db.ReleasedThrough >= before, $"released through {_db.ReleasedThrough}, the transaction before the newest is {before}; durable {_store.Last?.LastCommitLsn}, safe {_store.Last?.Safe?.CommitLsn}");
+        }
+
         [Invariant]
         public void The_durable_position_never_moves_back(TestCase tc) => Assert.Null(_store.Regression);
 
@@ -2599,6 +2644,7 @@ public class CapturePipelineProperties
             var missing = _db.Expected.Where(e => !InGap(e.CommitLsn) && !delivered.Contains((e.CommitLsn, e.Seq, e.Op, e.Id, e.Before, e.After))).ToList();
             Assert.True(missing.Count == 0, $"{missing.Count} change(s) of the database's history never delivered, first: {missing.FirstOrDefault()}; {_restores} restore(s), gaps: {string.Join(" | ", _gaps)}");
             Assert.True(_handedOver is null, _handedOver);
+            Assert.True(_db.ReleaseRefused is null, _db.ReleaseRefused);
         }
 
         public void Dispose() => _remote.Shutdown();

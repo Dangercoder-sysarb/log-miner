@@ -551,11 +551,27 @@ public sealed class PostgresSinkTests(ITestOutputHelper output) : IAsyncLifetime
         Assert.NotNull(unreachable.Health.LastError);
     }
 
+    /// <summary>What the engine logs at warning and above.</summary>
+    private sealed class Warnings : Microsoft.Extensions.Logging.ILogger
+    {
+        private readonly System.Collections.Concurrent.ConcurrentQueue<string> _lines = new();
+        public IReadOnlyCollection<string> Lines => _lines;
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => logLevel >= Microsoft.Extensions.Logging.LogLevel.Warning;
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (IsEnabled(logLevel)) _lines.Enqueue($"{logLevel}: {formatter(state, exception)}{(exception is null ? "" : $" ({exception.Message})")}");
+        }
+    }
+
     /// <summary>
     /// SQL Server and the miner, and a Postgres restored from an older backup while they run (rows, receipts and identity as they were then, the
     /// identity ahead as after a crash). The position, durable, is behind rows 4 and 5; the destination is not. The audit notices before the log behind
     /// them is released and nothing is stored on top; the run ends, as the host ends one whose sink failed, and the next run publishes them again by
-    /// itself from the safe position, whose log SQL Server still has. As the JetStream power-failure test, with a restore for the power failure.
+    /// itself, from the safe position or from the transaction of row 3 (the newest change Postgres still has), whose log SQL Server still has. As the
+    /// JetStream power-failure test, with a restore for the power failure. No release is refused: a position written back to read row 3's transaction
+    /// again names no transaction, and was made releasable, so sp_repldone refused every release (`sp_repldone failed ...`) until the next transaction,
+    /// and the log was released only after it (found after the review of the reconciliation: this test failed in about a third of runs).
     /// </summary>
     [Fact]
     public async Task What_an_older_backup_lost_is_published_again()
@@ -565,6 +581,7 @@ public sealed class PostgresSinkTests(ITestOutputHelper output) : IAsyncLifetime
         try
         {
             var store = new LogMiner.Pipeline.MemoryCheckpointStore();
+            var warnings = new Warnings();
             async Task<(LogMiner.SqlServer.CaptureEngine Engine, PostgresSink Sink)> RunAsync()
             {
                 var sink = Sink();
@@ -572,7 +589,7 @@ public sealed class PostgresSinkTests(ITestOutputHelper output) : IAsyncLifetime
                 {
                     ConnectionString = TestServer.ConnectionString(), DatabaseFilter = n => n == db, Workers = 1, CheckpointInterval = TimeSpan.FromMilliseconds(50), ReleaseInterval = TimeSpan.FromSeconds(2),
                     Settings = new LogMiner.Capture.CaptureSettings { StartPosition = LogMiner.Capture.StartPosition.Latest }, SweepInterval = TimeSpan.FromSeconds(1), HoldCheckInterval = TimeSpan.FromHours(1),
-                }, new LogMiner.SqlServer.DmvPollSignal(TestServer.ConnectionString(), TimeSpan.FromMilliseconds(5)), new EventEncoder(new EncoderOptions { ServerName = "it" }), sink, store);
+                }, new LogMiner.SqlServer.DmvPollSignal(TestServer.ConnectionString(), TimeSpan.FromMilliseconds(5)), new EventEncoder(new EncoderOptions { ServerName = "it" }), sink, store, warnings);
                 await engine.StartAsync(CancellationToken.None);
                 for (var i = 0; i < 400 && engine.Captures.Any(c => !c.Live || c.HoldingForBaseline); i++) await Task.Delay(20);
                 return (engine, sink);
@@ -614,6 +631,9 @@ public sealed class PostgresSinkTests(ITestOutputHelper output) : IAsyncLifetime
             Assert.Equal([1, 2, 3, 4, 5, 6, 7], await IdsAsync());
             Assert.Null(engine.AuditProblem);
             Assert.Empty(engine.ForeignReleases);
+            var refused = warnings.Lines.Where(l => l.Contains("sp_repldone failed", StringComparison.Ordinal)).ToList();
+            foreach (var line in warnings.Lines) output.WriteLine(line); // which way it went back, too
+            Assert.Empty(refused);
             Assert.True(engine.Captures.Single().ReleasedThrough > released);
             await engine.DisposeAsync();
             await sink.DisposeAsync();
