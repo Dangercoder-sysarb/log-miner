@@ -500,6 +500,39 @@ public class CapturePipelineProperties
         Assert.True(m.Gaps > 0, "the cut transaction was not recorded");
     }
 
+    /// <summary>
+    /// Found with the model's random rules (ReproduceFailure on <see cref="Every_committed_change_is_delivered_once_in_commit_order"/>, docs/design.md section 6):
+    /// an Earliest start published an insert before its first position was saved, then the stream faulted (<paramref name="how"/> 0: the sink failed; 2: it
+    /// stored half a batch) or the process ended (1), and somebody else released the log, with the row's delete in it, and it was backed up. The fault went
+    /// back to wherever the log began by then, the new process to wherever SQL Server said: the delete was never published and no gap was recorded. Now the
+    /// start point (SQL Server's oldest unreleased transaction) is durable before anything is published, and reading again from it finds the log truncated.
+    /// (The model looked at the destination's copy only when a load had been asked for, so it met this rarely, and the simpler cases looked harmless.)
+    /// </summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void What_was_published_before_a_position_was_saved_and_then_released_by_someone_else_is_a_gap(int how)
+    {
+        using var m = new PipelineMachine(useSpool: false, preexistingRows: 0);
+        m.PublishedBeforeAPositionWasSaved(how, releasedByOthers: true);
+        m.Settle();
+        Assert.Equal(1, m.Gaps);
+    }
+
+    /// <summary>The same with an ordinary log backup instead of a release by someone else: nothing is lost, and no gap is recorded (a gap means a load).</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void What_was_published_before_a_position_was_saved_is_no_gap_after_an_ordinary_log_backup(int how)
+    {
+        using var m = new PipelineMachine(useSpool: false, preexistingRows: 0);
+        m.PublishedBeforeAPositionWasSaved(how, releasedByOthers: false);
+        m.Settle();
+        Assert.Equal(0, m.Gaps);
+    }
+
     /// <summary>Found by the model: the start point of a "Latest" start is durable, and before the first read somebody else releases the log and it is
     /// truncated. The read then begins behind the changes that are gone, which must be reported.</summary>
     [Theory]
@@ -1226,6 +1259,9 @@ public class CapturePipelineProperties
             return oldest;
         }
 
+        /// <summary>DBCC OPENTRAN's REPL_NONDIST_OLD_LSN: where the oldest replicated transaction that is not released began (null: none).</summary>
+        public Lsn? OldestUnreleasedBegin => OldestUnreleased();
+
         public Task<(Lsn Oldest, Lsn End)> BoundsAsync(DatabaseRef database, CancellationToken ct) => Task.FromResult((Oldest, End()));
 
         public Task<LoggedCommit?> CommitAtAsync(DatabaseRef database, Lsn position, CancellationToken ct) =>
@@ -1376,7 +1412,7 @@ public class CapturePipelineProperties
             _start = preexistingRows > 0 ? StartPosition.Latest : StartPosition.Earliest;
             if (_start == StartPosition.Latest) Cover("latest-start");
             _capture = NewCapture();
-            _recorder = new AckRecorder(() => Sink, () => _capture);
+            _recorder = new AckRecorder(() => Sink, () => _capture, messages => _handedOverEarly ??= _store.First is null ? $"{messages.Count} message(s) handed over before any position was durable" : null);
             if (useSpool) OpenSpool();
         }
 
@@ -1439,7 +1475,10 @@ public class CapturePipelineProperties
                 _store.Rewinding = false;
             }
             if (position is null && _start == StartPosition.Latest && _latestUnknownEnd) Cover("latest-silent-catch-up");
-            var capture = new DatabaseCapture(5, "db", "inc1", position, _start, _start == StartPosition.Latest && !_latestUnknownEnd ? _db.LogEnd : default);
+            // where SQL Server holds the log from, as the engine asks it without a position (CaptureEngine.ResolveStartAsync): for Earliest its oldest unreleased
+            // transaction, or the end of the log; for Latest the end
+            var holdFrom = _start == StartPosition.Earliest ? _db.OldestUnreleasedBegin ?? _db.LogEnd : _latestUnknownEnd ? default : _db.LogEnd;
+            var capture = new DatabaseCapture(5, "db", "inc1", position, _start, holdFrom);
             if (loadAgain) capture.RequestSnapshot(NewSnapshot($"again{++_snapshotCount}", 3));
             return capture;
         }
@@ -1467,6 +1506,7 @@ public class CapturePipelineProperties
         /// changed to Delivered at a restart, with them still in the spool: the stream catches up at once, and a heartbeat must wait until they are delivered.</summary>
         public void SwitchToDeliveredWithABacklog()
         {
+            SaveTheStartPoint();
             _remote.Paused = true;
             for (var i = 0; i < 3; i++) _db.CommitNewInsert();
             for (var i = 0; i < 20 && PumpOnce(); i++) { }
@@ -1491,6 +1531,7 @@ public class CapturePipelineProperties
         /// first change only, and AckOn is back at Delivered at the restart, the spool still holding what the Spooled run acknowledged.</summary>
         public void DestinationRestoredWhileTheSpoolHoldsWhatASpooledRunLeft(bool truncated)
         {
+            SaveTheStartPoint();
             for (var i = 0; i < 3; i++) _db.CommitNewInsert();
             for (var i = 0; i < 20 && PumpOnce(); i++) { }
             for (var look = 0; look < 2; look++) { _remote.Sync(); _now += Interval; Flush(); }
@@ -1602,7 +1643,7 @@ public class CapturePipelineProperties
         /// Between a capture and its sink: the changes each capture saw acknowledged. It waits for this sink's acknowledgements, so what it knows is here
         /// before it goes on; changes (not rows of a load), as the capture counts them for last_commit_lsn.
         /// </summary>
-        private sealed class AckRecorder(Func<ISink> inner, Func<DatabaseCapture> current) : ISink
+        private sealed class AckRecorder(Func<ISink> inner, Func<DatabaseCapture> current, Action<IReadOnlyList<SinkMessage>> handingOver) : ISink
         {
             private readonly Lock _gate = new();
             private readonly List<(DatabaseCapture Capture, Lsn Commit)> _acknowledged = [];
@@ -1618,6 +1659,7 @@ public class CapturePipelineProperties
             public async ValueTask<Task> SendAsync(IReadOnlyList<SinkMessage> messages, CancellationToken ct)
             {
                 var capture = current();
+                handingOver(messages);
                 var acknowledged = await inner().SendAsync(messages, ct);
                 return RecordAsync(acknowledged, capture, messages);
             }
@@ -1799,6 +1841,7 @@ public class CapturePipelineProperties
 
         public void UndecodableTransaction(TestCase tc)
         {
+            SaveTheStartPoint();
             for (var n = tc.Draw(Generators.Integers().Min(0).Max(3), "committedAndDelivered"); n > 0; n--) _db.CommitNewInsert();
             while (PumpOnce()) { }
             Flush();
@@ -1817,7 +1860,7 @@ public class CapturePipelineProperties
                 if (tc.Draw(Generators.Integers().Min(0).Max(3), "crash") == 0) Crash(tc);
                 var delivered = FirstDeliveries();
                 Assert.True(delivered.All(d => d.Commit <= lastGood), "something behind the undecodable transaction was delivered");
-                Assert.True(_store.Last is not { } cp || cp.LastCommitLsn <= lastGood, "the durable position passed the undecodable transaction");
+                Assert.True(_store.Last is not { } cp || cp.LastCommitLsn <= Lsn.Max(lastGood, _store.First!.LastCommitLsn), "the durable position passed the undecodable transaction"); // the start point names none
             }
             for (var i = 0; i < 200 && FirstDeliveries().Count < _db.Expected.Count(e => e.CommitLsn <= lastGood); i++) PumpOnce();
             Assert.Equal(_db.Expected.Where(e => e.CommitLsn <= lastGood).Select(e => e.Id), FirstDeliveries().Select(d => d.Id)); // not withheld
@@ -1830,6 +1873,7 @@ public class CapturePipelineProperties
 
         public void RestartTooLate(TestCase tc)
         {
+            SaveTheStartPoint();
             // one that was open when the position was saved: reading again from the last commit does not reach back to its beginning, only its commit
             // says what is missing
             var open = tc.Draw(Generators.Booleans(), "open at the checkpoint") ? _db.LongTransaction() : null;
@@ -1957,6 +2001,34 @@ public class CapturePipelineProperties
             _db.Truncate();
         }
 
+        /// <summary>What the engine does within its first checkpoint interval: the start point is saved (nothing is published before), and publishing begins.</summary>
+        public void SaveTheStartPoint()
+        {
+            for (var i = 0; i < 3 && _store.First is null; i++) { PumpOnce(); Flush(); }
+            Assert.NotNull(_store.First);
+        }
+
+        /// <summary>An insert is published (and acknowledged) before a position that has it is saved; its row is deleted, then the stream faults (<paramref
+        /// name="how"/> 0: the sink fails; 2: it stores half a batch) or the process ends (1). The log is backed up, released by someone else first or not.</summary>
+        public void PublishedBeforeAPositionWasSaved(int how, bool releasedByOthers)
+        {
+            SaveTheStartPoint();
+            _db.CommitNewInsert();
+            PumpOnce();
+            Assert.True(_capture.AcknowledgedCommit == _db.LastReplicatedCommit && (_store.Last?.LastCommitLsn ?? default) < _db.LastReplicatedCommit,
+                $"the premise: acknowledged, not saved: acknowledged {_capture.AcknowledgedCommit}, saved {_store.Last?.LastCommitLsn}");
+            _db.MutateCommittedRow(delete: true);
+            var delete = _db.LastReplicatedCommit;
+            if (how == 0) { _remote.Script([SinkOutcome.Throw]); _db.CommitNewInsert(); PumpOnce(); }
+            if (how == 1) Crash(null!);
+            if (how == 2) { _remote.Script([SinkOutcome.FailHalfStored]); _db.CommitNewInsert(); PumpOnce(); }
+            Assert.True(how == 1 || _capture.State == CaptureState.Faulted, "the premise: the stream faulted");
+            if (releasedByOthers) _db.ForeignRelease();
+            _db.UntrackedTransaction();
+            _db.Truncate();
+            Assert.True(_db.Oldest > _db.BeginOf(delete) == releasedByOthers, $"the premise: the delete is gone from the log (or not): the log begins at {_db.Oldest}");
+        }
+
         public void FaultWhileACheckpointIsSaved()
         {
             _db.CommitNewInsert();
@@ -2028,6 +2100,7 @@ public class CapturePipelineProperties
         /// with from then on.</summary>
         public void GoneFromTheBlockOfThePosition()
         {
+            SaveTheStartPoint();
             _db.CommitNewInsert();
             var first = _db.LastReplicatedCommit;
             _db.CommitNewInsert();
@@ -2154,6 +2227,7 @@ public class CapturePipelineProperties
         /// <summary>Rows are deleted while the miner is down, and that part of the log is released and truncated by somebody else.</summary>
         public void DeletesGoneInAGap(int rows, int deleted)
         {
+            SaveTheStartPoint();
             for (var i = 0; i < rows; i++) _db.CommitNewInsert();
             var sw = Stopwatch.StartNew();
             while (PumpOnce() && sw.Elapsed < TimeSpan.FromSeconds(5)) { }
@@ -2169,6 +2243,7 @@ public class CapturePipelineProperties
         /// <summary>Before anything was safe, somebody else releases the log and then the destination loses what it had acknowledged.</summary>
         public void LostAndTruncatedInTheFirstSeconds()
         {
+            SaveTheStartPoint();
             _db.CommitNewInsert();
             PumpOnce();
             Flush();
@@ -2223,6 +2298,7 @@ public class CapturePipelineProperties
         /// them (power), and the miner starts again, and again before anything more is read.</summary>
         public void LostBeforeAnythingWasWrittenAndStartedTwice()
         {
+            SaveTheStartPoint();
             _capture.RequestSnapshot(NewSnapshot($"s{++_snapshotCount}", 3));
             while (PumpOnce()) { }
             Flush();
@@ -2414,6 +2490,13 @@ public class CapturePipelineProperties
         [Invariant]
         public void The_durable_position_never_moves_back(TestCase tc) => Assert.Null(_store.Regression);
 
+        /// <summary>The start point is durable before anything is handed to the destination: a run that ends, or faults, after it published something
+        /// reads again from there, and log that is gone since is noticed.</summary>
+        [Invariant]
+        public void Nothing_is_handed_over_before_a_position_is_durable(TestCase tc) => Assert.Null(_handedOverEarly);
+
+        private string? _handedOverEarly;
+
         private List<(Lsn Commit, int Seq, string Op, int Id, int? Before, int? After)> FirstDeliveries()
         {
             var seen = new HashSet<string>();
@@ -2447,10 +2530,9 @@ public class CapturePipelineProperties
             }
             if (complete)
             {
-                // Earliest: everything. Latest: everything after the first durable position, and no gap once delivery started.
-                bool Required(Lsn commit) => _start == StartPosition.Earliest
-                    || (_store.First is { } f && commit > f.LastCommitLsn)
-                    || (delivered.Count > 0 && commit >= delivered[0].Commit);
+                // Everything after the first durable position (the start point: nothing is published before it is durable; for Earliest SQL Server's oldest
+                // unreleased transaction, what committed before it was released already), and no gap once delivery started.
+                bool Required(Lsn commit) => (_store.First is { } f && commit > f.LastCommitLsn) || (delivered.Count > 0 && commit >= delivered[0].Commit);
                 var missing = _db.Expected.Where(e => Required(e.CommitLsn) && !InGap(e.CommitLsn) && !_db.GoneBeforeStart.Contains(e.CommitLsn) && !delivered.Any(d => d.Commit == e.CommitLsn && d.Seq == e.Seq)).ToList();
                 Assert.True(missing.Count == 0, $"{missing.Count} committed change(s) never delivered, first: {missing.FirstOrDefault()} (last fault: {_lastFault})");
             }
@@ -2474,7 +2556,9 @@ public class CapturePipelineProperties
                 if (!more) Thread.Sleep(1);
             }
             CheckDelivered(complete: true);
-            if (_gaps.Count > 0 || _start == StartPosition.Latest || _snapshotCount > 0) CheckReplica();
+            // also when log was gone before the first position: what was published before it may be in the destination's copy (a delete that is gone behind
+            // an insert that was published). Without that, the model met a change lost without a gap only when a load had been asked for as well
+            if (_gaps.Count > 0 || _start == StartPosition.Latest || _snapshotCount > 0 || _db.GoneBeforeStart.Count > 0) CheckReplica();
         }
 
         /// <summary>
