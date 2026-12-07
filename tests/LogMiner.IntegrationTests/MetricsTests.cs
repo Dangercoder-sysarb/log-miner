@@ -72,7 +72,7 @@ public sealed class MetricsTests
         # HELP logminer_databases_faulted captured databases whose stream has failed and is tried again
         # TYPE logminer_databases_faulted gauge
         logminer_databases_faulted 1
-        # HELP logminer_databases_not_opened included databases that cannot be opened and are not captured
+        # HELP logminer_databases_not_opened included databases that cannot be opened or taken over and are not captured
         # TYPE logminer_databases_not_opened gauge
         logminer_databases_not_opened 1
         # HELP logminer_databases_not_compared captured databases the destination said nothing comparable of at their take-over: a whole-server restore is noticed for them from the log alone

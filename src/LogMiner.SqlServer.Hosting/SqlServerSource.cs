@@ -362,7 +362,7 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
     internal static List<SourceMetric> EngineMetrics(EngineNumbers e)
     {
         var metrics = new List<SourceMetric>();
-        metrics.Add(new("databases_not_opened", MetricType.Gauge, "included databases that cannot be opened and are not captured", e.NotOpened, MetricPlace.Streams, "{database}"));
+        metrics.Add(new("databases_not_opened", MetricType.Gauge, "included databases that cannot be opened or taken over and are not captured", e.NotOpened, MetricPlace.Streams, "{database}"));
         metrics.Add(new("databases_not_compared", MetricType.Gauge, "captured databases the destination said nothing comparable of at their take-over: a whole-server restore is noticed for them from the log alone",
             e.NotCompared, MetricPlace.Streams, "{database}"));
         metrics.Add(new("databases_with_untracked_tables", MetricType.Gauge, "captured databases with tables that are not CDC-enabled", e.Untracked, MetricPlace.Streams, "{database}"));
@@ -436,10 +436,10 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
         if (engine.LongestPump is { } pump && pump.Since > TimeSpan.FromSeconds(60)) _log.LogError("health: {Database} has been waiting for the destination or the server for {Seconds:F0} s", pump.Database, pump.Since.TotalSeconds);
         if (_signal is { Pushing: true } d) _log.LogInformation("health: doorbell pushing, {Pushed} log flushes, {Audit} found by the audit, {Retries} early reads repeated, {GivenUp} given up", d.Pushed, d.FoundByAudit, engine.BellRetries, captures.Sum(c => c.BellsGivenUp));
         else if (_signal is { PushProblem: { } why }) _log.LogWarning("health: doorbell POLLING (higher latency and CPU): {Problem}", why);
-        if (engine.Totals.Gaps is > 0 and var gapCount) _log.LogCritical("health: {Gaps} gap(s) detected since start, see logminer.dbo.gaps", gapCount);
+        if (engine.Totals.Gaps is > 0 and var gapCount) _log.LogCritical("health: {Gaps} gap(s) recorded in this run, see logminer.dbo.gaps (logminer_gaps_total counts those of the process)", gapCount); // a run, not the process: every run has an engine of its own
         if (engine.ForeignReleases is { Count: > 0 } foreign) _log.LogError("health: someone else releases the log of {Count} database(s), e.g. {Db}", foreign.Count, foreign.First());
         if (engine.NotCapturable is { Count: > 0 } no) _log.LogWarning("health: {Count} database(s) are included but cannot be captured as they are, e.g. {Db}: {Reason}", no.Count, no.First().Database, no.First().Reason);
-        if (engine.NotOpened is { Count: > 0 } closed) _log.LogError("health: {Count} database(s) cannot be opened and are NOT captured, e.g. {Db}: {Reason}", closed.Count, closed.First().Database, closed.First().Reason);
+        if (engine.NotOpened is { Count: > 0 } closed) _log.LogError("health: {Count} database(s) cannot be opened or taken over and are NOT captured, e.g. {Db}: {Reason}", closed.Count, closed.First().Database, closed.First().Reason);
         if (engine.NotCompared is { Count: > 0 } uncompared)
             _log.LogWarning("health: {Count} database(s) were not compared with the destination at their take-over, e.g. {Db}: a whole-server restore that took their position back is not noticed", uncompared.Count, uncompared.First());
         var untracked = captures.Where(c => c.UntrackedTables.Count > 0).ToList();

@@ -230,8 +230,8 @@ public sealed class MonitoringTests(ITestOutputHelper output)
             output.WriteLine($"recorded: {string.Join(" | ", gaps)}");
             var metrics = await UntilMetricsAsync(rig, port, m => Metric(m, "logminer_gaps_total") >= gaps.Count, $"logminer_gaps_total counts the {gaps.Count} recorded gap(s)", 15);
             output.WriteLine($"logminer_gaps_total {Metric(metrics, "logminer_gaps_total")}");
-            for (var i = 0; i < 40 && !rig.Output.Contains("gap(s) detected since start", StringComparison.Ordinal); i++) await Task.Delay(250);
-            Assert.Contains("gap(s) detected since start", rig.Output, StringComparison.Ordinal);
+            for (var i = 0; i < 40 && !rig.Output.Contains("gap(s) recorded in this run", StringComparison.Ordinal); i++) await Task.Delay(250);
+            Assert.Contains("gap(s) recorded in this run", rig.Output, StringComparison.Ordinal);
         }
         finally
         {
@@ -288,7 +288,7 @@ public sealed class MonitoringTests(ITestOutputHelper output)
         // the new generation goes on: a change after it arrives
         await Scenario.InsertAsync(a, 2);
         await rig.UntilStoredAsync(m => Scenario.Has(m, a, 2), "the change after the new generation began");
-        for (var i = 0; i < 40 && !rig.Output.Contains("gap(s) detected since start", StringComparison.Ordinal); i++) await Task.Delay(250);
-        Assert.Contains("gap(s) detected since start", rig.Output, StringComparison.Ordinal);
+        for (var i = 0; i < 40 && !rig.Output.Contains("gap(s) recorded in this run", StringComparison.Ordinal); i++) await Task.Delay(250);
+        Assert.Contains("gap(s) recorded in this run", rig.Output, StringComparison.Ordinal);
     }
 }
