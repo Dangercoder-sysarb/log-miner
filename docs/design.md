@@ -914,9 +914,12 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
 * **Open** (read from the code, not measured): the verifier and its tests take an update that moves a row to another key (a `u` with two keys) as
   something the stream can carry: a heap, or a table clustered on other columns, with a nonclustered primary key, where `TransactionAssembler` makes
   a `u` of a replicated whole-row `LOP_MODIFY_ROW` whatever its key. [nats.md](nats.md#operations) says a key change arrives as a delete and an
-  insert, measured for a clustered key (`experiments/01-update-logging.sql`). How SQL Server logs a change of a nonclustered primary key of a CDC
-  table, and in which order for several rows in one statement, was not measured. If it is a `u`, a consumer that follows nats.md (`u: upsert after`)
-  keeps the row under its old key too.
+  insert, measured for a clustered key (`experiments/01-update-logging.sql`); a heap's column that is in no unique index is a `LOP_MODIFY_ROW`
+  (`experiments/28b-adr-undo.sql`). How SQL Server logs a change of a nonclustered primary key of a CDC table, and in which order for several rows in
+  one statement, was not measured. If it is a `u`, a consumer that follows nats.md (`u: upsert after`) keeps the row under its old key too. If it is a
+  delete and an insert per row (`d 1, c 2` while row 2 is still there, then `d 2, c 1`), the verifier has the same blind spot as above for an insert,
+  and does not handle it: it leaves no row that may not be there for a `c`, so alike rows exchanged that way before a first load ends would still be
+  reported as a missing insert by the next load (shown on a stream written by hand; no test keeps it while the form is not known to occur).
 
 ## 5. Self-test: is this SQL Server build understood?
 The log's format is not a documented interface. Before capturing, the service proves once per (SQL Server version, miner build) that it
