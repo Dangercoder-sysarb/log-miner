@@ -149,4 +149,115 @@ public sealed class TakeOverTests
         }
         finally { await TestServer.DropDatabaseAsync(a); }
     }
+
+    /// <summary>A destination whose memory sink holds what it is sent; asked about <paramref name="slowAbout"/> it takes <paramref name="takes"/> and then cannot
+    /// be asked (JetStream: a stream that does not answer, or a permission of its look further back missing); <paramref name="receipts"/>: what it says of
+    /// every receipt.</summary>
+    private sealed class Asked(string? slowAbout = null, TimeSpan takes = default, ReceiptState receipts = ReceiptState.Present) : ISink
+    {
+        public readonly MemorySink Inner = new();
+        private int _asked;
+        public int SlowAsks => Volatile.Read(ref _asked);
+        public string Name => "asked";
+        public SinkHealth Health => Inner.Health;
+        public Task StartAsync(CancellationToken ct) => Inner.StartAsync(ct);
+        public ValueTask<Task> SendAsync(IReadOnlyList<SinkMessage> messages, CancellationToken ct) => Inner.SendAsync(messages, ct);
+        public ValueTask<IReadOnlyDictionary<string, ReceiptState>> VerifyAsync(IReadOnlyDictionary<string, string> receipts2, CancellationToken ct) =>
+            ValueTask.FromResult<IReadOnlyDictionary<string, ReceiptState>>(receipts2.ToDictionary(r => r.Key, _ => receipts, StringComparer.Ordinal));
+        public async ValueTask<IReadOnlyDictionary<string, StreamHolding>> NewestChangesAsync(IReadOnlyDictionary<string, StreamQuery> streams, CancellationToken ct)
+        {
+            var answers = new Dictionary<string, StreamHolding>(await Inner.NewestChangesAsync(streams, ct), StringComparer.Ordinal);
+            if (slowAbout is not null && streams.ContainsKey(slowAbout))
+            {
+                Interlocked.Increment(ref _asked);
+                await Task.Delay(takes, ct);
+                answers[slowAbout] = new StreamHolding(null, Failure: "it did not say in time what it holds");
+            }
+            return answers;
+        }
+        public ValueTask DisposeAsync() => Inner.DisposeAsync();
+    }
+
+    /// <summary>
+    /// A database the destination cannot be asked about now (each ask takes 6 s and fails) is held, and asked about again at every refresh, five seconds
+    /// apart. Meanwhile a quiet database sends its heartbeats at their interval (one second). Found by a review: the refresh ran inside the housekeeping loop,
+    /// which also schedules heartbeats, the sweep and the retry of faulted databases, so every refresh stopped them for as long as the ask took; and the
+    /// next refresh was due as soon as one that took five seconds or more had ended. Heartbeats of quiet databases went stale (LogMinerHeartbeatsStale).
+    /// </summary>
+    [Fact]
+    public async Task A_database_the_destination_is_slow_about_does_not_hold_up_the_heartbeats_of_the_others()
+    {
+        var (quiet, slow) = (await TestServer.CreateDatabaseAsync(Ddl, "t"), await TestServer.CreateDatabaseAsync(Ddl, "t"));
+        try
+        {
+            var first = Engine(quiet, slow, new MemorySink(), new MemoryCheckpointStore());
+            await first.StartAsync(CancellationToken.None);
+            var incarnation = first.Captures.Single(c => c.Name == slow).Incarnation;
+            await first.DisposeAsync();
+
+            var store = new MemoryCheckpointStore();
+            await store.SaveAsync([new Checkpoint(slow, incarnation, default, default, default, DateTimeOffset.UtcNow)], CancellationToken.None);
+            var sink = new Asked(slow, TimeSpan.FromSeconds(6));
+            var engine = new CaptureEngine(new CaptureOptions
+            {
+                ConnectionString = TestServer.ConnectionString(), DatabaseFilter = n => n == quiet || n == slow, Workers = 1, CheckpointInterval = TimeSpan.FromMilliseconds(100),
+                ReleaseLog = false, SweepInterval = TimeSpan.FromHours(1), HoldCheckInterval = TimeSpan.FromHours(1), // read when its heartbeat is due, nothing else
+                Settings = new CaptureSettings { StartPosition = StartPosition.Earliest, HeartbeatInterval = TimeSpan.FromSeconds(1) },
+            }, new DmvPollSignal(TestServer.ConnectionString(), TimeSpan.FromMilliseconds(5)), new EventEncoder(new EncoderOptions { ServerName = "it" }), sink, store);
+            await engine.StartAsync(CancellationToken.None);
+            try
+            {
+                Assert.Equal([quiet], engine.Captures.Select(c => c.Name));
+                Assert.Contains(engine.NotOpened, n => n.Database == slow);
+                int Beats() => sink.Inner.Snapshot().Count(m => m.Kind == SinkMessageKind.Heartbeat && m.Database == quiet);
+                var sw = Stopwatch.StartNew();
+                while (Beats() == 0 && sw.Elapsed < TimeSpan.FromSeconds(15)) await Task.Delay(50);
+                var (before, asked) = (Beats(), sink.SlowAsks);
+                await Task.Delay(TimeSpan.FromSeconds(14));
+                var (beats, asks) = (Beats() - before, sink.SlowAsks - asked);
+                Assert.True(asks >= 1, $"the held database was asked about {asks} time(s) meanwhile"); // the case: refreshes that wait for it
+                Assert.True(beats >= 10, $"{beats} heartbeat(s) of the quiet database in 14 s at an interval of 1 s, while the other was asked about {asks} time(s)");
+            }
+            finally { await engine.DisposeAsync(); }
+        }
+        finally
+        {
+            await TestServer.DropDatabaseAsync(quiet);
+            await TestServer.DropDatabaseAsync(slow);
+        }
+    }
+
+    /// <summary>
+    /// The sink was switched (JetStream to Postgres): the new destination holds nothing of the database, and the receipt is the other one's. The receipts'
+    /// check records the switch (a gap, a load) and writes the position anew; the database is not NOT COMPARED for that (the destination never acknowledged
+    /// anything of it), and what it holds is compared at the next start. Found by a review's probe: the database stayed in logminer_databases_not_compared,
+    /// and the health line warned, for the life of the process, "although it acknowledged messages of it".
+    /// </summary>
+    [Fact]
+    public async Task A_database_switched_to_another_destination_is_not_left_not_compared()
+    {
+        var a = await TestServer.CreateDatabaseAsync(Ddl, "t");
+        try
+        {
+            var first = Engine(a, a, new MemorySink(), new MemoryCheckpointStore());
+            await first.StartAsync(CancellationToken.None);
+            var incarnation = first.Captures.Single().Incarnation;
+            await first.DisposeAsync();
+
+            var store = new MemoryCheckpointStore();
+            await store.SaveAsync([new Checkpoint(a, incarnation, default, default, default, DateTimeOffset.UtcNow, Receipt: "js|LOGMINER|1|2|x", Safe: new SafePosition(default, default, default, false))],
+                CancellationToken.None);
+            var gaps = new Gaps();
+            var engine = Engine(a, a, new Asked(receipts: ReceiptState.OtherDestination), store, gaps);
+            await engine.StartAsync(CancellationToken.None);
+            try
+            {
+                Assert.Contains(gaps.Recorded, g => g.Reason.Contains("is not the one this database was published to", StringComparison.Ordinal));
+                Assert.Equal([a], engine.Captures.Select(c => c.Name));
+                Assert.Empty(engine.NotCompared);
+            }
+            finally { await engine.DisposeAsync(); }
+        }
+        finally { await TestServer.DropDatabaseAsync(a); }
+    }
 }

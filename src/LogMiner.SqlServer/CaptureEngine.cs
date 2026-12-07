@@ -120,6 +120,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
             SuperviseAsync("checkpointing", CheckpointLoopAsync, token),
             SuperviseAsync("releasing log", ReleaseLoopAsync, token),
             SuperviseAsync("housekeeping", HousekeepingLoopAsync, token),
+            SuperviseAsync("finding databases", RefreshLoopAsync, token),
             SuperviseAsync("historical load requests", SnapshotRequestLoopAsync, token),
             SuperviseAsync("the held log check", HoldLoopAsync, token),
             SuperviseAsync("the heartbeat action query", HeartbeatActionLoopAsync, token),
@@ -533,7 +534,6 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
 
     private async Task HousekeepingLoopAsync(CancellationToken ct)
     {
-        var lastRefresh = DateTimeOffset.UtcNow;
         var tick = TimeSpan.FromMilliseconds(250);
         var sweepIndex = 0;
         var sweepDue = 0.0; // databases due since the last tick that swept one (fractions add up)
@@ -553,16 +553,34 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
                 // a queue of 1,200 no-op reads (measured: an all-at-once sweep pushed p99 latency from ~130 ms to ~420 ms).
                 sweepDue += all.Length * tick.TotalMilliseconds / Math.Max(tick.TotalMilliseconds, options.SweepInterval.TotalMilliseconds);
                 for (; sweepDue >= 1 && all.Length > 0; sweepDue--) MarkDirty(all[sweepIndex = (sweepIndex + 1) % all.Length]);
+            }
+        }
+        catch (Exception) when (ct.IsCancellationRequested) { }
+    }
+
+    /// <summary>
+    /// Finds databases to take over, and those that are over, apart from the housekeeping: a take-over asks the destination and the log (up to a minute per
+    /// database on JetStream, two on SQL Server), and every tick that waited for it was a tick without heartbeats, the sweep and the retry of faulted
+    /// databases (found by a review: one database the destination could not be asked about made every refresh one such ask, five seconds apart, and the
+    /// heartbeats of every quiet database went stale). The wait is from the end of the refresh: a slow destination is not asked again at once.
+    /// </summary>
+    private async Task RefreshLoopAsync(CancellationToken ct)
+    {
+        var lastRefresh = DateTimeOffset.UtcNow;
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(250));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                var now = DateTimeOffset.UtcNow;
                 // sooner when one is known to have changed, or could not be opened
                 foreach (var (name, since) in _missing) if (now - since > TimeSpan.FromMinutes(10)) _missing.TryRemove(name, out _);
                 var wait = _refreshWanted ? TimeSpan.FromSeconds(1) : _notOpened.IsEmpty && _missing.IsEmpty ? options.DatabaseRefreshInterval : TimeSpan.FromSeconds(5);
-                if (now - lastRefresh >= (wait < options.DatabaseRefreshInterval ? wait : options.DatabaseRefreshInterval))
-                {
-                    lastRefresh = now;
-                    _refreshWanted = false;
-                    try { await RefreshDatabasesAsync(ct); }
-                    catch (Exception ex) when (!ct.IsCancellationRequested) { _log.LogWarning(ex, "database refresh failed"); }
-                }
+                if (now - lastRefresh < (wait < options.DatabaseRefreshInterval ? wait : options.DatabaseRefreshInterval)) continue;
+                _refreshWanted = false;
+                try { await RefreshDatabasesAsync(ct); }
+                catch (Exception ex) when (!ct.IsCancellationRequested) { _log.LogWarning(ex, "database refresh failed"); }
+                lastRefresh = DateTimeOffset.UtcNow;
             }
         }
         catch (Exception) when (ct.IsCancellationRequested) { }
@@ -732,10 +750,12 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
     /// <param name="positions">The stored positions of the databases that are taken over, by name; those that go back are replaced.</param>
     /// <param name="incarnations">Their incarnations now.</param>
     /// <param name="oldestOf">The record a database's log begins with now (log_min_lsn).</param>
+    /// <param name="rewritten">Where those whose positions were written anew are added.</param>
     /// <param name="ct">Cancels.</param>
     /// <returns>Those that cannot be taken over now (name, why): their positions must not be used as they are, and nothing was written for them. Where
     /// their log begins could not be read, or their destination lost what it acknowledged and cannot be asked now how much.</returns>
-    private async Task<Dictionary<string, string>> CheckReceiptsAsync(Dictionary<string, Checkpoint> positions, Dictionary<string, string> incarnations, Func<string, Task<Lsn>> oldestOf, CancellationToken ct)
+    private async Task<Dictionary<string, string>> CheckReceiptsAsync(Dictionary<string, Checkpoint> positions, Dictionary<string, string> incarnations, Func<string, Task<Lsn>> oldestOf,
+                                                                      HashSet<string> rewritten, CancellationToken ct)
     {
         var notNow = new Dictionary<string, string>(StringComparer.Ordinal);
         var receipts = positions.Where(p => p.Value.Receipt is not null && incarnations.TryGetValue(p.Key, out var now) && Incarnations.SameDatabase(now, p.Value.Incarnation))
@@ -805,6 +825,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
                 }
                 positions[name] = earlier;
                 back.Add(earlier);
+                rewritten.Add(name);
             }
             else
             {
@@ -820,6 +841,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
                 Totals.GapRecorded();
                 positions[name] = cp.StartingOver(oldest);
                 back.Add(positions[name]);
+                rewritten.Add(name);
             }
         }
         // the loads first: once the positions are saved nothing says any more that anything was lost
@@ -935,15 +957,9 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
             if (_notOpened.TryAdd(name, error.Message)) _log.LogError(error, "{Database}: it cannot be told whether it went back to an earlier state, so it is NOT captured yet; trying again (SQL Server keeps its log meanwhile)", name);
             _notOpened[name] = error.Message;
         }
-        foreach (var name in positions.Keys) _notCompared.TryRemove(name, out _);
-        foreach (var (name, _) in notCompared) _notCompared[name] = 0;
-        // once per run and database, the first few by name and the rest counted: after a while without changes every database of a stream with a MaxAge is here
-        var fresh = notCompared.Where(n => _notComparedWhy.TryAdd(n.Database, n.Why)).ToList();
-        foreach (var (name, why) in fresh.Take(5))
-            _log.LogWarning("{Database}: NOT COMPARED with the destination: {Why}; whether the server went back to an earlier state is told from the log alone (a position that went back with it is not noticed)", name, why);
-        if (fresh.Count > 5)
-            _log.LogWarning("{Count} database(s) in all were not compared with the destination (the first ones above; NotCompared in health): a position that went back with the server is not noticed for them", fresh.Count);
-        foreach (var (name, why) in await CheckReceiptsAsync(positions, found.Values.ToDictionary(f => f.Name, f => f.Incarnation, StringComparer.Ordinal), async name => await OldestAsync(await openAsync(), refs[name], ct), ct))
+        var compared = positions.Keys.ToList();
+        var rewritten = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (name, why) in await CheckReceiptsAsync(positions, found.Values.ToDictionary(f => f.Name, f => f.Incarnation, StringComparer.Ordinal), async name => await OldestAsync(await openAsync(), refs[name], ct), rewritten, ct))
         {
             // its destination does not have what its position names, and where to go on from could not be read, or how much it lost cannot be asked: not
             // from that position, ever
@@ -952,6 +968,19 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
             if (_notOpened.TryAdd(name, why)) _log.LogError("{Database}: cannot be taken over now ({Why}), so it is NOT captured yet; trying again (SQL Server keeps its log meanwhile)", name, why);
             _notOpened[name] = why;
         }
+        // Not one whose position the receipts' check wrote anew (another destination, or one that lost what it acknowledged): it goes on from there, with a
+        // gap when it lost more than it can publish again, and what the destination holds then is compared at the next start (found by a review: after a
+        // switch to another sink every database was NOT COMPARED for the life of the process, "although it acknowledged messages", which that one never had).
+        // Nor one that is not taken over now.
+        foreach (var name in compared) _notCompared.TryRemove(name, out _);
+        var uncompared = notCompared.Where(n => positions.ContainsKey(n.Database) && !rewritten.Contains(n.Database)).ToList();
+        foreach (var (name, _) in uncompared) _notCompared[name] = 0;
+        // once per run and database, the first few by name and the rest counted: after a while without changes every database of a stream with a MaxAge is here
+        var fresh = uncompared.Where(n => _notComparedWhy.TryAdd(n.Database, n.Why)).ToList();
+        foreach (var (name, why) in fresh.Take(5))
+            _log.LogWarning("{Database}: NOT COMPARED with the destination: {Why}; whether the server went back to an earlier state is told from the log alone (a position that went back with it is not noticed)", name, why);
+        if (fresh.Count > 5)
+            _log.LogWarning("{Count} database(s) in all were not compared with the destination (the first ones above; NotCompared in health): a position that went back with the server is not noticed for them", fresh.Count);
         foreach (var (id, (name, incarnation, published)) in found)
         {
             if (_captures.ContainsKey(id) || held.ContainsKey(name)) continue;
