@@ -43,6 +43,8 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
         public string Sql => Placeholder().Replace(Template, m => m.Value switch
         {
             "{t}" => "dbo." + Table,
+            "{cols}" => Table == "g" ? "(g, id, v)" : "(id, v)",
+            "{vals}" => Table == "g" ? "(0, s.id, s.v)" : "(s.id, s.v)",
             _ when m.Value.StartsWith("{row:", StringComparison.Ordinal) => RowSql(Table, Base, int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture), m.Groups[2].Value),
             _ when m.Value.StartsWith("[[", StringComparison.Ordinal) => (Base * 10 + int.Parse(m.Groups[3].Value, CultureInfo.InvariantCulture)).ToString(CultureInfo.InvariantCulture),
             _ => (Base + int.Parse(m.Groups[4].Value, CultureInfo.InvariantCulture)).ToString(CultureInfo.InvariantCulture),
@@ -50,7 +52,7 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
         public string Insert => $"INSERT dbo.{Table} VALUES {string.Join(", ", Rows.Select(r => RowSql(Table, Base, r.Id, r.V)))};";
     }
 
-    [GeneratedRegex(@"\{t\}|\{row:(\d+):(\w+)\}|\[\[(\d+)\]\]|\[(\d+)\]")]
+    [GeneratedRegex(@"\{t\}|\{cols\}|\{vals\}|\{row:(\d+):(\w+)\}|\[\[(\d+)\]\]|\[(\d+)\]")]
     private static partial Regex Placeholder();
 
     private static string RowSql(string table, int b, int id, string v) => table switch
@@ -74,6 +76,11 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
             list.Add(new(t, "there and back", b += 100, [(1, "x")], "BEGIN TRAN; UPDATE {t} SET id = [2] WHERE id = [1]; UPDATE {t} SET id = [1] WHERE id = [2]; COMMIT;"));
             list.Add(new(t, "insert, then its key", b += 100, [(1, "a")], "BEGIN TRAN; INSERT {t} VALUES {row:3:c}; UPDATE {t} SET id = [6] WHERE id = [3]; COMMIT;"));
             list.Add(new(t, "shift", b += 100, [(1, "a"), (2, "b"), (3, "c")], "UPDATE {t} SET id = id + 1 WHERE id BETWEEN [1] AND [3];"));
+            // one statement that moves a row onto a key, or inserts one there, and deletes the row that had it (the order is the plan's)
+            list.Add(new(t, "merge: moved onto a deleted row's key", b += 100, [(1, "a"), (2, "b")],
+                "MERGE {t} AS t USING (VALUES ([1], [2]), ([2], NULL)) AS s (id, newid) ON t.id = s.id WHEN MATCHED AND s.newid IS NOT NULL THEN UPDATE SET id = s.newid WHEN MATCHED THEN DELETE;"));
+            list.Add(new(t, "merge: inserted onto a deleted row's key", b += 100, [(1, "a"), (2, "b")],
+                "MERGE {t} AS t USING (VALUES ([2], 'm')) AS s (id, v) ON t.v = s.v WHEN NOT MATCHED BY TARGET THEN INSERT {cols} VALUES {vals} WHEN NOT MATCHED BY SOURCE AND t.id = [2] THEN DELETE OPTION (HASH JOIN);"));
         }
         list.Add(new("hu", "unique column", b += 100, [(1, "a"), (2, "b")], "UPDATE {t} SET k = [[3]] WHERE id = [1];"));
         list.Add(new("hu", "unique column exchange", b += 100, [(1, "a"), (2, "b")], "UPDATE {t} SET k = CASE k WHEN [[1]] THEN [[2]] ELSE [[1]] END WHERE id IN ([1], [2]);"));
@@ -91,6 +98,8 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
         ("c", "there and back") => ["d 1x>", "c >2x", "d 2x>", "c >1x"],
         ("c", "insert, then its key") => ["c >3c", "d 3c>", "c >6c"],
         ("c", "shift") => ["d 1a>", "u 2b>2a", "u 3c>3b", "c >4c"],
+        ("c", "merge: moved onto a deleted row's key") => ["d 1a>", "d 2b>", "c >2a"],
+        ("c", "merge: inserted onto a deleted row's key") => ["d 2b>", "c >2m"],
         ("hu", "unique column") => ["u 1/1a>1/3a"],
         ("hu", "unique column exchange") => ["u 1/1a>1/2a", "u 2/2b>2/1b"],
         ("hl", "one row, off-row value") => ["u 1a~>5a~"],
@@ -101,6 +110,8 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
         (_, "there and back") => ["u 1x>2x", "u 2x>1x"],
         (_, "insert, then its key") => ["c >3c", "u 3c>6c"],
         (_, "shift") => ["u 1a>2a", "u 2b>3b", "u 3c>4c"],
+        (_, "merge: moved onto a deleted row's key") => ["u 1a>2a", "d 2b>"],
+        (_, "merge: inserted onto a deleted row's key") => ["c >2m", "d 2b>"],
         _ => throw new InvalidOperationException(c.Title),
     };
 
@@ -171,8 +182,8 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
                 }
             Expect("whole copy", wrong, new()
             {
-                [Rule.UpsertAfter] = ["h one row", "h there and back", "h insert, then its key", "h shift", "g one row", "g there and back", "g insert, then its key", "g shift", "hl one row, off-row value", "hl exchange, off-row values"],
-                [Rule.DeleteBeforeKey] = ["h exchange", "h exchange alike", "h shift", "g exchange", "g exchange alike", "g shift", "hl exchange, off-row values"],
+                [Rule.UpsertAfter] = ["h one row", "h there and back", "h insert, then its key", "h shift", "h merge: moved onto a deleted row's key", "h merge: inserted onto a deleted row's key", "g one row", "g there and back", "g insert, then its key", "g shift", "g merge: moved onto a deleted row's key", "g merge: inserted onto a deleted row's key", "hl one row, off-row value", "hl exchange, off-row values"],
+                [Rule.DeleteBeforeKey] = ["h exchange", "h exchange alike", "h shift", "h merge: moved onto a deleted row's key", "h merge: inserted onto a deleted row's key", "g exchange", "g exchange alike", "g shift", "g merge: moved onto a deleted row's key", "g merge: inserted onto a deleted row's key", "hl exchange, off-row values"],
                 [Rule.DeleteBeforeKeyIfItIsBefore] = ["h exchange alike", "g exchange alike", "hl exchange, off-row values"],
                 [Rule.SetAside] = [],
                 [Rule.Documented] = [],
@@ -262,10 +273,10 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
             var wrong = WholeStream("after the first load (it ran while the rows changed)", cases, all, after, "first.", log, failures, expectRight: false);
             Expect("first load inside", wrong, new()
             {
-                [Rule.UpsertAfter] = ["h there and back", "h insert, then its key", "g there and back", "g insert, then its key"],
-                [Rule.DeleteBeforeKey] = ["h exchange", "h exchange alike", "h shift", "g exchange", "g exchange alike", "g shift"],
+                [Rule.UpsertAfter] = ["h there and back", "h insert, then its key", "h merge: moved onto a deleted row's key", "h merge: inserted onto a deleted row's key", "g there and back", "g insert, then its key", "g merge: moved onto a deleted row's key", "g merge: inserted onto a deleted row's key"],
+                [Rule.DeleteBeforeKey] = ["h exchange", "h exchange alike", "h shift", "h merge: moved onto a deleted row's key", "h merge: inserted onto a deleted row's key", "g exchange", "g exchange alike", "g shift", "g merge: moved onto a deleted row's key", "g merge: inserted onto a deleted row's key"],
                 [Rule.DeleteBeforeKeyIfItIsBefore] = ["h exchange alike", "g exchange alike"],
-                [Rule.SetAside] = ["h exchange", "h exchange alike", "h shift", "g exchange", "g exchange alike", "g shift"],
+                [Rule.SetAside] = ["h exchange", "h exchange alike", "h shift", "h merge: moved onto a deleted row's key", "h merge: inserted onto a deleted row's key", "g exchange", "g exchange alike", "g shift", "g merge: moved onto a deleted row's key", "g merge: inserted onto a deleted row's key"],
                 [Rule.Documented] = ["h exchange alike", "g exchange alike"],
             }, failures);
             WholeStream("after the second load", cases, all, after, null, log, failures);
