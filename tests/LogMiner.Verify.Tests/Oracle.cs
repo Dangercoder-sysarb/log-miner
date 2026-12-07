@@ -39,9 +39,13 @@ internal sealed class Oracle
         public readonly HashSet<(Table, string)> Touched = [];
         /// <summary>Keys a row moved onto in this transaction that nothing was known about: a row may have been there, and leave next.</summary>
         public readonly HashSet<(Table, string)> OntoUnknown = [];
-        /// <summary>Of those, the keys a row came onto from another key (or onto a row that may not be there): if a row alike leaves the key
-        /// next, which of the two left nobody can tell (see <see cref="Table.Maybe"/>).</summary>
+        /// <summary>The keys a row came onto from another key while nothing was known about them (also in <see cref="OntoUnknown"/>), or onto a row
+        /// that may not be there (the first of its rows): if a row alike leaves the key next, which of the two left nobody can tell (see
+        /// <see cref="Table.Maybe"/>).</summary>
         public readonly HashSet<(Table, string)> MovedOnto = [];
+        /// <summary>Keys where that was told for once in this transaction: at most one row may have been there besides the one that came, so nothing
+        /// more may be there unseen.</summary>
+        public readonly HashSet<(Table, string)> Spent = [];
     }
 
     private readonly Dictionary<SimDb, Db> _dbs = [];
@@ -97,6 +101,7 @@ internal sealed class Oracle
             db.Touched.Clear();
             db.OntoUnknown.Clear();
             db.MovedOnto.Clear();
+            db.Spent.Clear();
         }
         if (e.Op == 'l')
         {
@@ -132,20 +137,38 @@ internal sealed class Oracle
             var before = Row(e.Before);
             if (t.Rows.TryGetValue(kb, out var rows) && rows.Count > 0)
             {
-                if (leaves && db.MovedOnto.Contains((t, kb)) && !Contradict(rows[^1], before))
+                var mayBe = t.Maybe.Contains(kb) && db.MovedOnto.Contains((t, kb)); // a row came onto one that may not be there, the first of the rows
+                if (leaves && db.MovedOnto.Contains((t, kb)) && !Contradict(rows[^1], before) && (!mayBe || !Contradict(rows[0], before)))
                 {
-                    // the row that came onto this key in this transaction leaves again, or one alike that was there unseen does: whether a row
-                    // stays here nobody can tell (two rows that exchange their keys in one statement, or one that moves there and on in two)
+                    // the row that came onto this key in this transaction leaves again, or one alike that was there unseen (or may not be there)
+                    // does: whether a row stays here nobody can tell (two rows that exchange their keys in one statement, or one that moves there
+                    // and on in two). Once: what leaves after it is the row that stayed
                     rows.RemoveRange(0, rows.Count - 1);
                     t.Maybe.Add(kb);
+                    db.MovedOnto.Remove((t, kb));
+                    db.OntoUnknown.Remove((t, kb));
+                    db.Spent.Add((t, kb));
                 }
                 else
                 {
-                    // the row this is the before image of; if none is, the stream said something else about this row before
-                    var which = rows.FindIndex(r => !Contradict(r, before));
+                    // the row this is the before image of; if none is, the stream said something else about this row before. Where a row came onto
+                    // one that may not be there, the one that came if it can be: that one is there
+                    var which = mayBe && !Contradict(rows[^1], before) ? rows.Count - 1 : rows.FindIndex(r => !Contradict(r, before));
                     if (which < 0 && db.OntoUnknown.Remove((t, kb))) { which = -2; db.MovedOnto.Remove((t, kb)); } // the row that was there unseen
                     else if (which < 0) { See($"a before image differs: {e}", chain: true); which = rows.Count - 1; }
                     if (which >= 0) rows.RemoveAt(which);
+                    if (mayBe && which == 0)
+                    {
+                        // the row that may not have been there was, and it is what left: the one that came stays
+                        t.Maybe.Remove(kb);
+                        db.MovedOnto.Remove((t, kb));
+                    }
+                    else if (mayBe && leaves && which > 0)
+                    {
+                        // the one that came leaves as itself: the one that may not be there was not, or it would have left when this one came
+                        rows.RemoveAt(0);
+                        db.MovedOnto.Remove((t, kb));
+                    }
                     if (rows.Count == 0) { t.Rows.Remove(kb); t.Maybe.Remove(kb); }
                 }
             }
@@ -157,13 +180,12 @@ internal sealed class Oracle
             if (!t.Rows.TryGetValue(ka, out var rows))
             {
                 t.Rows.Add(ka, rows = []);
-                if (!t.Complete && e.Op == 'u') db.OntoUnknown.Add((t, ka));
-                if (!t.Complete && e.Op == 'u' && leaves) db.MovedOnto.Add((t, ka));
+                if (!t.Complete && e.Op == 'u' && !db.Spent.Contains((t, ka))) db.OntoUnknown.Add((t, ka));
+                if (!t.Complete && e.Op == 'u' && leaves && !db.Spent.Contains((t, ka))) db.MovedOnto.Add((t, ka));
             }
             else if (t.Maybe.Contains(ka) && (e.Op == 'c' || leaves))
             {
-                // the row there may not be: as on a key nothing was known about
-                db.OntoUnknown.Add((t, ka));
+                // the row there may not be: if it is, it leaves next, with its values (it is the first row of the key)
                 db.MovedOnto.Add((t, ka));
             }
             rows.Add(Row(e.After));
@@ -184,6 +206,7 @@ internal sealed class Oracle
         db.Touched.Clear();
         db.OntoUnknown.Clear();
         db.MovedOnto.Clear();
+        db.Spent.Clear();
         db.Transaction = null;
     }
 

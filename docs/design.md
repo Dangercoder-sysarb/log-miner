@@ -928,8 +928,11 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
   before a table's first whole load has ended, whether a row stays on a key that a row moved onto while a row with the same values left it in the same
   transaction: two rows that exchange their keys in one statement, and one row that moves there and on in two, publish the same changes, and a load
   that runs meanwhile drops both rows (the transaction changed them). That one row is kept as one that may not be there until a load reads its key, a
-  change names it, or a load ends without either; a lost delete or insert of it in between shows only if a value differs. (Before, the row was taken
-  for gone and the next load's row reported as a missing insert: found by the property tests.) It may
+  change says which, or a load ends without either; a lost delete or insert of it in between shows only if a value differs. The doubt arises once for
+  each row that comes onto the key: a further row that leaves it, a row that comes and leaves as itself, and a before image of neither row show as they
+  did before. (Before, the row was taken for gone and the next load's row reported as a missing insert: found by the property tests. A review then
+  found that every row leaving the key raised the doubt again, and that a row coming onto such a key was taken for one onto a key nothing was known
+  about, so a loss there passed without a word; the property's oracle did the same.) It may
   report too much: when the first message the stream still holds is in the middle of a replay, for DDL that changes a value's text but not its JSON
   kind, for a column dropped and added again. A renamed table is another table.
 * **Open** (read from the code, not measured): the verifier and its tests take an update that moves a row to another key (a `u` with two keys) as
