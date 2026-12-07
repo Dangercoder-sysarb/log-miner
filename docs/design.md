@@ -990,6 +990,8 @@ delivered the insert of a row whose delete was in the truncated log, and recorde
 consumer's copy and not in the table ("load final2 mentions rows 14 neither as loaded nor as changed"). Replay with `ReproduceFailure` on
 `Every_committed_change_is_delivered_once_in_commit_order`: `AXicnVVRVoNADMxAixarUv0o+mwrN/Es3ssreCTPIgJZJssGLPDo5m2GTDLJ0s9cBO0tZftIYZZuO2vXHwECpLU641mNE/pL6Hf+EmMNgTf90kDoDt5XZbsYPyFqRWz73e5J4ErFNbozLA5+o/hKjZqTv6pcU3DWLy9KI5M7QC/R9p+n68yXyR2mZozv7/9X6lErPKhxGyKCots9KwVjQ2CkaCPynecQMlL+wnsxNDhbFzh0PlfjGEmApBiLcmSptMj/rnyParwl+oCFTpiZ6MPcDOMwOwX5ZApyYrmO2ZR97wxzP8rf8TkOeewoFFs2ATGpgXoEM/tT1ZVPVUE0tDDFzDPH3Dxulp+VY77DwlSWcI8QdW4+Rj6e7wQQI7DyqEBHQj+7cXcQ6UJBIBNV7ZCc07TVQmFbzabgI8uJrUxL9bLsEagO+qYW5yvULHylQq8w2zQ+Z17TThrhDgJ4qLPneIJzcj5UaismJYQpwoR2HQ9cK9KY/frwG9I0jYj/luQXtM8RCw==`. Two simpler cases did not reproduce it: a change stored and not
 acknowledged, then that release in the same run (a gap is recorded), and one acknowledged, the process ending before the first save, then that release.
+A second example, behind a spool (a load, DDL, half a batch stored, the log released by someone else and backed up), fails the same way, also on 9c55a92:
+`AXicnZELCoAgDIa3IoiKoIheREfp/sdKU+dzSVE65zf3z7kgAKKYGjFgVKZUBiUQ/+NcNqoSu/JDbclTeDOLMojwotoIObDg0RkIE6i5E5gq1eIPQLcCY+4Jdq5ysiCdYeJLzkWcwTaBIVW+36ZXvnOKs3QzN4fshRazGH68PWXpXUGmyyudSuWlsAPhBkxTBLc=`. The coverage test found one of the two in 2 of its last 6 runs.
 
 ## 7. Measured end-to-end (lab host, 1,200 databases, 200 transactions/s spread over all of them)
 
