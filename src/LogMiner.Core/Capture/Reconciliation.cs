@@ -306,7 +306,7 @@ public static class Reconciliation
     /// <item>A destination that cannot tell (or whose newest change is not one this source writes): back to the safe position, and a gap of unknown extent,
     /// since what it lost before the safe position, if anything, is not published again.</item>
     /// <item>One that holds no change of the stream: from where the log begins now, with a gap (<see cref="AfterLossDecision.Position"/> null); unless the
-    /// safe position acknowledged nothing (it is where the stream began, and nothing was published before it): back to it.</item>
+    /// safe position acknowledged nothing or is the start point (it is where the stream began, and nothing was published before it): back to it.</item>
     /// <item>With more than one key per database (<see cref="PartitionKeyMode.Table"/>, <see cref="PartitionKeyMode.RowKey"/>) a destination may store a
     /// later commit of one key before an earlier one of another: its newest change is then no prefix in commit order. Newer than the safe position it says
     /// enough (what was sent before the safe position's call was stored before it), not newer: back to its transaction, and a gap.</item>
@@ -322,8 +322,11 @@ public static class Reconciliation
         const string CannotTell = "it cannot tell how much it lost: what it lost before the safe position, if anything, is not published again";
         if (!told || held is null) return new(position.Rewound(), CannotTell);
         if (held.Newest is not { } newest)
-            // nothing acknowledged at the safe position: it is where the stream began, and nothing of it was published before
-            return new(position.Safe is { CommitLsn.IsZero: true } ? position.Rewound() : null);
+            // nothing acknowledged at the safe position, or it is a start point (no restart point and no transaction: everything the log has after it is read
+            // again, and a log that no longer reaches back to it is refused): it is where the stream began, and nothing of it was published before. (A start
+            // point of an Earliest start is one since it is saved before anything is published; before, the destination losing a load's markers acknowledged
+            // before any change was a gap with a load: found with the pipeline model's fixed case.)
+            return new(position.Safe is { CommitLsn.IsZero: true } or { RestartLsn.IsZero: true, BeginLsn.IsZero: true, Held: false } ? position.Rewound() : null);
         if (ChangeFacts.Of(newest.Payload) is not { } f || f.Incarnation != ChangeEvent.IncarnationId(position.Incarnation)) return new(position.Rewound(), CannotTell);
         // newer than where it would go back anyway (without a safe position: the position, all of which it then holds): that is where it goes on
         if (f.CommitLsn > (position.Safe?.CommitLsn ?? position.LastCommitLsn)) return new((position.Rewound() ?? position) with { Receipt = newest.Receipt });

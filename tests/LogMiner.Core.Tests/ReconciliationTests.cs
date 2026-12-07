@@ -240,6 +240,15 @@ public class ReconciliationTests
         Assert.True(decision is { Gap: null, Position: { RestartLsn: var r, LastCommitLsn.IsZero: true } } && r == L(0x100, 1), $"{decision}");
         var safe = Position(L(0x300, 1), L(0x300, 4), L(0x2F0, 1), held: true, safe: new SafePosition(L(0x200, 1), L(0x200, 4), L(0x1F0, 1), true));
         Assert.Null(Reconciliation.AfterLoss(safe, told: true, new StreamHolding(null)).Position);
+        // a start point (Latest, and Earliest since it is saved before anything is published): no restart point, no transaction, the record before where
+        // SQL Server held the log from. Everything after it is read again, and a log that no longer reaches back to it is refused there
+        var start = Position(L(0x300, 1), L(0x300, 4), L(0x2F0, 1), held: true, safe: new SafePosition(default, L(0x100, 0), default, false));
+        var back = Reconciliation.AfterLoss(start, told: true, new StreamHolding(null));
+        Assert.True(back is { Gap: null, Position: { RestartLsn.IsZero: true, LastBeginLsn.IsZero: true, Held: false, LastCommitLsn: var c } } && c == L(0x100, 0), $"{back}");
+        // a position written back to read a transaction again from its beginning names none either, but it has a restart point: what was published before
+        // it is not published again, so a destination that holds nothing of the stream any more lost it
+        var written = Position(L(0x300, 1), L(0x300, 4), L(0x2F0, 1), held: true, safe: new SafePosition(L(0x170, 1), L(0x180, 2), default, false));
+        Assert.Null(Reconciliation.AfterLoss(written, told: true, new StreamHolding(null)).Position);
     }
 
     /// <summary>A destination that cannot tell how much it lost: back to the safe position, and a gap (what it lost before that is not published again).
