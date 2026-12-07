@@ -914,7 +914,8 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
   model's fixed case, and `PostgresSinkTests`: nothing released before the next transaction), the transaction taking its place not required to be
   below the durable position (the model at random, once in its runs: `sp_repldone` beyond the durable checkpoint; now every time by the fixed case
   `What_takes_the_place_of_a_position_without_a_transaction_is_below_the_durable_position`: a `Latest` start point durable, two transactions
-  acknowledged one by one while the next position is saved, no release interval).
+  acknowledged one by one while the next position is saved, no release interval; with one, the guard taken as at or below the durable position
+  releases the bookmark, also caught).
 * **A change stored again after a newer one (8 of 8 caught):** the read back from the last message ending at its first change (the answer before:
   `ReconciliationTests`, the model's fixed case, `JetStreamSinkTests`; the model's random rules did not catch it in 80 cases), the position bounding
   the read although there is a receipt (`ReconciliationTests`), JetStream reading each window forward, ignoring the receipt, trusting one whose

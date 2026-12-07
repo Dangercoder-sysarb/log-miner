@@ -459,12 +459,15 @@ public class CapturePipelineProperties
     /// released: the transaction acknowledged before the newest takes its place, and only when it is below the new durable position. While a position is
     /// saved more may be acknowledged; the transaction before the newest is then the one being saved (the bookmark) or beyond it (log the destination is not
     /// known to hold durably). Without that guard (a mutant the model's random rules caught once in their runs) sp_repldone went beyond the durable position.
+    /// <paramref name="acknowledgedWhileSaving"/>: one makes the transaction before the newest the one being saved, two one beyond it.
     /// </summary>
-    [Fact]
-    public void What_takes_the_place_of_a_position_without_a_transaction_is_below_the_durable_position()
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void What_takes_the_place_of_a_position_without_a_transaction_is_below_the_durable_position(int acknowledgedWhileSaving)
     {
         using var m = new PipelineMachine(useSpool: false, preexistingRows: 2); // Latest; no release interval: what is releasable is released at once
-        var saved = m.AcknowledgedTwiceWhileAPositionAfterOneWithoutATransactionIsSaved();
+        var saved = m.AcknowledgedWhileAPositionAfterOneWithoutATransactionIsSaved(acknowledgedWhileSaving);
         m.Log_is_never_released_beyond_the_durable_checkpoint(null!);
         m.Log_is_released_only_at_a_commit(null!);
         Assert.True(m.ReleasedThrough < saved, $"released through {m.ReleasedThrough}: the bookmark {saved}, or beyond it");
@@ -1973,9 +1976,9 @@ public class CapturePipelineProperties
         }
 
         /// <summary>A Latest start point is durable (it names no transaction: the record before the end of the log); a change is acknowledged, and while its
-        /// position is being saved two more are, each in a batch of its own: the transaction acknowledged before the newest is then beyond the position being
-        /// saved. Returns that position's commit.</summary>
-        public Lsn AcknowledgedTwiceWhileAPositionAfterOneWithoutATransactionIsSaved()
+        /// position is being saved <paramref name="more"/> are, each in a batch of its own: the transaction acknowledged before the newest is then the one being
+        /// saved (one) or beyond it (two). Returns that position's commit.</summary>
+        public Lsn AcknowledgedWhileAPositionAfterOneWithoutATransactionIsSaved(int more)
         {
             Flush(); // the start point is durable
             Assert.True(_store.Last is { LastBeginLsn.IsZero: true, LastCommitLsn.IsZero: false }, $"the premise: the durable position names no transaction: {_store.Last}");
@@ -1985,12 +1988,13 @@ public class CapturePipelineProperties
             _store.Arm();
             var flush = Task.Run(FlushAsync);
             Sync(() => _store.Entered);
-            for (var i = 0; i < 2; i++) { _db.CommitNewInsert(); while (PumpOnce()) { } }
+            for (var i = 0; i < more; i++) { _db.CommitNewInsert(); while (PumpOnce()) { } }
             var acknowledged = _capture.AcknowledgedCommit;
             _store.Open();
             Sync(() => flush);
-            Assert.True(_store.Last!.LastCommitLsn == saving && acknowledged > _db.ReplicatedCommitBefore(acknowledged) && _db.ReplicatedCommitBefore(acknowledged) > saving,
-                $"the premise: {saving} was saved while two more were acknowledged, up to {acknowledged}");
+            var before = _db.ReplicatedCommitBefore(acknowledged);
+            Assert.True(_store.Last!.LastCommitLsn == saving && acknowledged > before && (more == 1 ? before == saving : before > saving),
+                $"the premise: {saving} was saved while {more} more were acknowledged, up to {acknowledged}");
             return saving;
         }
 
