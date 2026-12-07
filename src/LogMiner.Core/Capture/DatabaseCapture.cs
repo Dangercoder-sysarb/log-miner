@@ -419,7 +419,9 @@ public sealed class DatabaseCapture
     /// The start point (its commit) whose truncation this capture recorded (ResumeAfterTruncationAsync). While nothing is acknowledged since a start point
     /// the position keeps its restart (<see cref="PendingCheckpoint"/>), and every fault or new process read from where the log begins, found it after the
     /// start point and recorded the same gap again, at the fault backoff for as long as the destination refused (found by a review). After the gap a reset
-    /// to that start point reads on from where reading resumed, and the position saved restarts there. Memory only, and only for the start point the gap was
+    /// to that start point reads on from where reading resumed, and the position saved restarts there. Memory only (a process that ends after the gap is
+    /// recorded and before that position is saved leaves the start point stored, and the next one records the same gap once more: found by a review, pinned
+    /// in CapturePipelineProperties, not changed: the gap is written first so that it is never skipped), and only for the start point the gap was
     /// recorded for: a stream that goes back to its start point later (a new capture, after the destination lost what it had) must find the log truncated
     /// past it again, or a change published before the gap is lost without one (found by a review of the first fix, which took a stored place of resuming as
     /// covering any position).
