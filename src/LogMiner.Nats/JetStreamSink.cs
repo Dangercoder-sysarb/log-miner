@@ -269,7 +269,7 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
             {
                 answers[s.Key] = new StreamHolding(null, Failure: ex is OperationCanceledException
                     ? $"the stream {options.StreamName} did not say within {LookBackTimeout.TotalSeconds:0} s what it holds of the database"
-                    : $"{ex.GetType().Name}: {ex.Message} (reading the stream back past a load needs $JS.API.CONSUMER.CREATE.{options.StreamName}.>, $JS.API.CONSUMER.MSG.NEXT.{options.StreamName}.> and " +
+                    : $"{ex.GetType().Name}: {ex.Message} (reading the stream back needs $JS.API.CONSUMER.CREATE.{options.StreamName}.>, $JS.API.CONSUMER.MSG.NEXT.{options.StreamName}.> and " +
                       $"$JS.API.CONSUMER.DELETE.{options.StreamName}.>: docs/kubernetes.md)");
             }
         });
@@ -326,7 +326,9 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
     /// That is one request when the newest message is a change at or below the position, or the receipt's own message. More than
     /// <see cref="LookBackLimit"/> messages: the highest of those it looked at (the newest of them is a change after the position, and every one stored after
     /// it with a higher position is among them: found after more than that many changes sent again, not otherwise), or, with no change among them, it cannot
-    /// tell. A message of another database on the way: it cannot tell.
+    /// tell. A message of another database on the way (two databases whose subjects are the same) is passed over: its id and <c>lm-db</c> say whose it is,
+    /// and it says nothing about this identity. (Giving up there, as the look further back from another identity does, would make a database whose newest
+    /// message is its own change, told in one request before, one that is not compared whenever it is read back.)
     /// </summary>
     private static async Task<StreamHolding?> NewestOfThisIdentityAsync(NatsJSContext js, INatsJSStream stream, string db, StreamQuery query, StoredMessage top,
         List<KeyValuePair<string, string>> headers, Kind kind, CancellationToken ct)
@@ -352,8 +354,7 @@ public sealed class JetStreamSink(JetStreamSinkOptions options) : ISink
             for (var i = window.Count - 1; i >= 0 && more; i--)
             {
                 var m = window[i];
-                if (m.Db != db) return null;
-                var own = m.Id?.StartsWith(query.IdPrefix, StringComparison.Ordinal) == true;
+                var own = m.Db == db && m.Id?.StartsWith(query.IdPrefix, StringComparison.Ordinal) == true;
                 more = scan.Add(m.Seq, own && m.Op is "c" or "u" or "d", own ? EventEncoder.PositionOf(m.Id, query.IdPrefix) : null);
             }
             end = from;

@@ -129,10 +129,11 @@ Once per instance, as a sysadmin. SQL Server 2022, on Windows or Linux, with TCP
   ```
 
   Without `ManageStream`, `$JS.API.STREAM.CREATE.LOGMINER` is not needed. The service reads the stream at every start, to compare each database with
-  what the stream holds of it (design.md, a whole-server restore): one request per database (`STREAM.MSG.GET`), and, when the newest message of a
-  database is a row of a load or of another identity of it, further back through a consumer of its own, deleted after it (`CONSUMER.*`). Without
-  those three a database whose newest message is a load's is not started, and the log says why (*tested*, nats-server 2.15.3: before, such a start did
-  not return, and the server logged a permissions violation every 10 s). Heartbeats (off by default) go to `cdc.<server>.<db>._heartbeat`, which
+  what the stream holds of it (design.md, a whole-server restore): one request per database (`STREAM.MSG.GET`), and further back through a consumer
+  of its own, deleted after it (`CONSUMER.*`), when the newest message of a database is a row of a load or of another identity of it, or a change
+  stored after the receipt saved with the position (after a crash between an acknowledgement and the next save: a change sent again after the
+  duplicate window may hide a newer one). Without those three such a database is not started, and the log says why (*tested*, nats-server 2.15.3:
+  before, such a start did not return, and the server logged a permissions violation every 10 s). Heartbeats (off by default) go to `cdc.<server>.<db>._heartbeat`, which
   `cdc.>` covers; with another `Heartbeat__DestinationTemplate`, publishing to it must be permitted, too. A publish that is not permitted gets no
   answer, only an error of the connection (nats-server 2.15.3, measured with natscli). A change that is not answered in time gives up the connection
   with everything in it, for every database; a heartbeat that is not answered fails alone and the changes go on as before (*measured*, see

@@ -1196,8 +1196,8 @@ public sealed class JetStreamSinkTests(ITestOutputHelper output) : IDisposable
     }
 
     /// <summary>Two databases whose names come to the same subject (<c>x.y</c> and <c>x_y</c>): a message says whose it is (lm-db), so the newest one is
-    /// told for its own database; for the other the answer is ambiguous and left out (cannot tell), and so is it for the first when the walk back past a
-    /// load of it meets the other's change.</summary>
+    /// told for its own database; for the other the answer is ambiguous and left out (cannot tell). The walk back past a load of the first passes over the
+    /// other's change to its own (before the read back became the way of a start, it gave up there and could not tell).</summary>
     [Fact]
     public async Task Two_databases_that_share_a_subject_cannot_be_told_apart()
     {
@@ -1214,7 +1214,27 @@ public sealed class JetStreamSinkTests(ITestOutputHelper output) : IDisposable
         await SendAsync(sink, Change("u2", "x_y", "t"));
         await SendAsync(sink, Change("d-r", "x.y", "t", "r"));
         held = await sink.NewestChangesAsync(new[] { "x.y", "x_y" }.ToDictionary(d => d, d => Ask(d)), CancellationToken.None);
-        Assert.Empty(held);
+        Assert.Equal("x.y:1:d1", held["x.y"].Newest!.MessageId);
+        Assert.False(held.ContainsKey("x_y"));
+    }
+
+    /// <summary>The same two databases, with changes whose ids say where they are: x.y's newest change is stored after the receipt its position was saved
+    /// with, and x_y's change between them. Read back to the receipt past x_y's, the answer is x.y's newest change; giving up at x_y's change (as the walk
+    /// back past a load did) would make a database told in one request before (its newest message its own change) one that is not compared.</summary>
+    [Fact]
+    public async Task A_change_of_another_database_on_the_same_subject_is_passed_over_on_the_way_back()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using var sink = Sink();
+        await sink.StartAsync(CancellationToken.None);
+        await SendAsync(sink, Committed("x.y", 0x100));
+        var saved = sink.ReceiptOf("x.y")!;
+        await SendAsync(sink, Committed("x_y", 0x150));
+        await SendAsync(sink, Committed("x.y", 0x200));
+        var query = Ask("x.y", receipt: saved) with { StoredAt = SqlServerPosition.Of(new Lsn(0x2F, 0x100, 3), int.MaxValue) };
+        var held = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["x.y"] = query }, CancellationToken.None);
+        Assert.True(held.TryGetValue("x.y", out var answer) && answer is { Failure: null, Later: null } && answer.Newest?.MessageId == Committed("x.y", 0x200).MessageId, $"{answer}");
     }
 
     /// <summary>
