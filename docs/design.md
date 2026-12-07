@@ -659,6 +659,16 @@ restore), which the load the gap requests deletes (the engine alone, without loa
   `Spooled` start keeps them (it cannot tell them from what a `Spooled` run acknowledged on its disk) and forwards them. A change the destination
   acknowledged after the last saved position and lost (power), which the source sends again from that position, is then stored after them, and a
   consumer that keeps a high-water mark passes over it. (With `AckOn=Delivered` such records are not forwarded.)
+* A spool's drop is durable when the destination answers lost, before the engine has written the position back; when it does not (the stream cannot say
+  what it holds, or the log's beginning cannot be read: the database is not taken over now) and the destination later answers that it has the receipt
+  after all (a Postgres standby promoted behind, then the old primary back), the source goes on from its old position, and what a `Spooled` run had
+  acknowledged on this disk of that database after what was delivered is in no stored message, with no gap. Not seen with JetStream, whose answer does
+  not go from lost back to present in the cases read (read from the code; found by a review; not changed: holding the records back instead would hold
+  every database behind them).
+* `dropped.lmc` and `spooled.lmc` are written to a temporary file, fsync'd and renamed, but the directory is not fsync'd: a power loss within seconds of
+  the rename can bring back the older file, and with it records forwarded that must not be (the cases those files were made for). `cursor.lmc` is
+  written the same way, where an older one means duplicates only (read from the code; found by a review; not changed: it needs a platform call that is
+  not tested here).
 * A destination that loses what it acknowledged while the spool acknowledges on its own disk (`AckOn=Spooled`): positions get no receipt of their own
   then (at most they keep one an earlier `Delivered` run saved), so nothing notices, and what the spool had delivered is in no stored message, with no
   gap (found with the pipeline model once it could lose then: 6 committed changes never delivered, no gap; the model as committed loses behind a spool

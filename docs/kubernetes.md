@@ -381,7 +381,9 @@ that allows them keeps the newest of each database, and lets anybody who may pub
 
 The spool (`LogMiner__Sink__Spool__*`) and file positions (`LogMiner__State__Type=File`) need a durable disk on the host. They are not meant for a
 pod. At start, what a run with `AckOn=Spooled` left in the spool undelivered is held until the source sends something, has checked its receipts, or
-5 minutes have passed (not a setting): a destination that lost what it acknowledged is asked first. This version writes `dropped.lmc` and fills
+5 minutes have passed (not a setting): a destination that lost what it acknowledged is asked first. With `AckOn=Spooled` positions have no receipts of
+their own, so there is usually nothing to check, and after a restart in a quiet period those records reach the destination up to 5 minutes late (read
+from the code; not changed). This version writes `dropped.lmc` and fills
 `spooled.lmc` in the spool's directory; an older version does not read them and would forward records that must not be (those dropped for a
 destination that went back, those a `Delivered` run left behind a `Spooled` run). Do not roll back to an older version over a spool that is not empty.
 
