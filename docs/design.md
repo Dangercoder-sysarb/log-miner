@@ -983,6 +983,13 @@ many databases whose connections time out while the server is down can last unti
 it (error 9003, *measured*). At a position that is a commit of the history written after the restore (the same positions come again) it would release
 log the miner has not read; a log backup then truncates it, and the Broken gap with a load that the next run records covers those changes (recorded,
 not silent; a database the destination cannot compare is as with any restore), but they are not published one by one. Checking SQL Server's start time in the release's own batch, as every read does, would close it.
+**Open**, found by the pipeline model's random rules in the last Core runs of the restore-model step, on the code before it as well (9c55a92); the
+cause is not established. A run without a durable position yet (an `Earliest` start, a load requested, a fault while a transaction was prepared,
+sink failures that stored half a batch, DDL, log backups, then the log released by someone else and backed up before the first position was saved)
+delivered the insert of a row whose delete was in the truncated log, and recorded no gap: the load the model runs at the end found the row in the
+consumer's copy and not in the table ("load final2 mentions rows 14 neither as loaded nor as changed"). Replay with `ReproduceFailure` on
+`Every_committed_change_is_delivered_once_in_commit_order`: `AXicnVVRVoNADMxAixarUv0o+mwrN/Es3ssreCTPIgJZJssGLPDo5m2GTDLJ0s9cBO0tZftIYZZuO2vXHwECpLU641mNE/pL6Hf+EmMNgTf90kDoDt5XZbsYPyFqRWz73e5J4ErFNbozLA5+o/hKjZqTv6pcU3DWLy9KI5M7QC/R9p+n68yXyR2mZozv7/9X6lErPKhxGyKCots9KwVjQ2CkaCPynecQMlL+wnsxNDhbFzh0PlfjGEmApBiLcmSptMj/rnyParwl+oCFTpiZ6MPcDOMwOwX5ZApyYrmO2ZR97wxzP8rf8TkOeewoFFs2ATGpgXoEM/tT1ZVPVUE0tDDFzDPH3Dxulp+VY77DwlSWcI8QdW4+Rj6e7wQQI7DyqEBHQj+7cXcQ6UJBIBNV7ZCc07TVQmFbzabgI8uJrUxL9bLsEagO+qYW5yvULHylQq8w2zQ+Z17TThrhDgJ4qLPneIJzcj5UaismJYQpwoR2HQ9cK9KY/frwG9I0jYj/luQXtM8RCw==`. Two simpler cases did not reproduce it: a change stored and not
+acknowledged, then that release in the same run (a gap is recorded), and one acknowledged, the process ending before the first save, then that release.
 
 ## 7. Measured end-to-end (lab host, 1,200 databases, 200 transactions/s spread over all of them)
 
