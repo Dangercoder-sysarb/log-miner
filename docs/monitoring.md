@@ -294,7 +294,7 @@ How they are built:
   it is above 0 for good, and an operator can do nothing about it at 3 a.m. So no rule; the gauge is for a dashboard, and the health line says
   `<n> database(s) were not compared with the destination at their take-over, e.g. <database>`. A whole-server restore that is noticed fires
   `LogMinerGapRecorded`. A database the destination holds nothing of is counted only when its position keeps a receipt (it says that something was
-  acknowledged): with `AckOn=Spooled` positions keep none, so there the gauge does not show the databases a `MaxAge` emptied, and a restore to a backup
+  acknowledged): with `AckOn=Spooled` positions get none of their own (at most they keep one an earlier `Delivered` run saved), so there the gauge does not show the databases a `MaxAge` emptied, and a restore to a backup
   older than their last changes is not noticed for them either (found by a review).
 * **Thresholds to set for your instance**: the log's size (4 GiB), how long it may be held (1 h: a few log backup intervals), the age of the last log
   backup (6 h, and less than the interval of full backups, which set that time too), the publish lag (60 s), the heartbeat rules' windows (longer than

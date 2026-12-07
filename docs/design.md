@@ -614,9 +614,11 @@ restore), which the load the gap requests deletes (the engine alone, without loa
 * A spool switched from `AckOn=Delivered` to `Spooled` while it holds records the `Delivered` run wrote and the destination never acknowledged: a
   `Spooled` start keeps them (it cannot tell them from what a `Spooled` run acknowledged on its disk) and forwards them. A change the destination
   acknowledged after the last saved position and lost (power), which the source sends again from that position, is then stored after them, and a
-  consumer that keeps a high-water mark passes over it. (With `AckOn=Delivered` such records are not forwarded.) And with `AckOn=Spooled` positions
-  keep no receipt: a destination that loses what it acknowledged is not noticed at all; the pipeline model's destination loses what it acknowledged
-  behind a spool only while it acknowledges on delivery.
+  consumer that keeps a high-water mark passes over it. (With `AckOn=Delivered` such records are not forwarded.)
+* A destination that loses what it acknowledged while the spool acknowledges on its own disk (`AckOn=Spooled`): positions get no receipt of their own
+  then (at most they keep one an earlier `Delivered` run saved), so nothing notices, and what the spool had delivered is in no stored message, with no
+  gap (found with the pipeline model once it could lose then: 6 committed changes never delivered, no gap; the model as committed loses behind a spool
+  only while it acknowledges on delivery). `AckOn=Spooled` relies on a destination that keeps what it acknowledged.
 * A snapshot put back with the memory of the machine (a VM snapshot with memory): SQL Server does not start again, so a run that outlives it is not
   ended by that; its next read is refused while the log ends before its position (`50004`, the run ends and the next one compares), which the miner
   normally tries within milliseconds, but a run that reads again only after the applications wrote past its position reads on. Not modelled.
