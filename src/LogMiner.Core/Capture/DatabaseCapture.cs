@@ -426,8 +426,12 @@ public sealed class DatabaseCapture
             // transaction is not acknowledged yet: the destination is down, say): the restart stays the start point's, and everything after it is read again.
             // A later run compares the tables it finds with its position (ReloadSchemaAsync), and from a restart point behind those layouts it would take
             // tables that were there from the start for ones that are captured later: a gap and a load each, at every start while the destination is down.
-            // Caught up, its last record is behind every table the stream knows of, and what is captured after it is captured later.
-            if (_durable is { RestartLsn.IsZero: true, LastBeginLsn.IsZero: true, Held: false } start && cp.LastCommitLsn == start.LastCommitLsn && !cp.Settled && cp.RestartLsn < _tablesSetAt)
+            // Caught up, its last record is behind every table the stream knows of, and what is captured after it is captured later. Not once reading resumed
+            // after the start point was truncated (a gap, ResumeAfterTruncationAsync): from the start point's restart every fault and every new process read
+            // from where the log begins, found it after the start point and recorded the same gap again, at the fault backoff for as long as the destination
+            // refused (found by a review). Where reading resumed is the restart then, as before the clamp.
+            if (_durable is { RestartLsn.IsZero: true, LastBeginLsn.IsZero: true, Held: false } start && cp.LastCommitLsn == start.LastCommitLsn && !cp.Settled && cp.RestartLsn < _tablesSetAt
+                && cp.ResumedAt <= start.ResumedAt)
                 cp = cp with { RestartLsn = default, Settled = false };
             if (_durable is { } d && d.LastCommitLsn == cp.LastCommitLsn && d.RestartLsn == cp.RestartLsn && d.Held == cp.Held && d.ResumedAt == cp.ResumedAt && d.ResumedInGap == cp.ResumedInGap && d.Settled == cp.Settled && d.Safe == cp.Safe) return null;
             return cp;
@@ -667,13 +671,10 @@ public sealed class DatabaseCapture
         {
             rows++;
             // Only the start point is durable, and the read began wherever the log begins now. The log has no holes, so it must reach back to that
-            // point; otherwise somebody else released it before the first read. Or to where reading resumed after a truncation that was dealt with
-            // (ResumeAfterTruncationAsync: a gap, or nothing lost): while nothing is acknowledged since the start point the position saved keeps its restart
-            // (PendingCheckpoint) with where reading resumed, and every fault or new process read from where the log begins, found it after the start point
-            // and recorded the same gap again, at the fault backoff for as long as the destination refused (found by a review).
+            // point; otherwise somebody else released it before the first read.
             if (rows == 1 && _scanFrom is null && _skipThrough.IsZero && !_silent)
                 lock (_gate) if (_durable is null && _baseline is null) _safe ??= new SafePosition(r.Lsn, default, default, false); // this is where the stream begins
-            if (rows == 1 && _scanFrom is null && !_skipThrough.IsZero && r.Lsn > new Lsn(_skipThrough.Vlf, _skipThrough.Block, (ushort)(_skipThrough.Slot + 1)) && r.Lsn > _resumedAt)
+            if (rows == 1 && _scanFrom is null && !_skipThrough.IsZero && r.Lsn > new Lsn(_skipThrough.Vlf, _skipThrough.Block, (ushort)(_skipThrough.Slot + 1)))
                 throw new LogTruncatedException(_skipThrough, r.Lsn);
             lock (_gate)
             {
