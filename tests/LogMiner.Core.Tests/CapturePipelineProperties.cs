@@ -702,6 +702,8 @@ public class CapturePipelineProperties
         /// <summary>The first checkpoint ever saved: where the stream's guaranteed range starts.</summary>
         public Checkpoint? First { get; private set; }
         public Checkpoint? Last { get; private set; }
+        /// <summary>After every save that is not a rewind.</summary>
+        public Action? Saved { get; set; }
 
         public async Task SaveAsync(IReadOnlyCollection<Checkpoint> checkpoints, CancellationToken ct)
         {
@@ -714,6 +716,7 @@ public class CapturePipelineProperties
             await _inner.SaveAsync(checkpoints, ct);
             First ??= checkpoints.FirstOrDefault();
             Last = checkpoints.LastOrDefault() ?? Last;
+            if (!Rewinding) Saved?.Invoke();
         }
     }
 
@@ -1342,6 +1345,8 @@ public class CapturePipelineProperties
             _useSpool = useSpool;
             _db = new SimulatedLog(() => Sync(() => _store.LoadAsync("db", CancellationToken.None))?.LastCommitLsn ?? default);
             _db.HasPosition = () => _store.First is not null;
+            // a position saved while the spool acknowledged on its own disk has no receipt of the destination's, until one is saved on delivery
+            _store.Saved = () => _withoutReceipt = _useSpool && !_spoolDelivered;
             _db.OnRead = () =>
             {
                 if (_heartbeats != 2) return;
@@ -1684,7 +1689,17 @@ public class CapturePipelineProperties
         /// <summary>The destination may lose what it acknowledged: with a release interval, and behind a spool only while it acknowledges on delivery. With
         /// AckOn=Spooled positions keep no receipt of the destination's (an earlier one at most), so a destination that loses what it acknowledged then is not
         /// noticed (not modelled; docs/design.md).</summary>
-        private bool Losing => _delayed && (!_useSpool || _spoolDelivered);
+        private bool Losing => _delayed && (!_useSpool || _spoolDelivered) && !_withoutReceipt;
+
+        /// <summary>
+        /// The stored position was saved while the spool acknowledged on its own disk (AckOn=Spooled): it has no receipt of the destination's, also after a
+        /// switch to Delivered until a position is saved on delivery, so what the destination loses meanwhile is not noticed (not covered, docs/design.md).
+        /// Found with the model's random rules in a longer run (800 cases; ReproduceFailure
+        /// "AXicfY5LCgAgCERH2kTQon3RZdp2/+uUST/IENHhjTIVABEBrjeyDCuDAbMhynYFwlULJBEvZOeinMbfTwV5liuqOSJPbwMo2gIM"): a change acknowledged by a Spooled run and
+        /// saved, a switch to Delivered, then the destination restored from a backup without it before anything new was acknowledged: never delivered, no gap
+        /// (the same on the code before this step). Losing went by the spool's mode only.
+        /// </summary>
+        private bool _withoutReceipt;
 
         private void OpenSpool()
         {
