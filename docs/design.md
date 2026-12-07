@@ -495,7 +495,8 @@ has the first one.
   (*measured* on the lab, logging in inside the container: at the first login, 1.4 s after the process started, it was the start before's for 2.5 s
   more; in a restore test, the time the copy had, which is the one a run that began before the copy was taken knows). A read the log refuses as beyond
   its end (`50004`; also when the layouts are read again, which said `9005` before) ends the run, too. Such a run ends as any run that fails does:
-  `logminer_runs_failed_total` counts it, and once after an ordinary restart of SQL Server is expected (monitoring.md, *LogMinerRunsRestarting*).
+  `logminer_runs_failed_total` counts it, and once after an ordinary restart of SQL Server is expected (monitoring.md, *LogMinerRunsRestarting*; read from
+  the code, not measured with the service).
 
 **A new stream.** A database that went back goes on as a new generation of its stream: `{incarnation}~{n}.{tag}`, one more than the stored one, with
 a random tag (e.g. `~2.3F9A61C0B2D4`, 64 characters in all; the column holds 80), so that a state restored from before it was made, which counts the

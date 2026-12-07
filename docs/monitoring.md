@@ -342,7 +342,8 @@ Runs end with an error again and again. Each starts over from the saved position
 * `SQL Server started again since this run began (...): it may have come back from older disks`, or `the log ends at ..., before ... which was read
   earlier: the database was put back to an earlier state` (error 50004 of the reader): the run ends **on purpose**, so that the next one compares every
   database with the destination before anything is read or sent (a whole-server restore takes SQL Server back without a RESTORE, design.md section 3).
-  After an ordinary restart of SQL Server it is one run (counted in `logminer_runs_failed_total` like any other), and the next run notices nothing; after
+  After an ordinary restart of SQL Server it is one run (counted in `logminer_runs_failed_total` like any other; read from the code, not measured with the
+  service, and runs that fail to start while SQL Server is down come on top), and the next run notices nothing (*tested*, `WholeServerRestoreTests`); after
   a restore the next run records a gap for each database that went back ([LogMinerGapRecorded](#logminergaprecorded)). Again and again: SQL Server
   restarting again and again, which its own log shows.
 
