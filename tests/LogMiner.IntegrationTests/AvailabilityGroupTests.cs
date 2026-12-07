@@ -251,9 +251,10 @@ public sealed class AvailabilityGroupTests : IAsyncLifetime
         public void Starting(string why) { }
     }
 
-    /// <summary>A run of the SQL Server source as the service has it (state database, lease, engine), with this check (and <paramref name="also"/> included).</summary>
+    /// <summary>A run of the SQL Server source as the service has it (state database, lease, engine), with this check (and <paramref name="also"/> included),
+    /// publishing to a memory sink, or to <paramref name="destination"/>.</summary>
     private static async Task<(SqlServerSource Source, MemorySink Sink)> StartAsync(string server, string db, string state, AvailabilityGroupCheck check, Lines lines, TimeSpan within,
-                                                                                    params string[] also)
+                                                                                    ISink? destination = null, params string[] also)
     {
         var s = new SqlServerSourceSettings
         {
@@ -267,7 +268,7 @@ public sealed class AvailabilityGroupTests : IAsyncLifetime
         var source = new SqlServerSource(s, TestServer.ConnectionString(), new SourceContext { Settings = section, Section = section, Loggers = loggers, Log = lines }, null, check);
         var sink = new MemorySink();
         var sw = Stopwatch.StartNew();
-        Assert.Null(await source.StartAsync(sink, new Host(), CancellationToken.None));
+        Assert.Null(await source.StartAsync(destination ?? sink, new Host(), CancellationToken.None));
         Assert.True(sw.Elapsed < within, $"the start took {sw.Elapsed.TotalSeconds:F1} s\n{lines}");
         return (source, sink);
     }
@@ -306,7 +307,7 @@ public sealed class AvailabilityGroupTests : IAsyncLifetime
         try
         {
             var lines = new Lines();
-            var (source, _) = await StartAsync($"ag-{_tag}-off", db, state, check, lines, TimeSpan.FromSeconds(60), offline, plain);
+            var (source, _) = await StartAsync($"ag-{_tag}-off", db, state, check, lines, TimeSpan.FromSeconds(60), null, offline, plain);
             try
             {
                 await UntilAsync(() => lines.About("IN AN AVAILABILITY GROUP").Count > 0, "no error for the database that is not online", lines);
@@ -319,7 +320,7 @@ public sealed class AvailabilityGroupTests : IAsyncLifetime
                 await source.StopAsync();
                 await source.DisposeAsync();
             }
-            var (second, _) = await StartAsync($"ag-{_tag}-off", db, state, check, lines, TimeSpan.FromSeconds(60), offline, plain);
+            var (second, _) = await StartAsync($"ag-{_tag}-off", db, state, check, lines, TimeSpan.FromSeconds(60), null, offline, plain);
             try
             {
                 Assert.Null(Gauge(second)); // its check has not answered
@@ -333,6 +334,58 @@ public sealed class AvailabilityGroupTests : IAsyncLifetime
             }
         }
         finally { await TestServer.ExecAsync($"ALTER DATABASE [{offline}] SET ONLINE; ALTER DATABASE [{plain}] SET ONLINE;"); }
+    }
+
+    /// <summary>A destination that says how it keeps messages (<see cref="ISink.UnsupportedRetention"/>), and otherwise is a memory sink.</summary>
+    private sealed class Removing(string? unsupported) : ISink
+    {
+        private readonly MemorySink _inner = new();
+        public string Name => "removing";
+        public SinkHealth Health => _inner.Health;
+        public string? UnsupportedRetention => unsupported;
+        public Task StartAsync(CancellationToken ct) => _inner.StartAsync(ct);
+        public ValueTask<Task> SendAsync(IReadOnlyList<SinkMessage> messages, CancellationToken ct) => _inner.SendAsync(messages, ct);
+        public ValueTask DisposeAsync() => _inner.DisposeAsync();
+    }
+
+    /// <summary>
+    /// A destination that removes messages by itself (a JetStream stream with interest or work-queue retention or a limit per subject, which is not supported:
+    /// <see cref="ISink.UnsupportedRetention"/>) is an error at the run's start and in every health line; one that keeps messages by its limits, nothing. Found
+    /// by a review: such a stream was accepted without a word. (With the harness of this class: a run of the source as the service has it.)
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_destination_that_removes_messages_by_itself_is_an_error_at_the_start_and_in_every_health_line(bool removes)
+    {
+        var state = $"lm_it_agstate_{_tag}";
+        await TestServer.ExecAsync($"CREATE DATABASE [{state}];");
+        _databases.Add(state);
+        var db = await TestServer.CreateDatabaseAsync("CREATE TABLE dbo.t (id int NOT NULL PRIMARY KEY, v int NULL);", "t");
+        _databases.Add(db);
+        const string Says = "the stream T removes messages by itself (a limit of 10 message(s) per subject), which logminer does not support";
+        var lines = new Lines();
+        var (source, _) = await StartAsync($"rm-{_tag}", db, state, new AvailabilityGroupCheck((_, _) => Task.FromResult(InGroup()), TimeSpan.FromSeconds(3)), lines,
+            TimeSpan.FromSeconds(60), new Removing(removes ? Says : null));
+        try
+        {
+            var atStart = lines.About("removes messages by itself");
+            source.LogHealth();
+            source.LogHealth();
+            var all = lines.About("removes messages by itself");
+            if (!removes)
+            {
+                Assert.Empty(all);
+                return;
+            }
+            Assert.Equal([(LogLevel.Error, "removing: " + Says)], atStart);
+            Assert.Equal([(LogLevel.Error, "removing: " + Says), (LogLevel.Error, "health: removing: " + Says), (LogLevel.Error, "health: removing: " + Says)], all);
+        }
+        finally
+        {
+            await source.StopAsync();
+            await source.DisposeAsync();
+        }
     }
 
     private static async Task ArrivedAsync(MemorySink sink, int count, Lines lines)
