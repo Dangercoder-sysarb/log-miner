@@ -649,8 +649,8 @@ public sealed class WholeServerRestoreTests(ITestOutputHelper output)
 
     /// <summary>
     /// Until SQL Server's oldest unreleased transaction lies beyond everything the database has committed so far: the service released it all. A release
-    /// names the transaction of the checkpoint before the newest one (the newest is the bookmark), so a few more transactions (in dbo.tick, captured
-    /// too) carry the release past what was written.
+    /// names a transaction before the newest saved one (the newest is the bookmark), so a few more transactions (in dbo.tick, captured too) carry the
+    /// release past what was written.
     /// </summary>
     internal static async Task<Lsn?> ReleasedAsync(ServiceRig rig, string db, string what, int seconds = 60)
     {
