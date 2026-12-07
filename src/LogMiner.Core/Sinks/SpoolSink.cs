@@ -306,7 +306,9 @@ public sealed class SpoolSink : ISink
             // after the last saved position, which the source sent again from there; a consumer that keeps a high-water mark passed over that change).
             _spooledThrough = Math.Min(spooled ?? long.MaxValue, _nextSeq - 1);
             _discardThrough = _nextSeq - 1;
-            if (spooled is null) WriteMarker(_spooledThrough); // before anything is written with AckOn=Delivered
+            // before anything is written with AckOn=Delivered; also when the marker names records beyond the recovered end, which a crash lost (they do not
+            // exist, and the records written next get their sequence numbers: never acknowledged unless delivered, as the dropped ones above)
+            if (spooled is null || spooled > _spooledThrough) WriteMarker(_spooledThrough);
             if (_deliveredSeq >= _spooledThrough) File.Delete(marker); // everything that may have been acknowledged on this disk is delivered
         }
         await _inner.StartAsync(ct);
@@ -437,10 +439,17 @@ public sealed class SpoolSink : ISink
             foreach (var (stream, s) in streams.ToArray()) if (s.LastSeq <= _deliveredSeq) streams.Remove(stream);
             if (streams.Count == 0) _undelivered.Remove(db);
         }
+        // A drop names the last record handed out when it was made, which may have been in the write queue then, not on the disk: a crash that lost it gives
+        // its sequence number to a new record, of the dropped database too, which would be passed over and counted as delivered (with AckOn=Spooled
+        // acknowledged at its fsync: never stored, no gap; found by a review). What lies beyond the recovered end does not exist. Clamped durably, before
+        // anything new is written: a later start would otherwise clamp against a later end and swallow the new records all the same.
+        var clamped = false;
+        foreach (var (database, through) in _dropped.ToArray())
+            if (through > _nextSeq - 1) (_dropped[database], clamped) = (_nextSeq - 1, true);
         // the forwarder has passed what they name
         var passed = _dropped.Where(d => d.Value <= _deliveredSeq).Select(d => d.Key).ToList();
         foreach (var database in passed) _dropped.TryRemove(database, out _);
-        if (passed.Count > 0) WriteDropped(_dropped.ToArray());
+        if (passed.Count > 0 || clamped) WriteDropped(_dropped.ToArray());
         DeleteDeliveredSegments(keepActive: false);
         OpenActive();
     }

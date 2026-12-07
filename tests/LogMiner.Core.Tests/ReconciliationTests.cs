@@ -595,6 +595,119 @@ public class ReconciliationTests
         finally { try { Directory.Delete(dir, recursive: true); } catch (IOException) { } }
     }
 
+    private static SinkMessage Of(string database, string id) => new()
+    {
+        Database = database, Stream = database + "#inc1", Destination = $"cdc.s.{database}.dbo.t", Key = database, MessageId = id, Payload = Encoding.UTF8.GetBytes("{}"),
+    };
+
+    private static async Task DeliveredAsync(SpoolSink spool)
+    {
+        for (var i = 0; i < 1000 && spool.DeliveredSeq < spool.LastSeq; i++) await Task.Delay(5);
+        Assert.True(spool.DeliveredSeq >= spool.LastSeq, $"delivered {spool.DeliveredSeq} of {spool.LastSeq}");
+        await Task.Delay(50); // the cursor is written
+    }
+
+    /// <summary>
+    /// A destination that lost what it acknowledged of a database (x) taken over while another one (y) publishes: the spool drops x's records up to the last
+    /// sequence number it handed out, and that may be one that is not on its disk yet. A crash loses those records (y2 and y3, written and never fsync'd),
+    /// and at the next start their sequence numbers go to new records, x's too, which must be stored: x went back, and sends its changes again. With
+    /// <paramref name="restartAgain"/> the destination is down in that run, and x's records are stored in the one after (the clamp is on the disk, not only in
+    /// memory). With <paramref name="second"/> Delivered the directory has the Spooled run's marker. Found by a review: the drop was kept beyond the records
+    /// that survived the crash, so x1 and x2 were passed over and counted as delivered (with AckOn=Spooled acknowledged at their fsync): never stored, no gap.
+    /// </summary>
+    [Theory]
+    [InlineData(SpoolAck.Spooled, false)]
+    [InlineData(SpoolAck.Spooled, true)]
+    [InlineData(SpoolAck.Delivered, false)]
+    public async Task A_drop_that_names_records_a_crash_lost_does_not_swallow_the_database_s_next_records(SpoolAck second, bool restartAgain)
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "lm-spool-" + Guid.NewGuid().ToString("N"));
+        var destination = new Restorable { Down = true };
+        SpoolOptions Options(SpoolAck mode) => new()
+        {
+            Directory = dir, AckOn = mode, RetryMin = TimeSpan.FromMilliseconds(1), RetryMax = TimeSpan.FromMilliseconds(5), CursorFlushInterval = TimeSpan.FromMilliseconds(5),
+        };
+        try
+        {
+            var a = new SpoolSink(destination, Options(SpoolAck.Spooled));
+            await a.StartAsync(CancellationToken.None);
+            await (await a.SendAsync([Of("y", "y1")], CancellationToken.None)).WaitAsync(TimeSpan.FromSeconds(10));
+            a.StallBeforeFsync = true;
+            _ = await a.SendAsync([Of("y", "y2"), Of("y", "y3")], CancellationToken.None);
+            await a.Stalled.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(ReceiptState.Lost, (await a.VerifyAsync(new Dictionary<string, string> { ["x"] = "d|9|gone" }, CancellationToken.None))["x"]);
+            var (path, durable, _) = await a.SimulateCrashAsync();
+            await a.DisposeAsync();
+            await using (var fs = new FileStream(path!, FileMode.Open, FileAccess.Write)) fs.SetLength(durable); // y2 and y3 never reached the disk
+            destination.Down = restartAgain;
+            await using (var b = new SpoolSink(destination, Options(second)))
+            {
+                await b.StartAsync(CancellationToken.None);
+                var x = await b.SendAsync([Of("x", "x1"), Of("x", "x2")], CancellationToken.None); // the sequence numbers y2 and y3 had
+                Assert.Equal(3, b.LastSeq);
+                await x.WaitAsync(TimeSpan.FromSeconds(10));
+                if (!restartAgain) await DeliveredAsync(b);
+            }
+            if (restartAgain)
+            {
+                destination.Down = false;
+                await using var c = new SpoolSink(destination, Options(second));
+                await c.StartAsync(CancellationToken.None);
+                await DeliveredAsync(c);
+            }
+            Assert.Equal(["y1", "x1", "x2"], destination.Stored.Snapshot().Select(m => m.MessageId));
+        }
+        finally { try { Directory.Delete(dir, recursive: true); } catch (IOException) { } }
+    }
+
+    /// <summary>
+    /// The marker of a directory a Spooled run left names the last record that may have been acknowledged because it was on the disk; a crash can lose
+    /// records it names (read at a start, then gone with the power before they were on the disk: here cut off by hand). Records written after that with
+    /// AckOn=Delivered get their sequence numbers, and are never acknowledged unless delivered: at the next start they must not be taken for ones that were.
+    /// Found by a review of the drop above: the marker was kept beyond the recovered end, so x1, never acknowledged, was forwarded at the next start, before x0
+    /// that the source sent again from its position: out of order for a consumer that keeps a high-water mark.
+    /// </summary>
+    [Fact]
+    public async Task A_marker_that_names_records_a_crash_lost_covers_none_written_after_it()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "lm-spool-" + Guid.NewGuid().ToString("N"));
+        var destination = new Restorable { Down = true };
+        SpoolOptions Options(SpoolAck mode) => new()
+        {
+            Directory = dir, AckOn = mode, RetryMin = TimeSpan.FromMilliseconds(1), RetryMax = TimeSpan.FromMilliseconds(5), CursorFlushInterval = TimeSpan.FromMilliseconds(5),
+        };
+        try
+        {
+            long y1End;
+            await using (var a = new SpoolSink(destination, Options(SpoolAck.Spooled)))
+            {
+                await a.StartAsync(CancellationToken.None);
+                await (await a.SendAsync([Of("y", "y1")], CancellationToken.None)).WaitAsync(TimeSpan.FromSeconds(10));
+                y1End = new FileInfo(Directory.GetFiles(dir, "*.seg").Single()).Length;
+                await (await a.SendAsync([Of("y", "y2")], CancellationToken.None)).WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            await using (var b = new SpoolSink(destination, Options(SpoolAck.Delivered))) await b.StartAsync(CancellationToken.None); // the marker: 2
+            await using (var fs = new FileStream(Directory.GetFiles(dir, "*.seg").Single(), FileMode.Open, FileAccess.Write)) fs.SetLength(y1End); // y2 is gone
+            await using (var c = new SpoolSink(destination, Options(SpoolAck.Delivered)))
+            {
+                await c.StartAsync(CancellationToken.None);
+                _ = await c.SendAsync([Of("x", "x1")], CancellationToken.None); // sequence number 2, never acknowledged: the destination is down
+                Assert.Equal(2, c.LastSeq);
+            }
+            destination.Down = false;
+            await using (var d = new SpoolSink(destination, Options(SpoolAck.Delivered)))
+            {
+                await d.StartAsync(CancellationToken.None);
+                await Task.Delay(300); // a forwarder that takes x1 for acknowledged has stored it by now
+                // the source sends again from its position: x0, which the destination had acknowledged and lost, and x1
+                await (await d.SendAsync([Of("x", "x0"), Of("x", "x1")], CancellationToken.None)).WaitAsync(TimeSpan.FromSeconds(10));
+                await DeliveredAsync(d);
+            }
+            Assert.Equal(["y1", "x0", "x1"], destination.Stored.Snapshot().Select(m => m.MessageId));
+        }
+        finally { try { Directory.Delete(dir, recursive: true); } catch (IOException) { } }
+    }
+
     // ------------------------------------------------------------------------------------------------ a change stored again after newer ones
 
     private static StreamPosition P(uint block) => SqlServerPosition.Of(L(block, 3), 0);

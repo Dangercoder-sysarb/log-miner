@@ -550,7 +550,11 @@ has the first one.
 * A destination that does not have what it acknowledged, behind a spool. How far back it went is asked of the destination itself
   (`StreamQuery.Lost`): what the spool holds is no prefix of what it stored. What the spool holds of that database is dropped (`dropped.lmc`, written
   before the receipts' answer is returned: once the position written back is saved nothing says any more that anything was lost) and never
-  forwarded, since the source sends it again from where it goes back to (or it is in the gap), and what is sent again is not taken for it. What a
+  forwarded, since the source sends it again from where it goes back to (or it is in the gap), and what is sent again is not taken for it. A drop
+  names the last record handed out, which may not be on the disk yet; after a crash that lost it, it is clamped to the recovered end, on the disk,
+  before anything new is written, and so is the `spooled.lmc` marker. Found by a review: kept beyond the recovered end, the drop swallowed the
+  database's next records, which got those sequence numbers (with `AckOn=Spooled` acknowledged at their fsync, never stored, no gap), and a marker
+  beyond it took records a `Delivered` run wrote for acknowledged ones (*tested*, `ReconciliationTests`: both fail on the code before). What a
   `Spooled` run left is held at start until the source sends something or has checked its receipts (`HoldAtStart`, 5 minutes in the service), so
   that it is not stored behind a destination's new end before the destination is asked. One that was handed over before (the hold over; a database
   taken over at a later refresh, its records forwarded meanwhile) makes the destination's newest change say nothing: "cannot tell", a recorded gap
