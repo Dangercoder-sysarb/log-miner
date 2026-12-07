@@ -460,7 +460,10 @@ none of them).
   applied again in commit order, they end where they were.
 - **Transactions as a whole:** to apply them atomically, buffer a database's events until `txn_size` of them with the same `commit_lsn` have
   arrived (consecutive in the stream). This works only when the consumer sees every table of the database.
-- **With `PartitionKey` `Table` or `RowKey`:** keep the position per table, or per row, instead.
+- **With `PartitionKey` `Table` or `RowKey`:** keep the position per table, or per row, instead. With `RowKey`, a `u` that moves a row is in the
+  order of its new key only, and a change of its old key, or of the other row of an exchange, can be stored before it; `aside` and `written` also
+  need a table's changes of a transaction in `seq` order. The recipe was measured with the default (`Database`), and is not shown right with
+  `RowKey` for a table whose primary key is not the clustered index.
 - **Too far behind:** if the consumer's position is older than what the stream still holds (`MaxAgeDays`), request a load of the tables
   instead of reading on.
 - **Check it:** `logminer-verify` reads the stream as a consumer and reports every place where it does not match its tables (see the
