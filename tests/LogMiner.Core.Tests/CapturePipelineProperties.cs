@@ -93,6 +93,17 @@ public class CapturePipelineProperties
         m.Heartbeats_say_the_truth(null!);
     }
 
+    /// <summary>Found by a review: a destination restored from an older backup while the spool still held changes a run with AckOn=Spooled had acknowledged
+    /// because they were on its disk, with AckOn back at Delivered. The spool answered with those changes, so the stream went back to its safe position only,
+    /// and stored them behind the destination's new end before it was asked. The random rules lose behind a spool, but not while it holds such changes.</summary>
+    [Fact]
+    public void A_destination_restored_while_the_spool_holds_what_a_Spooled_run_left_gets_everything_again_in_order()
+    {
+        using var m = new PipelineMachine(useSpool: true, preexistingRows: 0, delayed: true, spoolDelivered: true);
+        m.DestinationRestoredWhileTheSpoolHoldsWhatASpooledRunLeft();
+        m.Settle();
+    }
+
     /// <summary>
     /// The server goes back without a new incarnation (a whole-server restore): <see cref="RestoreMachine"/>. Every change of the database's history is
     /// delivered, no message id stands for two changes, and nothing is handed to the destination under an identity that is not the durable position's: a new
@@ -1294,7 +1305,7 @@ public class CapturePipelineProperties
             // through the sink, as the engine asks: a spool drops what it holds of a database whose receipt is lost, and answers with what the destination holds
             if (position?.Receipt is { } receipt && Sync(() => Sink.VerifyAsync(new Dictionary<string, string> { ["db"] = receipt }, CancellationToken.None).AsTask())["db"] == ReceiptState.Lost)
             {
-                if (_useSpool) Cover(_spool!.DeliveredSeq < _spool.LastSeq ? "lost-receipt(spool, records not delivered)" : "lost-receipt(spool)");
+                if (_useSpool) Cover((_lostWithUndelivered |= _spool!.DeliveredSeq < _spool.LastSeq) ? "lost-receipt(spool, records not delivered)" : "lost-receipt(spool)");
                 // how far back the destination went: its newest change of the stream
                 var held = Sync(() => Sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["db"] = _encoder.QueryOf("db", position.Incarnation, position.Receipt, position.LastCommitLsn) with { Lost = true } }, CancellationToken.None).AsTask());
                 var decision = Reconciliation.AfterLoss(position, held.TryGetValue("db", out var holding), holding);
@@ -1379,6 +1390,38 @@ public class CapturePipelineProperties
             for (var i = 0; i < 200 && _capture.HeartbeatsSent == 0; i++) { PumpOnce(); Thread.Sleep(5); }
             Assert.True(_capture.HeartbeatsSent > 0, "no heartbeat once the spool had delivered what it held");
         }
+
+        /// <summary>AckOn=Delivered: changes delivered, acknowledged and synced, with a receipt saved. Then AckOn=Spooled while the destination is down: more
+        /// changes acknowledged on the spool's disk, the position past them with the receipt it had. The destination is restored from a backup that has its
+        /// first change only, and AckOn is back at Delivered at the restart, the spool still holding what the Spooled run acknowledged.</summary>
+        public void DestinationRestoredWhileTheSpoolHoldsWhatASpooledRunLeft()
+        {
+            for (var i = 0; i < 3; i++) _db.CommitNewInsert();
+            for (var i = 0; i < 20 && PumpOnce(); i++) { }
+            for (var look = 0; look < 2; look++) { _remote.Sync(); _now += Interval; Flush(); }
+            Assert.NotNull(_store.Last?.Receipt);
+            Sync(async () => await _spool!.DisposeAsync());
+            _spoolDelivered = false;
+            _remote.Paused = true;
+            OpenSpool();
+            _remote.NewProducer();
+            _capture = NewCapture();
+            for (var i = 0; i < 3; i++) _db.CommitNewInsert();
+            for (var i = 0; i < 20 && PumpOnce(); i++) { }
+            Flush();
+            Assert.Equal(_db.LastReplicatedCommit, _capture.AcknowledgedCommit); // on the spool's disk only
+            Assert.True(_remote.LoseBeyondSync(_remote.Stored.Count - 1) > 0);
+            _powerFailures++;
+            Sync(async () => await _spool!.DisposeAsync());
+            _spoolDelivered = true;
+            _remote.Paused = false;
+            OpenSpool();
+            _remote.NewProducer();
+            _capture = NewCapture();
+            Assert.True(_lostWithUndelivered, "the receipt was not lost while the spool held what the Spooled run left");
+        }
+
+        private bool _lostWithUndelivered;
 
         /// <summary>The model's time: what the release interval is waited for with, and (heartbeats once per interval) when one is due. The heartbeats' clock
         /// goes on by a millisecond in every read, so that a heartbeat stamped later than when its read began says another read_at.</summary>
