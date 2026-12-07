@@ -903,9 +903,23 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
   5,507 messages, all three tables verified; **600 of 600** events taken away one at a time are noticed.
 * About 120,000 messages/s from a local NATS server and 82 bytes per row of five columns (*measured*, a million rows).
 * It cannot tell: what happened before a table's first whole load, tables without a key, a lost update that a later one hides in columns that are
-  unavailable or were retyped in between, a delete that is missing at the very end of the stream (reported as undecided until the next message). It may
+  unavailable or were retyped in between, a delete that is missing at the very end of the stream (reported as undecided until the next message). Nor,
+  before a table's first whole load has ended, whether a row stays on a key that a row moved onto while a row with the same values left it in the same
+  transaction: two rows that exchange their keys in one statement, and one row that moves there and on in two, publish the same changes, and a load
+  that runs meanwhile drops both rows (the transaction changed them). That one row is kept as one that may not be there until a load reads its key, a
+  change names it, or a load ends without either; a lost delete or insert of it in between shows only if a value differs. (Before, the row was taken
+  for gone and the next load's row reported as a missing insert: found by the property tests.) It may
   report too much: when the first message the stream still holds is in the middle of a replay, for DDL that changes a value's text but not its JSON
   kind, for a column dropped and added again. A renamed table is another table.
+* **Open** (read from the code, not measured): the verifier and its tests take an update that moves a row to another key (a `u` with two keys) as
+  something the stream can carry: a heap, or a table clustered on other columns, with a nonclustered primary key, where `TransactionAssembler` makes
+  a `u` of a replicated whole-row `LOP_MODIFY_ROW` whatever its key. [nats.md](nats.md#operations) says a key change arrives as a delete and an
+  insert, measured for a clustered key (`experiments/01-update-logging.sql`); a heap's column that is in no unique index is a `LOP_MODIFY_ROW`
+  (`experiments/28b-adr-undo.sql`). How SQL Server logs a change of a nonclustered primary key of a CDC table, and in which order for several rows in
+  one statement, was not measured. If it is a `u`, a consumer that follows nats.md (`u: upsert after`) keeps the row under its old key too. If it is a
+  delete and an insert per row (`d 1, c 2` while row 2 is still there, then `d 2, c 1`), the verifier has the same blind spot as above for an insert,
+  and does not handle it: it leaves no row that may not be there for a `c`, so alike rows exchanged that way before a first load ends would still be
+  reported as a missing insert by the next load (shown on a stream written by hand; no test keeps it while the form is not known to occur).
 
 ## 5. Self-test: is this SQL Server build understood?
 The log's format is not a documented interface. Before capturing, the service proves once per (SQL Server version, miner build) that it
