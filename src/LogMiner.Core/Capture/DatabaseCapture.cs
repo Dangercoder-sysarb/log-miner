@@ -75,7 +75,7 @@ public sealed class DatabaseCapture
     private bool _silent;
     private Lsn _ackedCommit, _ackedBegin;
     /// <summary>The transaction acknowledged before the newest one (<see cref="_ackedCommit"/>), when there is one since the capture began or was rewound: what
-    /// a durable position beyond it may release when the durable position before names no transaction (<see cref="MarkDurable"/>).</summary>
+    /// a durable position beyond it may release, when it is later than the durable position before (<see cref="MarkDurable"/>).</summary>
     private (Lsn Begin, Lsn Commit)? _ackedBefore;
     private bool _held;
     private readonly Lsn _holdFrom;
@@ -475,16 +475,20 @@ public sealed class DatabaseCapture
                 _dirty = true; // publishing was held for this: pump again
                 _safe ??= new SafePosition(cp.RestartLsn, cp.LastCommitLsn, cp.LastBeginLsn, cp.Held); // nothing was published before it
             }
-            // The previous position may be released now; the newest transaction stays, as the bookmark, unless a full release was asked for. Only a
+            // What lies behind this position may be released now; its newest transaction stays, as the bookmark, unless a full release was asked for. Only a
             // transaction can be released: sp_repldone refuses a position that is no commit ("The specified LSN ... for repldone log scan is not a
             // replicated commit record", measured), and a position written back to read a transaction again from its beginning (Reconciliation.AfterLoss:
-            // its last acknowledged commit is the record before that transaction's commit) names none. Made releasable, it was refused at every release
-            // interval until the next transaction, and a quiet database kept its log held (found after the review of the reconciliation). The transaction
-            // acknowledged before the newest takes its place, when this position is beyond it.
+            // its last acknowledged commit is the record before that transaction's commit) names none: made releasable, it was refused at every release
+            // interval until the next transaction, and a quiet database kept its log held (found after the review of the reconciliation). So: the previous
+            // position when it names a transaction, or the transaction acknowledged before the newest when this position is beyond it, whichever is later -
+            // what positions saved after every transaction would have made releasable. With the previous position alone, a database that went quiet after a
+            // catch-up saved in one checkpoint (after a takeover or a restart) kept the log of the catch-up until its next captured change (measured on the
+            // lab: MonitoringTests).
             if (_durable is { } old && !old.LastCommitLsn.IsZero && old.LastCommitLsn < cp.LastCommitLsn)
             {
-                (Lsn Begin, Lsn Commit)? release = !old.LastBeginLsn.IsZero ? (old.LastBeginLsn, old.LastCommitLsn)
-                    : _ackedBefore is { } before && before.Commit < cp.LastCommitLsn ? before : null;
+                (Lsn Begin, Lsn Commit)? release = !old.LastBeginLsn.IsZero ? (old.LastBeginLsn, old.LastCommitLsn) : null;
+                // never the transaction this position is of, nor one beyond it: more may have been acknowledged while it was saved
+                if (_ackedBefore is { } before && before.Commit < cp.LastCommitLsn && (release is not { } previous || before.Commit > previous.Commit)) release = before;
                 if (release is { } r && (_releasable is not { } current || r.Commit > current.Commit))
                 {
                     _releasable = r;

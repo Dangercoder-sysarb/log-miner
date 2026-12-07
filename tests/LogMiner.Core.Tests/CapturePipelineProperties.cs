@@ -279,6 +279,22 @@ public class CapturePipelineProperties
         m.ReleasedAgainWithoutANewTransaction();
     }
 
+    /// <summary>
+    /// A database that goes quiet after a catch-up saved in one checkpoint (after a takeover or a restart): release intervals pass with nothing new written,
+    /// and the log is released up to the transaction before the newest (the bookmark). Before, the position saved before the restart was made releasable
+    /// and nothing more: what the catch-up read waited for the database's next captured change (design.md's Open item; MonitoringTests measures it on the
+    /// lab). Now the transaction acknowledged before the newest takes the previous position's place when it is later: what positions saved after every
+    /// transaction would have made releasable.
+    /// </summary>
+    [Fact]
+    public void After_a_catch_up_saved_in_one_checkpoint_the_log_is_released_without_a_new_transaction()
+    {
+        using var m = new PipelineMachine(useSpool: false, preexistingRows: 0, maxRows: 40, delayed: true);
+        m.QuietAfterACatchUpSavedInOneCheckpoint();
+        m.ReleasedAgainWithoutANewTransaction();
+        m.Settle();
+    }
+
     /// <summary>The same, and the log was released behind the safe position and backed up meanwhile: what the destination lost and the log no longer has
     /// is inside a recorded gap (Unknown, with a load); the rest is published again.</summary>
     [Fact]
@@ -1979,6 +1995,28 @@ public class CapturePipelineProperties
         }
 
         public Lsn ReleasedThrough => _db.ReleasedThrough;
+
+        /// <summary>Two changes published, saved and looked at twice; the miner stops (a takeover, a restart) while six more are written; the next run catches
+        /// up and saves that in one checkpoint; nothing more is written.</summary>
+        public void QuietAfterACatchUpSavedInOneCheckpoint()
+        {
+            for (var i = 0; i < 2; i++)
+            {
+                _db.CommitNewInsert();
+                PumpOnce();
+                for (var look = 0; look < 2; look++) { _remote.Sync(); _now += Interval; Flush(); }
+            }
+            var before = _store.Last!.LastCommitLsn;
+            for (var i = 0; i < 6; i++) _db.CommitNewInsert();
+            _remote.NewProducer();
+            _capture = NewCapture();
+            while (PumpOnce()) { }
+            Assert.Equal(_db.LastReplicatedCommit, _capture.AcknowledgedCommit); // the premise: caught up, nothing saved yet
+            Assert.Equal(before, _store.Last!.LastCommitLsn);
+            Flush();
+            Assert.True(_store.Last!.LastCommitLsn == _db.LastReplicatedCommit && _db.ReplicatedCommitBefore(_db.LastReplicatedCommit) > before,
+                $"the premise: the catch-up saved in one checkpoint, beyond {before}: {_store.Last}");
+        }
 
         public int PhantomsFound { get; private set; }
 

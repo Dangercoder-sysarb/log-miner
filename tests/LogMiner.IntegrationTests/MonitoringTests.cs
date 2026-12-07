@@ -126,7 +126,8 @@ public sealed class MonitoringTests(ITestOutputHelper output)
         for (var i = 0; i < 120; i++)
         {
             // the bookmarks move on, what lies behind them is released, and a checkpoint (a log backup) truncates it. (Without a captured change a quiet
-            // database's bookmark kept 3 MB here for the minute this was tried; why the hold check did not release it was not looked into)
+            // database kept 3 MB here for the minute this was tried, when only the position saved before a catch-up was made releasable: the log began
+            // before the bookmark's VLF, so the hold check did not release it either. The test below is that case)
             await TestServer.ExecAsync("INSERT dbo.tick DEFAULT VALUES; CHECKPOINT;", simple);
             await TestServer.ExecAsync($"INSERT dbo.tick DEFAULT VALUES; BACKUP LOG [{full}] TO DISK = 'NUL';", full);
             var now = (await GetAsync(other, "/metrics")).Body;
@@ -290,5 +291,60 @@ public sealed class MonitoringTests(ITestOutputHelper output)
         await rig.UntilStoredAsync(m => Scenario.Has(m, a, 2), "the change after the new generation began");
         for (var i = 0; i < 40 && !rig.Output.Contains("gap(s) recorded in this run", StringComparison.Ordinal); i++) await Task.Delay(250);
         Assert.Contains("gap(s) recorded in this run", rig.Output, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A database that goes quiet after a catch-up saved in one checkpoint (a restart here; a takeover is the same): what the catch-up read is released
+    /// without a new transaction, up to the transaction before the newest; the newest (the bookmark) holds less than MaxHeldLogMb here (the hold check
+    /// releases it when it holds more and the log begins in its VLF). SIMPLE recovery, so that a checkpoint truncates what is released; 4 MB of rows in 50
+    /// transactions written while the service was stopped, checkpoints 3 s apart (the catch-up was saved in one or two: before, the held log fell once, from
+    /// 9.2 to 6.6 MB, as a second checkpoint made the first releasable). Before, only the position saved before the restart was made releasable: the
+    /// catch-up's log was held by REPLICATION until the database's next captured change, and the hold check did not release the bookmark, since the log
+    /// began before its VLF (measured: 9.2 MB held, still 6.6 MB 90 s after the catch-up; after: 0.4 MB 12 s after it).
+    /// </summary>
+    [Fact]
+    public async Task The_log_of_a_database_that_went_quiet_after_a_catch_up_is_released_without_a_new_transaction()
+    {
+        await using var rig = new ServiceRig(ThrowawayLab.RequireNats(), "lq");
+        var port = ServiceRig.FreePort();
+        await rig.CreateStateAsync();
+        var db = await rig.CreateDatabaseAsync(Scenario.Ddl + " CREATE TABLE dbo.wide (id int NOT NULL PRIMARY KEY, pad char(4000) NOT NULL);", "t", "tick", "wide");
+        await TestServer.ExecAsync($"ALTER DATABASE [{db}] SET RECOVERY SIMPLE;");
+        rig.StartNats();
+        (string, string)[] settings = [("HealthPort", port.ToString(CultureInfo.InvariantCulture)), ("HealthAddress", "127.0.0.1"), ("HoldCheckIntervalSeconds", "1"), ("MaxHeldLogMb", "1"),
+                                       ("CheckpointIntervalMs", "3000")];
+        rig.StartService(settings);
+        await Scenario.InsertAsync(db, 1);
+        await rig.UntilStoredAsync(m => Scenario.Has(m, db, 1), "the first row");
+        await WholeServerRestoreTests.CaughtUpAsync(rig, db);
+        rig.StopService();
+        // while nobody reads: 50 transactions of 20 rows of 4 KB, then one captured change; then quiet
+        await TestServer.ExecAsync("DECLARE @i int = 0, @j int; WHILE @i < 1000 BEGIN BEGIN TRAN; SET @j = 0; WHILE @j < 20 BEGIN INSERT dbo.wide (id, pad) VALUES (@i + @j, 'x'); SET @j += 1; END; COMMIT; SET @i += 20; END; " +
+                                   "INSERT dbo.t (id, v, n) VALUES (2, N'last', 2); CHECKPOINT;", db);
+        var written = await ThrowawayLab.LogAsync(db);
+        output.WriteLine($"written while stopped: {written.ActiveMb:F1} MB active, waits on {written.Wait}");
+        rig.StartService(settings);
+        await rig.UntilStoredAsync(m => Scenario.Has(m, db, 2), "the rows written while nobody read", 120);
+        await WholeServerRestoreTests.CaughtUpAsync(rig, db);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var seen = new List<string>();
+        var (lastWait, lastMb) = ("", -1.0);
+        while (sw.Elapsed < TimeSpan.FromSeconds(90))
+        {
+            rig.KeepRunning();
+            await TestServer.ExecAsync("CHECKPOINT;", db); // no captured change: only what SIMPLE recovery does with the log
+            var log = await ThrowawayLab.LogAsync(db);
+            var metrics = (await GetAsync(port, "/metrics")).Body;
+            var line = $"{sw.Elapsed.TotalSeconds:F0} s: {log.Wait}, {log.ActiveMb:F1} MB active; REPLICATION holds {Metric(metrics, "logminer_log_replication_held_max_bytes") / Megabyte:F2} MB";
+            if (log.Wait != lastWait || Math.Abs(log.ActiveMb - lastMb) >= 0.5) { seen.Add(line); (lastWait, lastMb) = (log.Wait, log.ActiveMb); }
+            if (log.Wait != "REPLICATION" || log.ActiveMb < 1)
+            {
+                output.WriteLine(string.Join("\n", seen));
+                output.WriteLine($"released without a new transaction {sw.Elapsed.TotalSeconds:F1} s after the catch-up: {log.Wait}, {log.ActiveMb:F2} MB active");
+                return;
+            }
+            await Task.Delay(500);
+        }
+        Assert.Fail($"the log is still held by REPLICATION 90 s after the catch-up, with no new transaction:\n{string.Join("\n", seen)}\n{rig.Tail()}");
     }
 }
