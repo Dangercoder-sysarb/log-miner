@@ -293,6 +293,55 @@ public class GapTests
         Assert.Empty(h.JournalDiff());
     }
 
+    /// <summary>
+    /// A database taken on without a position (as the engine starts it) publishes an insert before a position that has it is saved; the row is deleted; then
+    /// the stream faults or the process ends, and the log is backed up, released by someone else first (sp_repldone @reset = 1, as a DBA does when the log is
+    /// full) or not. Found with the pipeline model: the fault went back to wherever the log began by then, the new process to wherever SQL Server said then,
+    /// and the delete was lost without a gap. The start point is saved before anything is published, and reading again from it notices what is gone; an
+    /// ordinary log backup loses nothing and is no gap.
+    /// </summary>
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public async Task What_was_published_before_a_position_was_saved_and_then_released_by_someone_else_is_a_gap(bool processEnds, bool releasedByOthers)
+    {
+        await using var h = await CaptureHarness.CreateAsync(Ddl, ["t"]);
+        await h.StartAsTheEngineDoesAsync();
+        await h.CheckpointAsync(); // the start point (the engine saves it within a checkpoint interval; before, there was nothing to save yet)
+        await InsertAsync(h, 1);
+        await h.PumpAllAsync();
+        Assert.Single(h.Events());
+        Assert.True(((await h.Store.LoadAsync(h.Db, CancellationToken.None))?.LastCommitLsn ?? default) < h.Capture.AcknowledgedCommit, "the premise: published, and no saved position has it");
+        await h.DmlAsync("d", 1, "DELETE dbo.t WHERE id = 1;");
+        var deleted = Lsn.Parse((string)(await Scalar(h, "SELECT log_end_lsn FROM sys.dm_db_log_stats(DB_ID())"))!);
+        if (!processEnds) h.Capture.SetFault(new TimeoutException("simulated: the destination did not answer")); // what the engine's worker does
+        if (releasedByOthers) await h.SqlAsync("EXEC sys.sp_repldone @xactid = NULL, @xact_seqno = NULL, @numtrans = 0, @time = 0, @reset = 1; EXEC sys.sp_replflush;");
+        Assert.Equal(releasedByOthers, await TruncatePastAsync(h, deleted, rounds: releasedByOthers ? 12 : 3)); // the delete is gone, or SQL Server keeps it
+        if (processEnds) await h.StartAsTheEngineDoesAsync(); // a new process, after all that
+        await InsertAsync(h, 2);
+        await h.PumpAllAsync();
+        if (releasedByOthers)
+        {
+            Assert.Single(h.Gaps);
+            Assert.Equal(["1", "2"], h.Events().Select(e => e.GetProperty("after").GetProperty("id").GetRawText()));
+        }
+        else
+        {
+            Assert.Empty(h.Gaps);
+            Assert.Empty(h.JournalDiff());
+        }
+
+        static async Task<object?> Scalar(CaptureHarness h, string sql)
+        {
+            await using var conn = new SqlConnection(TestServer.ConnectionString(h.Db));
+            await conn.OpenAsync();
+            await using var cmd = new SqlCommand(sql, conn);
+            return await cmd.ExecuteScalarAsync();
+        }
+    }
+
     private static string Enable(string instance = "dbo_t") =>
         $"EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N't', @role_name = NULL, @capture_instance = N'{instance}'; " +
         "IF OBJECT_ID(N'msdb.dbo.cdc_jobs') IS NOT NULL EXEC(N'" + // only exists while some database has CDC jobs
