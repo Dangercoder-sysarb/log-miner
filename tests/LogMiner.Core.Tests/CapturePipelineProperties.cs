@@ -517,7 +517,24 @@ public class CapturePipelineProperties
         using var m = new PipelineMachine(useSpool: false, preexistingRows: 0);
         m.PublishedBeforeAPositionWasSaved(how, releasedByOthers: true);
         m.Settle();
+        m.Nothing_is_handed_over_before_a_position_is_durable(null!);
         Assert.Equal(1, m.Gaps);
+    }
+
+    /// <summary>An Earliest start without a position publishes every transaction SQL Server holds (it begins at its oldest unreleased one), whatever
+    /// committed before the process started; what somebody else released before is not published. The model knows what it promises by itself: a start
+    /// point at the end of the log (a mutant) published nothing of it, and the first durable position, which completeness went by before, said so too.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void An_Earliest_start_without_a_position_publishes_what_SQL_Server_holds(bool releasedFirst)
+    {
+        using var m = new PipelineMachine(useSpool: false, preexistingRows: 0);
+        m.CommittedBeforeAnythingWasSaved(releasedFirst);
+        m.Settle();
+        m.Nothing_is_handed_over_before_a_position_is_durable(null!);
+        Assert.Equal(releasedFirst ? 1 : 2, m.Delivered);
+        Assert.Equal(0, m.Gaps);
     }
 
     /// <summary>The same with an ordinary log backup instead of a release by someone else: nothing is lost, and no gap is recorded (a gap means a load).</summary>
@@ -530,6 +547,7 @@ public class CapturePipelineProperties
         using var m = new PipelineMachine(useSpool: false, preexistingRows: 0);
         m.PublishedBeforeAPositionWasSaved(how, releasedByOthers: false);
         m.Settle();
+        m.Nothing_is_handed_over_before_a_position_is_durable(null!);
         Assert.Equal(0, m.Gaps);
     }
 
@@ -1478,12 +1496,16 @@ public class CapturePipelineProperties
             // where SQL Server holds the log from, as the engine asks it without a position (CaptureEngine.ResolveStartAsync): for Earliest its oldest unreleased
             // transaction, or the end of the log; for Latest the end
             var holdFrom = _start == StartPosition.Earliest ? _db.OldestUnreleasedBegin ?? _db.LogEnd : _latestUnknownEnd ? default : _db.LogEnd;
+            // what an Earliest start promises, as the model knows it (not from the engine's start point): every transaction that is not released
+            if (position is null && _store.First is null) _releasedBeforeTheStart = _db.ReleasedThrough;
             var capture = new DatabaseCapture(5, "db", "inc1", position, _start, holdFrom);
             if (loadAgain) capture.RequestSnapshot(NewSnapshot($"again{++_snapshotCount}", 3));
             return capture;
         }
 
         private readonly bool _latestUnknownEnd, _switchSpool;
+        /// <summary>What was released when the Earliest start without a position that saved the first position was made: the rest is promised.</summary>
+        private Lsn _releasedBeforeTheStart;
         private bool _spoolDelivered; // changed at restarts, with _switchSpool
         private readonly int _heartbeats;
 
@@ -2001,6 +2023,16 @@ public class CapturePipelineProperties
             _db.Truncate();
         }
 
+        /// <summary>Transactions commit before the first position is saved (somebody else releases the first one, <paramref name="releasedFirst"/>), and
+        /// the process ends: the next one starts without a position.</summary>
+        public void CommittedBeforeAnythingWasSaved(bool releasedFirst)
+        {
+            _db.CommitNewInsert();
+            if (releasedFirst) _db.ForeignRelease();
+            _db.CommitNewInsert();
+            Crash(null!);
+        }
+
         /// <summary>What the engine does within its first checkpoint interval: the start point is saved (nothing is published before), and publishing begins.</summary>
         public void SaveTheStartPoint()
         {
@@ -2378,6 +2410,7 @@ public class CapturePipelineProperties
         }
 
         public int Gaps => _gaps.Count;
+        public int Delivered => FirstDeliveries().Count;
         private readonly List<CaptureGap> _gaps = [];
         public IReadOnlyList<CaptureGap> RecordedGaps => _gaps;
         private int _powerFailures;
@@ -2530,9 +2563,10 @@ public class CapturePipelineProperties
             }
             if (complete)
             {
-                // Everything after the first durable position (the start point: nothing is published before it is durable; for Earliest SQL Server's oldest
-                // unreleased transaction, what committed before it was released already), and no gap once delivery started.
-                bool Required(Lsn commit) => (_store.First is { } f && commit > f.LastCommitLsn) || (delivered.Count > 0 && commit >= delivered[0].Commit);
+                // Earliest: every transaction that was not released when the start without a position was made (what was released before is not published).
+                // Latest: everything after the first durable position. Both: no gap once delivery started.
+                bool Required(Lsn commit) => (_start == StartPosition.Earliest ? commit > _releasedBeforeTheStart : _store.First is { } f && commit > f.LastCommitLsn)
+                    || (delivered.Count > 0 && commit >= delivered[0].Commit);
                 var missing = _db.Expected.Where(e => Required(e.CommitLsn) && !InGap(e.CommitLsn) && !_db.GoneBeforeStart.Contains(e.CommitLsn) && !delivered.Any(d => d.Commit == e.CommitLsn && d.Seq == e.Seq)).ToList();
                 Assert.True(missing.Count == 0, $"{missing.Count} committed change(s) never delivered, first: {missing.FirstOrDefault()} (last fault: {_lastFault})");
             }
