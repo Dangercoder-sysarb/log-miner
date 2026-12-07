@@ -1,0 +1,86 @@
+43b-merge-onto-a-deleted-rows-key.sql on lmexp (SQL Server 2022 CU28 on Linux), TDE off, SQL Server Agent off.
+
+What it shows: the update that moves row 11 onto key 12 is logged before the delete of row 12 (m2_update_delete); the insert of a new row 2 comes after
+the delete of row 2 with the default plan and with a merge join (m1_insert_delete), and before the delete of row 12 with a hash join
+(m3_insert_delete_loop, which has OPTION (HASH JOIN)): one statement can log a row arriving on a key before the row that had it leaves. KeyChangeTests published, for the same forms
+with TDE on: on the heap and on a table clustered on another column u 1a>2a, d 2b and c 2m, d 2b (hash join); on a clustered key d 1a, d 2b, c 2a and
+d 2b, c 2m.
+
+==== part 1 ====
+Changed database context to 'lmexp_merge'.
+Update mask evaluation will be disabled in net_changes_function because the CLR configuration option is disabled.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+Changed database context to 'lmexp_merge'.
+Changed database context to 'lmexp_merge'.
+Changed database context to 'lmexp_merge'.
+Current LSN|Operation|Context|AllocUnitName|Slot ID|Offset in Row|rl0|rl1|Transaction Name
+-----------|---------|-------|-------------|-------|-------------|---|---|----------------
+0000002B:000004B0:0001|LOP_BEGIN_XACT|LCX_NULL|NULL|NULL|NULL|NULL|NULL|m1_insert_delete
+0000002B:000004B0:0003|LOP_DELETE_ROWS|LCX_HEAP|dbo.h|1|1|30000800020000000200000100100062|0101000C0000F01AB84A00000102000402030004|NULL
+0000002B:000004B0:0004|LOP_INSERT_ROWS|LCX_HEAP|dbo.h|1|0|3000080002000000020000010010006E||NULL
+0000002B:000004B0:0005|LOP_MODIFY_ROW|LCX_INDEX_LEAF|dbo.h.pk_h|1|0|1602000000E001000001000100020000|1602000000E001000001000100020000|NULL
+0000002B:000004B0:0007|LOP_COMMIT_XACT|LCX_NULL|NULL|NULL|NULL|NULL|NULL|NULL
+0000002B:000004B8:0001|LOP_BEGIN_XACT|LCX_NULL|NULL|NULL|NULL|NULL|NULL|UpdateQPStats
+0000002B:000004B8:0004|LOP_COMMIT_XACT|LCX_NULL|NULL|NULL|NULL|NULL|NULL|NULL
+0000002B:000004C0:0001|LOP_BEGIN_XACT|LCX_NULL|NULL|NULL|NULL|NULL|NULL|m2_update_delete
+0000002B:000004C0:0003|LOP_MODIFY_ROW|LCX_HEAP|dbo.h|2|0|300008000B0000000200000100100061|300008000C0000000200000100100061|NULL
+0000002B:000004C0:0004|LOP_DELETE_ROWS|LCX_HEAP|dbo.h|3|1|300008000C0000000200000100100062|0101000C0000F01AB84A00000102000402030004|NULL
+0000002B:000004C0:0005|LOP_DELETE_ROWS|LCX_MARK_AS_GHOST|dbo.h.pk_h|2|1|160B000000E001000001000200020000|0101000C0000F01AB84A0000010200040204000A29CF3326F583|NULL
+0000002B:000004C0:0006|LOP_SET_BITS|LCX_PFS|dbo.h.pk_h|0|NULL|NULL|NULL|NULL
+0000002B:000004C0:0007|LOP_MODIFY_ROW|LCX_INDEX_LEAF|dbo.h.pk_h|3|0|160C000000E001000001000300020000|160C000000E001000001000200020000|NULL
+0000002B:000004C0:0009|LOP_COMMIT_XACT|LCX_NULL|NULL|NULL|NULL|NULL|NULL|NULL
+0000002B:000004C8:0001|LOP_BEGIN_XACT|LCX_NULL|NULL|NULL|NULL|NULL|NULL|QDS base transaction
+0000002B:000004C8:0002|LOP_BEGIN_XACT|LCX_NULL|NULL|NULL|NULL|NULL|NULL|QDS batch
+0000002B:000004C8:0004|LOP_COMMIT_XACT|LCX_NULL|NULL|NULL|NULL|NULL|NULL|NULL
+0000002B:000004D0:0001|LOP_COMMIT_XACT|LCX_NULL|NULL|NULL|NULL|NULL|NULL|NULL
+
+id|v
+--|-
+1|a
+2|n
+12|a
+
+Changed database context to 'master'.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+
+==== part 2 ====
+Changed database context to 'lmexp_merge'.
+Update mask evaluation will be disabled in net_changes_function because the CLR configuration option is disabled.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+Changed database context to 'lmexp_merge'.
+Changed database context to 'lmexp_merge'.
+Changed database context to 'lmexp_merge'.
+Current LSN|Operation|Context|AllocUnitName|Slot ID|Offset in Row|rl0|rl1|Transaction Name
+-----------|---------|-------|-------------|-------|-------------|---|---|----------------
+0000002B:000004B0:0001|LOP_BEGIN_XACT|LCX_NULL|NULL|NULL|NULL|NULL|NULL|m1_insert_delete
+0000002B:000004B0:0003|LOP_DELETE_ROWS|LCX_HEAP|dbo.h|1|1|30000800020000000200000100100062|0101000C0000F01AB84A00000102000402030004|NULL
+0000002B:000004B0:0004|LOP_INSERT_ROWS|LCX_HEAP|dbo.h|1|0|3000080002000000020000010011006161||NULL
+0000002B:000004B0:0005|LOP_MODIFY_ROW|LCX_INDEX_LEAF|dbo.h.pk_h|1|0|1602000000E001000001000100020000|1602000000E001000001000100020000|NULL
+0000002B:000004B0:0007|LOP_COMMIT_XACT|LCX_NULL|NULL|NULL|NULL|NULL|NULL|NULL
+0000002B:000004B8:0001|LOP_BEGIN_XACT|LCX_NULL|NULL|NULL|NULL|NULL|NULL|m3_insert_delete_loop
+0000002B:000004B8:0003|LOP_INSERT_ROWS|LCX_HEAP|dbo.h|4|0|300008000C0000000200000100100063||NULL
+0000002B:000004B8:0004|LOP_DELETE_ROWS|LCX_HEAP|dbo.h|3|1|300008000C0000000200000100100062|0101000C0000F01AB84A00000102000402030004|NULL
+0000002B:000004B8:0005|LOP_MODIFY_ROW|LCX_INDEX_LEAF|dbo.h.pk_h|3|0|160C000000E001000001000300020000|160C000000E001000001000400020000|NULL
+0000002B:000004B8:0007|LOP_COMMIT_XACT|LCX_NULL|NULL|NULL|NULL|NULL|NULL|NULL
+0000002B:000004C0:0001|LOP_BEGIN_XACT|LCX_NULL|NULL|NULL|NULL|NULL|NULL|QDS base transaction
+0000002B:000004C0:0002|LOP_BEGIN_XACT|LCX_NULL|NULL|NULL|NULL|NULL|NULL|QDS batch
+0000002B:000004C0:0004|LOP_COMMIT_XACT|LCX_NULL|NULL|NULL|NULL|NULL|NULL|NULL
+0000002B:000004C8:0001|LOP_COMMIT_XACT|LCX_NULL|NULL|NULL|NULL|NULL|NULL|NULL
+
+id|v
+--|-
+1|a
+2|aa
+11|a
+12|c
+
+Changed database context to 'master'.
+SQLServerAgent is not currently running so it cannot be notified of this action.
+SQLServerAgent is not currently running so it cannot be notified of this action.
