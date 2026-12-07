@@ -565,8 +565,9 @@ has the first one.
   (`StreamQuery.Lost`): what the spool holds is no prefix of what it stored. What the spool holds of that database is dropped (`dropped.lmc`, written
   before the receipts' answer is returned: once the position written back is saved nothing says any more that anything was lost) and never
   forwarded, since the source sends it again from where it goes back to (or it is in the gap), and what is sent again is not taken for it. A drop
-  names the last record handed out, which may not be on the disk yet; after a crash that lost it, it is clamped to the recovered end, on the disk,
-  before anything new is written, and so is the `spooled.lmc` marker. Found by a review: kept beyond the recovered end, the drop swallowed the
+  names the last record handed out, which may not be on the disk yet; after a crash that lost it, it is clamped to the recovered end, and the clamp is
+  written (or the file deleted) before anything new is written; so is the `spooled.lmc` marker. Neither the rename nor the delete is made durable by an
+  fsync of the directory (*Not covered* below: an older file brought back undoes the clamp). Found by a review: kept beyond the recovered end, the drop swallowed the
   database's next records, which got those sequence numbers (with `AckOn=Spooled` acknowledged at their fsync, never stored, no gap), and a marker
   beyond it took records a `Delivered` run wrote for acknowledged ones (*tested*, `ReconciliationTests`: both fail on the code before). What a
   `Spooled` run left is held at start until the source sends something or has checked its receipts (`HoldAtStart`, 5 minutes in the service), so
@@ -673,10 +674,18 @@ restore), which the load the gap requests deletes (the engine alone, without loa
   acknowledged on this disk of that database after what was delivered is in no stored message, with no gap. Not seen with JetStream, whose answer does
   not go from lost back to present in the cases read (read from the code; found by a review; not changed: holding the records back instead would hold
   every database behind them).
-* `dropped.lmc` and `spooled.lmc` are written to a temporary file, fsync'd and renamed, but the directory is not fsync'd: a power loss within seconds of
-  the rename can bring back the older file, and with it records forwarded that must not be (the cases those files were made for). `cursor.lmc` is
-  written the same way, where an older one means duplicates only (read from the code; found by a review; not changed: it needs a platform call that is
-  not tested here).
+* `dropped.lmc` and `spooled.lmc` are written to a temporary file, fsync'd and renamed, or deleted, but the directory is not fsync'd: a power loss within
+  seconds of the rename or the delete can bring back the older file (read from the code; found by a review; not changed: it needs a platform call that is
+  not tested here). `cursor.lmc` is written the same way, where an older one means duplicates only. An older `dropped.lmc` or `spooled.lmc` means:
+  * records are forwarded that must not be: those of a drop the older file does not have, or, with an older marker, records a `Delivered` run wrote and
+    nobody acknowledged, out of order (the cases those files were made for);
+  * and acknowledged records are dropped, with no gap. After a crash lost records a drop named, recovery clamps the drop and the database's next records
+    get those sequence numbers; with `AckOn=Spooled` they are acknowledged at their fsync and its position is saved past them (its log may be released).
+    A second power loss that brings back the file of before the clamp's rewrite, or before its delete, makes the next start pass over them and count them
+    as delivered: in no stored message, and no gap (found by a review of the clamp, which shows it with the older file put back by hand; no power loss
+    was made). The clamp narrowed the case (before it, the first crash was enough) and left this. It needs a file system that loses the rename or delete
+    while a later fsync of a segment survives: by reasoning, not measured, ext4 with ordered data, XFS and NTFS normally commit the earlier change
+    of the directory with that fsync.
 * A destination that loses what it acknowledged while the spool acknowledges on its own disk (`AckOn=Spooled`): positions get no receipt of their own
   then (at most they keep one an earlier `Delivered` run saved), so nothing notices, and what the spool had delivered is in no stored message, with no
   gap (found with the pipeline model once it could lose then: 6 committed changes never delivered, no gap; the model as committed loses behind a spool
