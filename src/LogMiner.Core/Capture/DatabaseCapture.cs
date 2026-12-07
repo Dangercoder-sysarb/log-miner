@@ -74,6 +74,9 @@ public sealed class DatabaseCapture
     private Lsn _skipThrough;
     private bool _silent;
     private Lsn _ackedCommit, _ackedBegin;
+    /// <summary>The transaction acknowledged before the newest one (<see cref="_ackedCommit"/>), when there is one since the capture began or was rewound: what
+    /// a durable position beyond it may release, when it is later than the durable position before (<see cref="MarkDurable"/>).</summary>
+    private (Lsn Begin, Lsn Commit)? _ackedBefore;
     private bool _held;
     private readonly Lsn _holdFrom;
     private Lsn _fullRelease;
@@ -87,11 +90,14 @@ public sealed class DatabaseCapture
     private (Lsn Begin, Lsn Commit)? _releasable;
     private Checkpoint? _durable;
     /// <summary>
-    /// Where a <see cref="StartPosition.Latest"/> start went live. Nothing is published until it is durable: the start point of a
-    /// "Latest" stream depends on when the catch-up ended, so a crash before it is saved would pick a different one - a gap after
-    /// events already delivered, or older history delivered after newer events.
+    /// Where a start without a position begins (a <see cref="StartPosition.Latest"/> one went live, an Earliest one is held by SQL Server). Nothing is
+    /// published until it is durable: the start point of a "Latest" stream depends on when the catch-up ended, so a crash before it is saved would pick a
+    /// different one - a gap after events already delivered, or older history delivered after newer events; and a run that ends or faults after it
+    /// published something must read again from where it began, so that log which is gone since is noticed.
     /// </summary>
     private Checkpoint? _baseline;
+    /// <summary>Where the first layouts of a run from a start point were read: they gave the stream its set of tables (zero: not such a run).</summary>
+    private Lsn _tablesSetAt;
 
     private int _queued;
     private volatile bool _dirty = true;
@@ -157,25 +163,36 @@ public sealed class DatabaseCapture
     /// <param name="databaseId">Database id.</param>
     /// <param name="name">Database name.</param>
     /// <param name="incarnation">Identity of the database's history.</param>
-    /// <param name="checkpoint">Durable position, if any.</param>
+    /// <param name="checkpoint">Durable position, if any. Of the same incarnation, it brings the stream's generation (<see cref="Incarnations"/>).</param>
     /// <param name="start">Where to start without a position.</param>
-    /// <param name="holdFrom">Without a position: transactions that began before this may have been released by someone else earlier.</param>
+    /// <param name="holdFrom">Without a position: from where on SQL Server holds the log for the stream (the end of the log for a Latest start; for an Earliest
+    /// one its oldest unreleased replicated transaction, or the end): transactions that began before this may have been released by someone else earlier.
+    /// Given, it is the start point, saved before anything is published; not given (zero), an Earliest start publishes from wherever the log begins and
+    /// promises nothing that outlives the capture before its first position is saved.</param>
     public DatabaseCapture(int databaseId, string name, string incarnation, Checkpoint? checkpoint, StartPosition start, Lsn holdFrom = default)
     {
-        Database = new DatabaseRef(databaseId, name, incarnation);
         _start = start;
         _holdFrom = holdFrom;
-        if (checkpoint is not null && !string.Equals(checkpoint.Incarnation, incarnation, StringComparison.Ordinal))
+        if (checkpoint is not null && !Incarnations.SameDatabase(checkpoint.Incarnation, incarnation))
         {
             DiscardedCheckpoint = checkpoint; // restored / re-created database: its LSNs belong to another history
             checkpoint = null;
         }
+        // the durable position says under which generation the stream is published: never under one that is not durable
+        Database = new DatabaseRef(databaseId, name, checkpoint?.Incarnation ?? incarnation);
         _durable = checkpoint;
         // a position from before there were receipts: what is published from here on can be published again from here
         _safe = checkpoint?.Safe ?? (checkpoint is { Receipt: null } c ? new SafePosition(c.RestartLsn, c.LastCommitLsn, c.LastBeginLsn, c.Held) : null);
-        // Latest, and the end of the log is known: that is the start point, not wherever a catch-up happens to end
-        if (checkpoint is null && start == StartPosition.Latest && !holdFrom.IsZero)
-            _baseline = new Checkpoint(name, incarnation, default, new Lsn(holdFrom.Vlf, holdFrom.Block, (ushort)(holdFrom.Slot - 1)), default, DateTimeOffset.UtcNow);
+        // Where SQL Server holds the log from is known: that is the start point (for Latest, not wherever a catch-up happens to end), and nothing is published
+        // before it is durable. A run that ends or faults after it published something then reads again from there, and a log that no longer reaches back to
+        // it is a truncation like any other. An Earliest start used to publish at once, from wherever the log began: a fault before its first position was
+        // saved went back to wherever the log began by then, a new process to wherever SQL Server said then, and a delete that somebody else released and
+        // that was backed up meanwhile was lost without a gap, behind its insert that the destination had (found with the pipeline model, shown on the lab).
+        // Its start point is SQL Server's oldest unreleased transaction: an ordinary log backup never truncates beyond it (measured: after eight backups the
+        // log began at that very record), while the record a read without a position begins with is gone after the first. What committed before it was
+        // released already and is not published (it was, while the log still had it).
+        if (checkpoint is null && !holdFrom.IsZero)
+            _baseline = new Checkpoint(name, incarnation, default, holdFrom.Slot > 0 ? new Lsn(holdFrom.Vlf, holdFrom.Block, (ushort)(holdFrom.Slot - 1)) : holdFrom, default, DateTimeOffset.UtcNow);
         ResetToCheckpoint();
     }
 
@@ -239,7 +256,7 @@ public sealed class DatabaseCapture
     public Lsn AcknowledgedCommit { get { lock (_gate) return _ackedCommit; } }
     /// <summary>False only during the initial catch-up of <see cref="StartPosition.Latest"/>, while existing log is skipped.</summary>
     public bool Live => !_silent;
-    /// <summary>A "Latest" start caught up and holds publishing until its start point is durable (the next checkpoint).</summary>
+    /// <summary>A start without a position holds publishing until its start point is durable (the next checkpoint).</summary>
     public bool HoldingForBaseline { get { lock (_gate) return _durable is null && _baseline is not null; } }
 
     /// <summary>A pump would send a heartbeat now, if it caught up: the engine pumps such a database whether its log was written or not. Not while the one
@@ -377,8 +394,12 @@ public sealed class DatabaseCapture
             _skipThrough = cp.LastCommitLsn;
             _ackedCommit = cp.LastCommitLsn;
             _ackedBegin = cp.LastBeginLsn;
+            _ackedBefore = null;
             _held = cp.Held;
             if (cp.ResumedAt > _resumedAt) (_resumedAt, _resumedInGap) = (cp.ResumedAt, cp.ResumedInGap);
+            // a start point whose truncation this capture dealt with already (a gap, or nothing lost): reading goes on from where it resumed, not from where
+            // the log begins, which would find the same truncation again (see _resumedFor)
+            if (_resumedFor is { } f && f == cp.LastCommitLsn && IsStartPoint(cp) && !_resumedAt.IsZero) (_scanFrom, _scanSettled, _settledAt) = (_resumedAt, false, default);
             _silent = false;
         }
         else
@@ -388,10 +409,26 @@ public sealed class DatabaseCapture
             _settledAt = default;
             _skipThrough = default;
             _ackedCommit = _ackedBegin = default;
+            _ackedBefore = null;
             _held = false;
             _silent = _start == StartPosition.Latest;
         }
     }
+
+    /// <summary>
+    /// The start point (its commit) whose truncation this capture recorded (ResumeAfterTruncationAsync). While nothing is acknowledged since a start point
+    /// the position keeps its restart (<see cref="PendingCheckpoint"/>), and every fault or new process read from where the log begins, found it after the
+    /// start point and recorded the same gap again, at the fault backoff for as long as the destination refused (found by a review). After the gap a reset
+    /// to that start point reads on from where reading resumed, and the position saved restarts there. Memory only (a process that ends after the gap is
+    /// recorded and before that position is saved leaves the start point stored, and the next one records the same gap once more: found by a review, pinned
+    /// in CapturePipelineProperties, not changed: the gap is written first so that it is never skipped), and only for the start point the gap was
+    /// recorded for: a stream that goes back to its start point later (a new capture, after the destination lost what it had) must find the log truncated
+    /// past it again, or a change published before the gap is lost without one (found by a review of the first fix, which took a stored place of resuming as
+    /// covering any position).
+    /// </summary>
+    private Lsn? _resumedFor;
+
+    private static bool IsStartPoint(Checkpoint cp) => cp is { RestartLsn.IsZero: true, LastBeginLsn.IsZero: true, Held: false, LastCommitLsn.IsZero: false };
 
     /// <summary>Checkpoint covering everything acknowledged so far, or null when nothing changed since the last durable one.</summary>
     public Checkpoint? PendingCheckpoint()
@@ -403,6 +440,15 @@ public sealed class DatabaseCapture
             if (_durable is null && _baseline is { } live) return live; // the start point is saved before anything is published
             if (_ackedCommit.IsZero && _durable is null && LoadsAcknowledged == 0) return null;
             var cp = Position();
+            // Nothing acknowledged since the start point, and reading has neither caught up nor passed where the first layouts gave the stream its tables (a
+            // transaction is not acknowledged yet: the destination is down, say): the restart stays the start point's, and everything after it is read again.
+            // A later run compares the tables it finds with its position (ReloadSchemaAsync), and from a restart point behind those layouts it would take
+            // tables that were there from the start for ones that are captured later: a gap and a load each, at every start while the destination is down.
+            // Caught up, its last record is behind every table the stream knows of, and what is captured after it is captured later. Not once this capture
+            // dealt with a truncation of the start point (_resumedFor): where reading resumed is the restart then, as before the clamp.
+            if (_durable is { RestartLsn.IsZero: true, LastBeginLsn.IsZero: true, Held: false } start && cp.LastCommitLsn == start.LastCommitLsn && !cp.Settled && cp.RestartLsn < _tablesSetAt
+                && _resumedFor != start.LastCommitLsn)
+                cp = cp with { RestartLsn = default, Settled = false };
             if (_durable is { } d && d.LastCommitLsn == cp.LastCommitLsn && d.RestartLsn == cp.RestartLsn && d.Held == cp.Held && d.ResumedAt == cp.ResumedAt && d.ResumedInGap == cp.ResumedInGap && d.Settled == cp.Settled && d.Safe == cp.Safe) return null;
             return cp;
         }
@@ -469,11 +515,25 @@ public sealed class DatabaseCapture
                 _dirty = true; // publishing was held for this: pump again
                 _safe ??= new SafePosition(cp.RestartLsn, cp.LastCommitLsn, cp.LastBeginLsn, cp.Held); // nothing was published before it
             }
-            // the previous position may be released now; the newest transaction stays, as the bookmark, unless a full release was asked for
+            // What lies behind this position may be released now; its newest transaction stays, as the bookmark, unless a full release was asked for. Only a
+            // transaction can be released: sp_repldone refuses a position that is no commit ("The specified LSN ... for repldone log scan is not a
+            // replicated commit record", measured), and a position written back to read a transaction again from its beginning (Reconciliation.AfterLoss:
+            // its last acknowledged commit is the record before that transaction's commit) names none: made releasable, it was refused at every release
+            // interval until the next transaction, and a quiet database kept its log held (found after the review of the reconciliation). So: the previous
+            // position when it names a transaction, or the transaction acknowledged before the newest when this position is beyond it, whichever is later -
+            // what positions saved after every transaction would have made releasable. With the previous position alone, a database that went quiet after a
+            // catch-up saved in one checkpoint (after a takeover or a restart) kept the log of the catch-up until its next captured change (measured on the
+            // lab: MonitoringTests).
             if (_durable is { } old && !old.LastCommitLsn.IsZero && old.LastCommitLsn < cp.LastCommitLsn)
             {
-                _releasable = (old.LastBeginLsn, old.LastCommitLsn);
-                WaitsForRelease(old.LastCommitLsn, now);
+                (Lsn Begin, Lsn Commit)? release = !old.LastBeginLsn.IsZero ? (old.LastBeginLsn, old.LastCommitLsn) : null;
+                // never the transaction this position is of, nor one beyond it: more may have been acknowledged while it was saved
+                if (_ackedBefore is { } before && before.Commit < cp.LastCommitLsn && (release is not { } previous || before.Commit > previous.Commit)) release = before;
+                if (release is { } r && (_releasable is not { } current || r.Commit > current.Commit))
+                {
+                    _releasable = r;
+                    WaitsForRelease(r.Commit, now);
+                }
             }
             if (cp.LastCommitLsn > _ackedCommit)
             {
@@ -481,7 +541,7 @@ public sealed class DatabaseCapture
                 (_ackedCommit, _ackedBegin, _held) = (cp.LastCommitLsn, cp.LastBeginLsn, cp.Held);
                 _skipThrough = cp.LastCommitLsn;
             }
-            if (!cp.Held && !_fullRelease.IsZero && _fullRelease == cp.LastCommitLsn)
+            if (!cp.Held && !_fullRelease.IsZero && _fullRelease == cp.LastCommitLsn && !cp.LastBeginLsn.IsZero)
             {
                 _releasable = (cp.LastBeginLsn, cp.LastCommitLsn);
                 WaitsForRelease(cp.LastCommitLsn, now);
@@ -601,6 +661,7 @@ public sealed class DatabaseCapture
             _scanSettled = false;
             _resumedAt = truncated.Oldest;
             _resumedInGap = continuity != LogContinuity.Intact;
+            if (IsStartPoint(position) && (ReferenceEquals(position, _durable) || ReferenceEquals(position, _baseline))) _resumedFor = position.LastCommitLsn;
             if (_resumedInGap) _held = false; // the bookmark is gone; the next captured change becomes the new one
             _schemaStale = true;
         }
@@ -656,9 +717,10 @@ public sealed class DatabaseCapture
                 // the stream reached the chunk's high watermark: the surviving chunk rows go out before this transaction
                 if (_snapshot?.Pending is { } chunk && txn.CommitLsn >= chunk.High) readyEvents += CompleteChunk();
                 try { readyEvents += await PrepareAsync(source, txn, ct); }
-                catch (Exception ex) when (ex is not DatabaseChangedException && !ct.IsCancellationRequested)
+                catch (Exception ex) when (ex is not (DatabaseChangedException or LogWentBackException) && !ct.IsCancellationRequested)
                 {
-                    // what committed before it does not wait for it (for ever, if it stays like that), nor is it lost if it is given up
+                    // what committed before it does not wait for it (for ever, if it stays like that), nor is it lost if it is given up (not when the log went
+                    // back: then nothing more is published before the destination was asked what it holds)
                     if (_ready.Count > 0)
                     {
                         await source.VerifyAsync(Database, ct);
@@ -793,7 +855,17 @@ public sealed class DatabaseCapture
         if (previous is not null || durable is not null)
         {
             var position = durable is null ? default : durable.LastCommitLsn > durable.RestartLsn ? durable.LastCommitLsn : durable.RestartLsn;
-            foreach (var (table, start, known) in schema.CapturedLater(previous, position)) await CapturedLaterAsync(table, start, known, ct);
+            // The first layouts of a run from a start point give the stream its set of tables, as at a start without a position: nothing was published before
+            // it. Compared with the start point of an Earliest start (SQL Server's oldest unreleased transaction, which may be days old), every table whose
+            // capture began after it would be one that is captured later: a gap and a load each, at the first start of every database (seen on the lab: in a
+            // database set up as the integration tests do, CDC is enabled on the table after the transaction DBCC OPENTRAN names). A position read on from a
+            // start point with nothing acknowledged is saved only once its read caught up or passed these layouts (PendingCheckpoint), so a later run's
+            // comparison with it is what it was. A Latest start point is the end of the log: there this differs only for a table whose capture began between
+            // the start and its first layouts, or before a run that starts from the start point again (nothing was acknowledged, and no read caught up).
+            if (previous is null && durable is { RestartLsn.IsZero: true, LastBeginLsn.IsZero: true, Held: false })
+                lock (_gate) _tablesSetAt = Lsn.Max(_tablesSetAt, schema.AsOf);
+            else
+                foreach (var (table, start, known) in schema.CapturedLater(previous, position)) await CapturedLaterAsync(table, start, known, ct);
             foreach (var (table, at) in schema.Switched(previous, Lsn.Max(acknowledged, _switchesThrough)))
             {
                 await RecordGapAsync(new CaptureGap(Name, Incarnation, acknowledged, at, LogContinuity.Switched,
@@ -982,6 +1054,10 @@ public sealed class DatabaseCapture
                 // re-reading behind the restart point passes over what was published before: that must not take the position back
                 if (lastTxn.Commit > _ackedCommit)
                 {
+                    // the transaction acknowledged before the new newest one: of this batch, or the newest before it (not a position that names none)
+                    var before = batch.LastOrDefault(r => !r.IsSnapshot && r.Commit < lastTxn.Commit);
+                    if (before is not null) _ackedBefore = (before.Begin, before.Commit);
+                    else if (!_ackedBegin.IsZero && !_ackedCommit.IsZero) _ackedBefore = (_ackedBegin, _ackedCommit);
                     _held = lastTxn.Begin >= _holdFrom; // a new newest transaction: not released by us
                     _ackedCommit = lastTxn.Commit;
                     _ackedBegin = lastTxn.Begin;

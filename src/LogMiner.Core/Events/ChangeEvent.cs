@@ -60,11 +60,15 @@ public sealed class ChangeEvent
     /// </summary>
     public string MessageId(string server)
     {
-        var source = $"{Uri.EscapeDataString(server)}:{Uri.EscapeDataString(Table.Database)}:{IncarnationId(Incarnation)}";
+        var source = StreamIdPrefix(server, Table.Database, Incarnation);
         return SnapshotId is null
-            ? string.Create(CultureInfo.InvariantCulture, $"{source}:{CommitLsn}:{Sequence}")
-            : string.Create(CultureInfo.InvariantCulture, $"{source}:snap:{SnapshotRead}:{Op switch { ChangeOp.LoadBegin => "begin", ChangeOp.LoadEnd => "end", _ => Sequence.ToString(CultureInfo.InvariantCulture) }}");
+            ? string.Create(CultureInfo.InvariantCulture, $"{source}{CommitLsn}:{Sequence}")
+            : string.Create(CultureInfo.InvariantCulture, $"{source}snap:{SnapshotRead}:{Op switch { ChangeOp.LoadBegin => "begin", ChangeOp.LoadEnd => "end", _ => Sequence.ToString(CultureInfo.InvariantCulture) }}");
     }
+
+    /// <summary>What every message id of a stream (server, database, and its identity) begins with, its changes', its loads' and its heartbeats'.</summary>
+    public static string StreamIdPrefix(string server, string database, string incarnation) =>
+        $"{Uri.EscapeDataString(server)}:{Uri.EscapeDataString(database)}:{IncarnationId(incarnation)}:";
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> IncarnationIds = new(StringComparer.Ordinal);
 
@@ -110,7 +114,7 @@ public static class ChangeEventJson
         if (e.TransactionId != 0) w.WriteString("xid"u8, Log.LogRecord.FormatTransactionId(e.TransactionId));
         if (e.SnapshotId is null) w.WriteNumber("seq"u8, e.Sequence);
         if (e.TransactionSize > 0) w.WriteNumber("txn_size"u8, e.TransactionSize);
-        if (e.CommitTime is { } ct) w.WriteString("commit_time"u8, ct.ToString(ct.Kind == DateTimeKind.Utc ? "yyyy-MM-ddTHH:mm:ss.fffZ" : "yyyy-MM-ddTHH:mm:ss.fff", CultureInfo.InvariantCulture));
+        if (e.CommitTime is { } ct) w.WriteString("commit_time"u8, CommitTimeText(ct));
         if (e.SnapshotId is not null) w.WriteString("snapshot"u8, e.SnapshotId);
         if (e.LookedUp is { Count: > 0 })
         {
@@ -122,6 +126,10 @@ public static class ChangeEventJson
         w.WriteNumber("ts_ms"u8, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         w.WriteEndObject();
     }
+
+    /// <summary><c>source.commit_time</c> as it is written, to the millisecond (a commit time is compared with it as text, so it is made in one place).</summary>
+    public static string CommitTimeText(DateTime commitTime) =>
+        commitTime.ToString(commitTime.Kind == DateTimeKind.Utc ? "yyyy-MM-ddTHH:mm:ss.fffZ" : "yyyy-MM-ddTHH:mm:ss.fff", CultureInfo.InvariantCulture);
 
     public static byte[] ToUtf8(ChangeEvent e, string server)
     {

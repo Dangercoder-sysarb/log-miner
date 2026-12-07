@@ -118,6 +118,50 @@ public sealed class FaultySink : ISink
             }));
     }
 
+    /// <summary>What it holds of each stream: the newest change of the stream's identity (never a heartbeat, never a row or marker of a load: they have no
+    /// position), with its receipt, and the newest message of another identity of the database if it was stored after every message of this one. It keeps
+    /// every message it stores, a change sent again too, after newer ones (as JetStream after its duplicate window), so its last change may be an older one:
+    /// the newest is found as JetStream finds it, read back from the last message until nothing further back was stored after the position was saved
+    /// (<see cref="NewestChangeScan"/>, with the receipt as the bound while it still names the message it named). The model then checks that reading.</summary>
+    public ValueTask<IReadOnlyDictionary<string, StreamHolding>> NewestChangesAsync(IReadOnlyDictionary<string, StreamQuery> streams, CancellationToken ct)
+    {
+        lock (_gate)
+            return ValueTask.FromResult<IReadOnlyDictionary<string, StreamHolding>>(streams.ToDictionary(s => s.Key, s =>
+            {
+                bool Of(SinkMessage m) => m.Kind == SinkMessageKind.Change && m.Database == s.Key;
+                bool Own(SinkMessage m) => m.MessageId.StartsWith(s.Value.IdPrefix, StringComparison.Ordinal);
+                // the receipt's message is still the one it named (a destination restored from an older backup may have stored another one there since)
+                ulong? stood = s.Value.Receipt?.Split('|', 2) is [var n, var id] && int.TryParse(n, System.Globalization.CultureInfo.InvariantCulture, out var seq)
+                               && seq >= 1 && seq <= _stored.Count && _stored[seq - 1].MessageId == id ? (ulong)seq : null;
+                var scan = new NewestChangeScan(s.Value.StoredAt, stood);
+                for (var i = _stored.Count - 1; i >= 0; i--)
+                    if (Of(_stored[i]) && !scan.Add((ulong)(i + 1), Own(_stored[i]) && _stored[i].Position is not null, Own(_stored[i]) ? _stored[i].Position : null)) break;
+                var own = _stored.FindLastIndex(m => Of(m) && Own(m));
+                var later = own < 0 ? -1 : _stored.FindLastIndex(m => Of(m) && !Own(m));
+                return new StreamHolding(scan.Newest is { } newest ? Held((int)newest - 1) : null, later > own ? Held(later) : null);
+            }));
+    }
+
+    private HeldChange Held(int i) => new(_stored[i].MessageId, _stored[i].Headers, _stored[i].Payload, _stored[i].Position, $"{i + 1}|{_stored[i].MessageId}");
+
+    /// <summary>Called with every change that is handed over (not heartbeats), on the sender's thread, before anything happens to it.</summary>
+    public Action<SinkMessage>? OnChange { get; set; }
+
+    /// <summary>Restored from an older backup: the newest <paramref name="most"/> messages are gone, also those that were on disk. Returns how many.</summary>
+    public int LoseBeyondSync(int most)
+    {
+        lock (_gate)
+        {
+            foreach (var p in _pending) p.Batch.Tcs.TrySetException(new IOException("the destination was restored"));
+            _pending.Clear();
+            Expire(all: true); // nor does it answer a heartbeat it was handed before
+            var n = Math.Min(most, _stored.Count);
+            _stored.RemoveRange(_stored.Count - n, n);
+            _synced = Math.Min(_synced, _stored.Count);
+            return n;
+        }
+    }
+
     /// <summary>What is stored now is on disk.</summary>
     public void Sync() { lock (_gate) _synced = _stored.Count; }
     /// <summary>The producer is another process: it has had no acknowledgement yet.</summary>
@@ -147,6 +191,7 @@ public sealed class FaultySink : ISink
     {
         var heartbeat = messages.Any(m => m.Kind == SinkMessageKind.Heartbeat);
         if (heartbeat) foreach (var m in messages) OnHeartbeat?.Invoke(m);
+        else foreach (var m in messages) OnChange?.Invoke(m);
         lock (_gate)
         {
             Sends++;

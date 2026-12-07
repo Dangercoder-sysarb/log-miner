@@ -637,6 +637,132 @@ public sealed class JetStreamSinkTests(ITestOutputHelper output) : IDisposable
         Assert.Equal(ReceiptState.OtherDestination, await StateAsync(a));
     }
 
+    /// <summary>
+    /// The stream loses its tail (power), and the sequence of an acknowledged change goes to a heartbeat of another database, which the next one of that
+    /// database rolls up: the receipt's sequence is inside the stream's range, and nothing is there. That is lost, not gone for an ordinary reason (expired
+    /// or purged, which takes everything before it, too). Found by a review: taken for gone, a database verified more than one heartbeat interval after the
+    /// others had started (recovering, single-user, its look further back failed) went on from its position, and what the stream had lost of it was never
+    /// published again, with no gap.
+    /// </summary>
+    [Fact]
+    public async Task A_receipt_whose_sequence_went_to_a_heartbeat_that_was_rolled_up_is_lost()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using (var sink = Sink(allowRollup: true))
+        {
+            await sink.StartAsync(CancellationToken.None);
+            await SendAsync(sink, Msg("a"));
+        }
+        StopServer();
+        var copy = _dir + "-copy";
+        CopyDirectory(_dir, copy); // what NATS has on disk at its last sync
+        await StartServerAsync();
+        string b;
+        await using (var sink = Sink(allowRollup: true))
+        {
+            await sink.StartAsync(CancellationToken.None);
+            await SendAsync(sink, Msg("b"));
+            b = sink.ReceiptOf("db")!;
+        }
+        StopServer();
+        Directory.Delete(_dir, recursive: true);
+        Directory.Move(copy, _dir);
+        await StartServerAsync();
+        // the other databases go on: a heartbeat of db2 takes b's sequence, and its next one rolls it up
+        await using (var sink = Sink(allowRollup: true))
+        {
+            await sink.StartAsync(CancellationToken.None);
+            Assert.Null(sink.HeartbeatRetention);
+            await SendAsync(sink, Beat("hb1", "db2"));
+            await SendAsync(sink, Beat("hb2", "db2"));
+        }
+        var seq = ulong.Parse(b.Split('|')[3], System.Globalization.CultureInfo.InvariantCulture);
+        await using (var nats = new NatsConnection(new NatsOpts { Url = Url }))
+        {
+            // what the case is: inside the stream's range, and nothing there
+            var stream = await new NatsJSContext(nats).GetStreamAsync("T");
+            Assert.True(stream.Info.State.FirstSeq < seq && seq < stream.Info.State.LastSeq, $"{seq} in {stream.Info.State.FirstSeq}..{stream.Info.State.LastSeq}");
+            var missing = await Assert.ThrowsAsync<NatsJSApiException>(async () => await stream.GetAsync(new StreamMsgGetRequest { Seq = seq }));
+            Assert.Equal(404, missing.Error.Code);
+        }
+        await using var verifier = Sink(allowRollup: true);
+        await verifier.StartAsync(CancellationToken.None);
+        Assert.Equal(ReceiptState.Lost, (await verifier.VerifyAsync(new Dictionary<string, string> { ["db"] = b }, CancellationToken.None))["db"]);
+        // the same with the stream purged before it: gone for an ordinary reason
+        await using (var nats = new NatsConnection(new NatsOpts { Url = Url }))
+            await (await new NatsJSContext(nats).GetStreamAsync("T")).PurgeAsync(new StreamPurgeRequest { Keep = 1 });
+        Assert.Equal(ReceiptState.Unknown, (await verifier.VerifyAsync(new Dictionary<string, string> { ["db"] = b }, CancellationToken.None))["db"]);
+    }
+
+    /// <summary>
+    /// A receipt whose message is not there inside the stream's range: lost on a stream that keeps messages by its limits (a delete is no ordinary reason), not
+    /// checked on one managed elsewhere that removes messages by itself (work-queue retention: what its consumers acknowledged; a limit per subject), which
+    /// cannot tell. Found by a review: every receipt a consumer had taken was a loss there, a gap and a load per database at every start. Found by the review
+    /// of that: answered as one gone for an ordinary reason (Unknown), it was not compared without a word, and nothing said that such a stream is not
+    /// supported; now the answer says so (the source reports NOT COMPARED), and so does the sink from its connect (the source logs it, the health shows it).
+    /// </summary>
+    [Theory]
+    [InlineData("limits", ReceiptState.Lost)]
+    [InlineData("workqueue", ReceiptState.NotChecked)]
+    [InlineData("per subject", ReceiptState.NotChecked)]
+    public async Task A_receipt_removed_from_the_middle_is_lost_only_on_a_stream_that_keeps_messages_by_its_limits(string kind, ReceiptState expected)
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using (var nats = new NatsConnection(new NatsOpts { Url = Url }))
+            await new NatsJSContext(nats).CreateStreamAsync(new StreamConfig("T", ["cdc.>"])
+            {
+                Storage = StreamConfigStorage.File, DuplicateWindow = TimeSpan.FromSeconds(120),
+                Retention = kind == "workqueue" ? StreamConfigRetention.Workqueue : StreamConfigRetention.Limits, MaxMsgsPerSubject = kind == "per subject" ? 10 : -1,
+            });
+        string b;
+        await using var sink = Sink();
+        await sink.StartAsync(CancellationToken.None);
+        if (kind == "limits") Assert.Null(sink.UnsupportedRetention);
+        else
+        {
+            Assert.StartsWith("the stream T removes messages by itself (" + (kind == "workqueue" ? "work-queue retention: what a consumer acknowledged" : "a limit of 10 message(s) per subject") + "), which logminer does not support",
+                sink.UnsupportedRetention, StringComparison.Ordinal);
+            Assert.Contains("removes messages by itself", sink.Health.LastError, StringComparison.Ordinal);
+        }
+        await SendAsync(sink, Msg("a"));
+        await SendAsync(sink, Msg("b"));
+        b = sink.ReceiptOf("db")!;
+        await SendAsync(sink, Msg("c"));
+        await using (var nats = new NatsConnection(new NatsOpts { Url = Url }))
+            await (await new NatsJSContext(nats).GetStreamAsync("T")).DeleteMessageAsync(new StreamMsgDeleteRequest { Seq = ulong.Parse(b.Split('|')[3], System.Globalization.CultureInfo.InvariantCulture) });
+        Assert.Equal(expected, (await sink.VerifyAsync(new Dictionary<string, string> { ["db"] = b }, CancellationToken.None))["db"]);
+    }
+
+    /// <summary>
+    /// logminer's own stream, edited to remove messages by itself (a limit per subject added), is said to be one at the next check of receipts, which reads it,
+    /// and a receipt whose message is not there is not checked from then on. Found by a review: nothing looked at how a stream keeps messages but the check of
+    /// receipts, and that said nothing.
+    /// </summary>
+    [Fact]
+    public async Task A_stream_edited_to_remove_messages_by_itself_is_said_to_be_one_at_the_next_check()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using var sink = Sink();
+        await sink.StartAsync(CancellationToken.None);
+        Assert.Null(sink.UnsupportedRetention);
+        await SendAsync(sink, Msg("a"));
+        await SendAsync(sink, Msg("b"));
+        var b = sink.ReceiptOf("db")!;
+        await SendAsync(sink, Msg("c"));
+        await using (var nats = new NatsConnection(new NatsOpts { Url = Url }))
+        {
+            var js = new NatsJSContext(nats);
+            await js.UpdateStreamAsync((await js.GetStreamAsync("T")).Info.Config with { MaxMsgsPerSubject = 100 });
+            await (await js.GetStreamAsync("T")).DeleteMessageAsync(new StreamMsgDeleteRequest { Seq = ulong.Parse(b.Split('|')[3], System.Globalization.CultureInfo.InvariantCulture) });
+        }
+        Assert.Equal(ReceiptState.NotChecked, (await sink.VerifyAsync(new Dictionary<string, string> { ["db"] = b }, CancellationToken.None))["db"]);
+        Assert.StartsWith("the stream T removes messages by itself (a limit of 100 message(s) per subject), which logminer does not support", sink.UnsupportedRetention, StringComparison.Ordinal);
+        Assert.Contains("removes messages by itself", sink.Health.LastError, StringComparison.Ordinal);
+    }
+
     /// <summary>A receipt of an earlier process that was verified: from then on every new connection is checked against it, too.</summary>
     [Theory]
     [InlineData(true)]
@@ -851,6 +977,84 @@ public sealed class JetStreamSinkTests(ITestOutputHelper output) : IDisposable
         }
     }
 
+    /// <summary>
+    /// The stream comes back from a copy made before the safe position, and a load had ended after the copy, long (more than a minute and two release
+    /// intervals) before the last position was saved: the stream goes back to the newest change it still holds, which the log still reaches, and the load
+    /// that ended after that change is requested again (the log has no rows of loads). Found by a review (before, only loads that had ended shortly before
+    /// the last position was saved were requested again, and this one's rows were gone with no gap and no load).
+    /// </summary>
+    [Fact]
+    public async Task A_load_that_a_stream_restored_from_before_the_safe_position_lost_is_requested_again()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        var db = await TestServer.CreateDatabaseAsync("CREATE TABLE dbo.t (id int NOT NULL PRIMARY KEY, v int NOT NULL);", "t");
+        var state = "lm_state_" + Guid.NewGuid().ToString("N")[..10];
+        await TestServer.ExecAsync($"CREATE DATABASE [{state}];");
+        var copy = _dir + "-copy";
+        var gaps = new List<CaptureGap>();
+        try
+        {
+            async Task<(CaptureEngine Engine, SqlStateStore Store, JetStreamSink Sink)> RunAsync()
+            {
+                var store = new SqlStateStore(TestServer.ConnectionString(state), "srv");
+                await store.EnsureSchemaAsync(CancellationToken.None);
+                await store.AcquireLeaseAsync(null, CancellationToken.None);
+                var sink = Sink();
+                var engine = new CaptureEngine(new CaptureOptions
+                {
+                    ConnectionString = TestServer.ConnectionString(), DatabaseFilter = n => n == db, Workers = 1, CheckpointInterval = TimeSpan.FromMilliseconds(50), ReleaseInterval = TimeSpan.FromSeconds(1),
+                    Settings = new CaptureSettings { StartPosition = StartPosition.Earliest }, SweepInterval = TimeSpan.FromSeconds(1), HoldCheckInterval = TimeSpan.FromHours(1), Gaps = new GapList(gaps),
+                    SnapshotRequests = new SnapshotRequests(TestServer.ConnectionString(state), "srv"),
+                }, new DmvPollSignal(TestServer.ConnectionString(), TimeSpan.FromMilliseconds(5)), new EventEncoder(new EncoderOptions { ServerName = "it" }), sink, store);
+                await engine.StartAsync(CancellationToken.None);
+                return (engine, store, sink);
+            }
+            async Task<List<string>> OpsAsync() => (await StoredAsync()).DistinctBy(m => m.Id).Select(m =>
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(m.Data);
+                var op = doc.RootElement.GetProperty("op").GetString()!;
+                return op == "l" ? "l " + doc.RootElement.GetProperty("load").GetProperty("phase").GetString() : $"{op} {doc.RootElement.GetProperty("after").GetProperty("id").GetInt32()}";
+            }).ToList();
+            async Task InsertAsync(int id)
+            {
+                await TestServer.ExecAsync($"INSERT dbo.t VALUES ({id}, {id});", db);
+                for (var i = 0; i < 400 && !(await OpsAsync()).Contains($"c {id}"); i++) await Task.Delay(20);
+            }
+            async Task<string?> StatusAsync() => await ThrowawayLab.ScalarAsync("SELECT TOP (1) status FROM dbo.snapshot_requests", state) as string;
+
+            var (engine, store, sink) = await RunAsync();
+            await InsertAsync(1);
+            await InsertAsync(2);
+            await Task.Delay(3500); // several looks: 1 and 2 are behind the safe position
+            StopServer(); CopyDirectory(_dir, copy); await StartServerAsync(); // the copy: changes 1 and 2
+            for (var i = 0; i < 400 && !sink.Health.Healthy; i++) await Task.Delay(20);
+            await TestServer.ExecAsync($"INSERT dbo.snapshot_requests (server_name, database_name, table_name, chunk_size) VALUES ('srv', '{db}', NULL, 7);", state);
+            for (var i = 0; i < 300 && await StatusAsync() != "done"; i++) await Task.Delay(50);
+            Assert.Equal("done", await StatusAsync());
+            for (var id = 3; id <= 6; id++) { await InsertAsync(id); await Task.Delay(2200); } // several looks: the safe position moves on, the log behind it is released
+            await engine.DisposeAsync(); await store.DisposeAsync(); await sink.DisposeAsync();
+            Assert.Contains("l end", await OpsAsync());
+            StopServer(); Directory.Delete(_dir, recursive: true); Directory.Move(copy, _dir); await StartServerAsync();
+            Assert.Equal(["c 1", "c 2"], await OpsAsync());
+            // positions were saved for an hour more after the load ended (it ended long before the last one)
+            await TestServer.ExecAsync("UPDATE dbo.checkpoints SET updated_at = DATEADD(hour, 1, updated_at);", state);
+            (engine, store, sink) = await RunAsync();
+            for (var i = 0; i < 300 && !(await OpsAsync()).Contains("l end"); i++) await Task.Delay(100);
+            var ops = await OpsAsync();
+            await engine.DisposeAsync(); await store.DisposeAsync(); await sink.DisposeAsync();
+            Assert.Equal(["c 1", "c 2", "c 3", "c 4", "c 5", "c 6"], ops.Where(o => o[0] == 'c'));
+            Assert.Empty(gaps); // the log still reaches back: published again
+            Assert.True(ops.Contains("l end") && ops.Where(o => o[0] == 'r').Distinct().Count() >= 2, $"the load was not requested again: {string.Join(", ", ops)}");
+        }
+        finally
+        {
+            await TestServer.DropDatabaseAsync(db);
+            await TestServer.DropDatabaseAsync(state);
+            try { Directory.Delete(copy, recursive: true); } catch (DirectoryNotFoundException) { }
+        }
+    }
+
     private static void CopyDirectory(string from, string to)
     {
         Directory.CreateDirectory(to);
@@ -922,6 +1126,445 @@ public sealed class JetStreamSinkTests(ITestOutputHelper output) : IDisposable
         await sink.DisposeAsync();
         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(15), $"{sw.Elapsed}");
         await Assert.ThrowsAsync<ObjectDisposedException>(async () => await sink.SendAsync([Msg("y")], CancellationToken.None));
+    }
+
+    /// <summary>A change as the encoder makes it (its headers say the database and the operation, and only a change has a commit position), or a row or
+    /// a marker of a load (op r or l); its id begins with its database and identity, as the encoder's do.</summary>
+    private static SinkMessage Change(string id, string db, string table, string op = "c", string identity = "1") => new()
+    {
+        Database = db, Stream = op is "r" or "l" ? null : $"{db}#{identity}", Position = op is "r" or "l" ? null : StreamPosition.FromBytes(Encoding.UTF8.GetBytes(id)),
+        Destination = $"cdc.s.{EventEncoder.Token(db)}.dbo.{table}", Key = db, MessageId = $"{db}:{identity}:{id}", Payload = Encoding.UTF8.GetBytes(id),
+        Headers = op is "r" or "l" ? [new("lm-db", EventEncoder.HeaderValue(db)), new("lm-table", "dbo." + table), new("lm-op", op)]
+            : [new("lm-db", EventEncoder.HeaderValue(db)), new("lm-table", "dbo." + table), new("lm-op", op), new("lm-commit-lsn", "0000002A:00000010:0001")],
+    };
+
+    private static string Destinations(string db) => new EventEncoder(new EncoderOptions { ServerName = "s" }).DestinationsOf(db);
+
+    /// <summary>What is asked about a database's stream of an identity (as <see cref="EventEncoder.QueryOf"/> asks).</summary>
+    private static StreamQuery Ask(string db, string identity = "1", string? receipt = null) => new(Destinations(db), $"{db}#{identity}", $"{db}:{identity}:", receipt);
+
+    /// <summary>
+    /// The newest change of each database the stream holds: across its tables, past its heartbeats (a subject of another number of parts), past rows and
+    /// markers of loads (looked for further back than the first two windows: 5,000 rows), and none for a database of which it holds no change. Each with
+    /// the receipt ReceiptOf would give for it, which the stream has.
+    /// </summary>
+    [Fact]
+    public async Task The_newest_change_of_each_database_is_found()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using var sink = Sink();
+        await sink.StartAsync(CancellationToken.None);
+        foreach (var m in new[] { Change("a1", "a", "t1"), Change("b1", "b", "t1"), Change("a2", "a", "t2", "u"), Change("b2", "b", "t2", "d") }) await SendAsync(sink, m);
+        await SendAsync(sink, Beat("hb", "a"));
+        await SendAsync(sink, [Change("a-begin", "a", "t1", "l"), .. Enumerable.Range(0, 5000).Select(i => Change($"a-r{i}", "a", i % 2 == 0 ? "t1" : "t2", "r")), Change("a-end", "a", "t1", "l")]);
+        await SendAsync(sink, Beat("hb2", "a"));
+        await SendAsync(sink, Change("c-r", "c", "t1", "r"));
+        var held = await sink.NewestChangesAsync(new[] { "a", "b", "c", "d" }.ToDictionary(d => d, d => Ask(d)), CancellationToken.None);
+        var a = held["a"].Newest!;
+        Assert.Equal(("a:1:a2", "a2", "u"), (a.MessageId, Encoding.UTF8.GetString(a.Payload.Span), a.Headers.Single(h => h.Key == "lm-op").Value));
+        Assert.Equal("b:1:b2", held["b"].Newest!.MessageId);
+        Assert.True(held["c"] is { Newest: null, Later: null, Failure: null }, "of c the stream holds a row of a load only");
+        Assert.True(held["d"] is { Newest: null, Later: null, Failure: null }, "of d it holds nothing");
+        Assert.All(held.Values, h => Assert.True(h.Later is null && h.Failure is null));
+        Assert.Equal(sink.ReceiptOf("b"), held["b"].Newest!.Receipt); // b2 is the newest message acknowledged of b
+        var states = await sink.VerifyAsync(new Dictionary<string, string> { ["a"] = a.Receipt!, ["b"] = held["b"].Newest!.Receipt! }, CancellationToken.None);
+        Assert.Equal((ReceiptState.Present, ReceiptState.Present), (states["a"], states["b"]));
+    }
+
+    /// <summary>
+    /// A database whose stream has another identity after this one (the source made a new generation, and a state from before it came back): asked for the
+    /// identity that is older, the stream says that it holds a message of another identity after everything of this one (Later), with or without the
+    /// receipt of this one (which says it in one more request: without it the stream is read back to this identity's newest change, also past a load of
+    /// the other). Asked for the newer identity: its newest change, nothing later. Asked for one it holds nothing of: nothing. (Found by a review: only
+    /// the newest change of the database was asked for, and one of another identity said nothing.)
+    /// </summary>
+    [Fact]
+    public async Task A_message_of_another_identity_stored_after_this_one_is_told()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using var sink = Sink();
+        await sink.StartAsync(CancellationToken.None);
+        await SendAsync(sink, Change("c1", "a", "t1"));
+        await SendAsync(sink, Change("c2", "a", "t2", "u"));
+        var receipt = sink.ReceiptOf("a")!; // of c2, the newest message of identity 1
+        await SendAsync(sink, Change("c1", "a", "t1", identity: "2"));
+        await SendAsync(sink, Change("c2", "a", "t1", "d", identity: "2"));
+        var held = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["a"] = Ask("a") }, CancellationToken.None);
+        Assert.Equal(("a:1:c2", "a:2:c2"), (held["a"].Newest?.MessageId, held["a"].Later?.MessageId));
+        held = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["a"] = Ask("a", receipt: receipt) }, CancellationToken.None);
+        Assert.Equal(("a:1:c2", "a:2:c2"), (held["a"].Newest?.MessageId, held["a"].Later?.MessageId));
+        held = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["a"] = Ask("a", "2") }, CancellationToken.None);
+        Assert.Equal(("a:2:c2", null), (held["a"].Newest?.MessageId, held["a"].Later?.MessageId));
+        held = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["a"] = Ask("a", "3") }, CancellationToken.None);
+        Assert.True(held["a"] is { Newest: null, Later: null, Failure: null }, $"{held["a"]}");
+        // a load of the newer identity behind its changes: the older identity is still older than all of it, the newer one's newest change is before the load
+        await SendAsync(sink, [Change("begin", "a", "t1", "l", "2"), .. Enumerable.Range(0, 300).Select(i => Change($"r{i}", "a", "t1", "r", "2")), Change("end", "a", "t1", "l", "2")]);
+        held = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["a"] = Ask("a") }, CancellationToken.None);
+        Assert.Equal(("a:1:c2", "a:2:end"), (held["a"].Newest?.MessageId, held["a"].Later?.MessageId));
+        held = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["a"] = Ask("a", "2") }, CancellationToken.None);
+        Assert.Equal(("a:2:c2", null), (held["a"].Newest?.MessageId, held["a"].Later?.MessageId));
+    }
+
+    /// <summary>
+    /// Heartbeats as the encoder makes them since the heartbeat review: the key <c>&lt;db&gt;/_heartbeat</c>, an id of the stream's own identity (the
+    /// prefix its changes have), a subject of another number of parts, and, on a stream that allows roll-ups, <c>Nats-Rollup: sub</c>. The newest change is
+    /// found past them, and they are no message of another identity (Later). Asked with a filter that does take in the heartbeats' subject too (no
+    /// template renders one, but a heartbeat must not pass for anything there either): passed over like rows of loads. Written when heartbeats and the
+    /// reconciliation were merged (the reconciliation's own tests sent heartbeats as they were before that review).
+    /// </summary>
+    [Fact]
+    public async Task Heartbeats_as_the_encoder_makes_them_are_no_change_and_no_other_identity()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using var sink = Sink(allowRollup: true);
+        await sink.StartAsync(CancellationToken.None);
+        Assert.Null(sink.HeartbeatRetention); // it rolls them up
+        var encoder = new EventEncoder(new EncoderOptions { ServerName = "s" });
+        var query = encoder.QueryOf("a", "inc1", null, default);
+        SinkMessage Changed(string id, string op) => new()
+        {
+            Database = "a", Stream = query.Stream, Position = StreamPosition.FromBytes(Encoding.UTF8.GetBytes(id)), Destination = "cdc.s.a.dbo.t1", Key = "a",
+            MessageId = query.IdPrefix + id, Payload = Encoding.UTF8.GetBytes(id),
+            Headers = [new("lm-db", "a"), new("lm-table", "dbo.t1"), new("lm-op", op), new("lm-commit-lsn", "0000002A:00000010:0001")],
+        };
+        SinkMessage Beat(long sentAt) => encoder.EncodeHeartbeat("a", "inc1", new Lsn(0x2A, 0x10, 1), DateTimeOffset.UtcNow, new Lsn(0x2A, 0x10, 1), TimeSpan.FromSeconds(60), sentAt);
+        var beat = Beat(1);
+        Assert.Equal(("a/_heartbeat", "cdc.s.a._heartbeat"), (beat.Key, beat.Destination));
+        Assert.StartsWith(query.IdPrefix, beat.MessageId, StringComparison.Ordinal);
+        await SendAsync(sink, Changed("c1", "c"));
+        await SendAsync(sink, Changed("c2", "u"));
+        await SendAsync(sink, beat);
+        await SendAsync(sink, Beat(2));
+        var held = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["a"] = query }, CancellationToken.None);
+        Assert.True(held["a"] is { Newest.MessageId: var newest, Later: null, Failure: null } && newest == query.IdPrefix + "c2", $"{held["a"]}");
+        Assert.Equal(sink.ReceiptOf("a"), held["a"].Newest!.Receipt); // a heartbeat is no receipt
+        var wide = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["a"] = query with { Destinations = "cdc.s.a.>" } }, CancellationToken.None);
+        Assert.True(wide["a"] is { Newest.MessageId: var past, Later: null, Failure: null } && past == query.IdPrefix + "c2", $"{wide["a"]}");
+        // the stream kept one heartbeat (rolled up), and it is the newest message on the database's subjects
+        await using var nats = new NatsConnection(new NatsOpts { Url = Url });
+        var stream = await new NatsJSContext(nats).GetStreamAsync("T");
+        var last = await stream.GetAsync(new StreamMsgGetRequest { LastBySubj = "cdc.s.a.>" });
+        Assert.Equal("cdc.s.a._heartbeat", last.Message?.Subject);
+    }
+
+    /// <summary>A change as the encoder makes it, with the id and the commit position of a real one (the stream keeps the position in the id only).</summary>
+    private static SinkMessage Committed(string db, uint block, string identity = "1")
+    {
+        var commit = new Lsn(0x2F, block, 3);
+        return new()
+        {
+            Database = db, Stream = $"{db}#{identity}", Position = SqlServerPosition.Of(commit, 0), Destination = $"cdc.s.{EventEncoder.Token(db)}.dbo.t1", Key = db,
+            MessageId = $"{db}:{identity}:{commit}:0", Payload = Encoding.UTF8.GetBytes(commit.ToString()),
+            Headers = [new("lm-db", EventEncoder.HeaderValue(db)), new("lm-table", "dbo.t1"), new("lm-op", "c"), new("lm-commit-lsn", commit.ToString())],
+        };
+    }
+
+    /// <summary>
+    /// A change sent again (its acknowledgement was lost): inside the stream's duplicate window JetStream drops it; after the window it stores it again,
+    /// after newer ones (*measured*, nats-server 2.15.3, a window of 2 s). Changes A and B, a position saved before A (what a backup taken between A and B
+    /// holds), A sent again after the window and B inside it: the stream ends A, B, A. Read back from its last message the newest change is B, with the
+    /// receipt saved with the position as the bound, with the position alone (a receipt of another stream says nothing), and with neither; B's receipt is
+    /// the stream's. Before, the answer was the last change, A, and a whole-server restore to a backup between A and B was compared with A and went
+    /// unnoticed (design.md, "Not covered", which this test measured then). Inside the window the answer was B before, too.
+    /// <para>And why the receipt is the bound when the stream stands by it: a database whose position was saved at its change 0x1A0 (the receipt that
+    /// change's), 0x1B0 and 0x1C0 stored after it, then 0x1A0 sent again after the window (the stream went back below the position: a destination that lost
+    /// what came after them is sent again from its safe position) and stored after them. Read back to the receipt the newest change is 0x1C0; the position
+    /// alone ends the read at the 0x1A0 sent again, and so does a receipt whose sequence holds another message.</para>
+    /// </summary>
+    [Fact]
+    public async Task A_change_sent_again_after_the_duplicate_window_does_not_hide_a_newer_one()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using var sink = Sink(duplicateWindow: 2);
+        await sink.StartAsync(CancellationToken.None);
+        await SendAsync(sink, Committed("a", 0x100));
+        var saved = sink.ReceiptOf("a")!;
+        var at = SqlServerPosition.Of(new Lsn(0x2F, 0x100, 3), int.MaxValue); // as EventEncoder.QueryOf asks with that position
+        await SendAsync(sink, Committed("b", 0x180));
+        await SendAsync(sink, Committed("b", 0x1A0));
+        var savedB = sink.ReceiptOf("b")!;
+        async Task<StreamHolding> AskAsync(string db, string? receipt, StreamPosition? storedAt) =>
+            (await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { [db] = Ask(db, receipt: receipt) with { StoredAt = storedAt } }, CancellationToken.None))[db];
+        var (a, b) = (Committed("a", 0x200), Committed("a", 0x210));
+        await SendAsync(sink, a);
+        await Task.Delay(TimeSpan.FromSeconds(3));
+        await SendAsync(sink, b);
+        await SendAsync(sink, a); // after the window: stored again
+        await SendAsync(sink, b); // inside it: dropped
+        await SendAsync(sink, Committed("b", 0x1B0));
+        await SendAsync(sink, Committed("b", 0x1C0));
+        await SendAsync(sink, Committed("b", 0x1A0)); // after the window: stored again
+        await using var nats = new NatsConnection(new NatsOpts { Url = Url });
+        var stream = await new NatsJSContext(nats).GetStreamAsync("T");
+        Assert.Equal(9UL, stream.Info.State.LastSeq); // B sent again was dropped
+        async Task<string> LastAsync(string db) => (await stream.GetAsync(new StreamMsgGetRequest { LastBySubj = $"cdc.s.{db}.>" })).Message?.Hdrs is { } hdrs
+            ? Encoding.UTF8.GetString(Convert.FromBase64String(hdrs)) : "";
+        Assert.True((await LastAsync("a")).Contains($"Nats-Msg-Id: {a.MessageId}\r\n", StringComparison.Ordinal), "the premise: the stream's last message of a is A");
+        Assert.True((await LastAsync("b")).Contains($"Nats-Msg-Id: {Committed("b", 0x1A0).MessageId}\r\n", StringComparison.Ordinal), "the premise: b's last message is 0x1A0");
+        foreach (var (receipt, storedAt) in new (string? Receipt, StreamPosition? StoredAt)[] { (saved, at), ("js|T|1|1|other", at), (null, at), (null, null) })
+        {
+            var held = await AskAsync("a", receipt, storedAt);
+            Assert.True(held is { Newest.MessageId: var id, Later: null, Failure: null } && id == b.MessageId, $"{receipt} {storedAt}: {held}");
+            Assert.Equal(b.Position, held.Newest!.Position);
+            Assert.Equal(ReceiptState.Present, (await sink.VerifyAsync(new Dictionary<string, string> { ["a"] = held.Newest.Receipt! }, CancellationToken.None))["a"]);
+            Assert.EndsWith($"|{b.MessageId}", held.Newest.Receipt!, StringComparison.Ordinal);
+        }
+        var atB = SqlServerPosition.Of(new Lsn(0x2F, 0x1A0, 3), int.MaxValue);
+        Assert.Equal(Committed("b", 0x1C0).MessageId, (await AskAsync("b", savedB, atB)).Newest?.MessageId);
+        Assert.Equal(Committed("b", 0x1A0).MessageId, (await AskAsync("b", null, atB)).Newest?.MessageId); // what the position alone says
+        // a receipt whose sequence holds another message (a stream that went back and was written again) bounds nothing: the position does
+        var p = savedB.Split('|');
+        Assert.Equal(Committed("b", 0x1A0).MessageId, (await AskAsync("b", string.Join('|', p[0], p[1], p[2], p[3], "b:1:another"), atB)).Newest?.MessageId);
+    }
+
+    /// <summary>Two databases whose names come to the same subject (<c>x.y</c> and <c>x_y</c>): a message says whose it is (lm-db), so the newest one is
+    /// told for its own database; for the other the answer is ambiguous and left out (cannot tell). The walk back past a load of the first passes over the
+    /// other's change to its own (before the read back became the way of a start, it gave up there and could not tell).</summary>
+    [Fact]
+    public async Task Two_databases_that_share_a_subject_cannot_be_told_apart()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using var sink = Sink();
+        await sink.StartAsync(CancellationToken.None);
+        Assert.Equal(Destinations("x.y"), Destinations("x_y"));
+        await SendAsync(sink, Change("u1", "x_y", "t"));
+        await SendAsync(sink, Change("d1", "x.y", "t"));
+        var held = await sink.NewestChangesAsync(new[] { "x.y", "x_y" }.ToDictionary(d => d, d => Ask(d)), CancellationToken.None);
+        Assert.Equal("x.y:1:d1", held["x.y"].Newest!.MessageId);
+        Assert.False(held.ContainsKey("x_y"));
+        await SendAsync(sink, Change("u2", "x_y", "t"));
+        await SendAsync(sink, Change("d-r", "x.y", "t", "r"));
+        held = await sink.NewestChangesAsync(new[] { "x.y", "x_y" }.ToDictionary(d => d, d => Ask(d)), CancellationToken.None);
+        Assert.Equal("x.y:1:d1", held["x.y"].Newest!.MessageId);
+        Assert.False(held.ContainsKey("x_y"));
+    }
+
+    /// <summary>The same two databases, with changes whose ids say where they are: x.y's newest change is stored after the receipt its position was saved
+    /// with, and x_y's change between them. Read back to the receipt past x_y's, the answer is x.y's newest change; giving up at x_y's change (as the walk
+    /// back past a load did) would make a database told in one request before (its newest message its own change) one that is not compared.</summary>
+    [Fact]
+    public async Task A_change_of_another_database_on_the_same_subject_is_passed_over_on_the_way_back()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using var sink = Sink();
+        await sink.StartAsync(CancellationToken.None);
+        await SendAsync(sink, Committed("x.y", 0x100));
+        var saved = sink.ReceiptOf("x.y")!;
+        await SendAsync(sink, Committed("x_y", 0x150));
+        await SendAsync(sink, Committed("x.y", 0x200));
+        var query = Ask("x.y", receipt: saved) with { StoredAt = SqlServerPosition.Of(new Lsn(0x2F, 0x100, 3), int.MaxValue) };
+        var held = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["x.y"] = query }, CancellationToken.None);
+        Assert.True(held.TryGetValue("x.y", out var answer) && answer is { Failure: null, Later: null } && answer.Newest?.MessageId == Committed("x.y", 0x200).MessageId, $"{answer}");
+    }
+
+    /// <summary>
+    /// A fetch that delivers nothing before the end of the window it reads is no answer: the message at the window's end is there, it has not come yet (a
+    /// slow server, a stream leader just elected; the test makes fetches deliver nothing, <see cref="JetStreamSink.Slow"/>). The database's newest change
+    /// is in the first window, behind 100 rows of a load. Two fetches that deliver nothing: waited for again, longer, and the right answer comes. Every fetch
+    /// delivers nothing: no answer (Failure), never "none" or an older change. Found by a review (before, an empty fetch was taken for the end of the
+    /// window, and the walk went on to older windows: here it came back with "none").
+    /// </summary>
+    [Fact]
+    public async Task A_fetch_that_delivers_nothing_is_no_answer()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using var sink = Sink();
+        await sink.StartAsync(CancellationToken.None);
+        await SendAsync(sink, Change("c1", "a", "t1"));
+        await SendAsync(sink, [Change("begin", "a", "t1", "l"), .. Enumerable.Range(0, 100).Select(i => Change($"r{i}", "a", "t1", "r")), Change("end", "a", "t1", "l")]);
+        async Task<StreamHolding> AskAsync() => (await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["a"] = Ask("a") }, CancellationToken.None))["a"];
+        var empty = 0;
+        try
+        {
+            JetStreamSink.Slow = () => Interlocked.Increment(ref empty) <= 2;
+            var twice = await AskAsync();
+            Assert.True(twice.Failure is null && twice.Newest?.MessageId == "a:1:c1", $"after two fetches that delivered nothing: {twice}");
+            JetStreamSink.Slow = () => true;
+            var never = await AskAsync();
+            Assert.True(never.Failure is not null && never.Newest is null && never.Later is null, $"no fetch delivered anything: {never}");
+        }
+        finally { JetStreamSink.Slow = null; }
+        Assert.Equal("a:1:c1", (await AskAsync()).Newest?.MessageId);
+    }
+
+    /// <summary>
+    /// A load of more than <see cref="JetStreamSink.LookBackLimit"/> rows behind a quiet database's newest change: how long a start takes to find that it cannot
+    /// tell (measured here; the rows are published on keys of their own so that they go out in parallel). It is said, not taken for "none".
+    /// </summary>
+    [Fact]
+    public async Task What_a_look_back_past_a_large_load_costs()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        await using var sink = Sink(ackTimeout: 30);
+        await sink.StartAsync(CancellationToken.None);
+        await SendAsync(sink, Change("c1", "a", "t1"));
+        var rows = JetStreamSink.LookBackLimit + 1000;
+        foreach (var chunk in Enumerable.Range(0, rows).Chunk(5000))
+            await (await sink.SendAsync([.. chunk.Select(i => { var m = Change($"r{i}", "a", "t1", "r"); return new SinkMessage { Database = m.Database, Destination = m.Destination, Key = $"a/{i % 64}", MessageId = m.MessageId, Payload = m.Payload, Headers = m.Headers }; })], CancellationToken.None)).WaitAsync(TimeSpan.FromMinutes(5));
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var held = await sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["a"] = Ask("a") }, CancellationToken.None);
+        sw.Stop();
+        Console.WriteLine($"{rows} rows of a load behind the newest change: answered in {sw.Elapsed.TotalSeconds:0.0} s ({(held.ContainsKey("a") ? held["a"].ToString() : "it cannot tell")})");
+        Assert.False(held.ContainsKey("a"), "more than the limit behind the newest change: it cannot tell");
+    }
+
+    private sealed class GapList(List<CaptureGap> gaps) : IGapLog
+    {
+        public Task RecordAsync(CaptureGap gap, bool resync, CancellationToken ct) { lock (gaps) gaps.Add(gap); return Task.CompletedTask; }
+    }
+
+    /// <summary>The ids of the changes of dbo.t the stream holds (each message once), with the begin position of their transaction.</summary>
+    private async Task<List<(int Id, Lsn Begin, string Incarnation)>> ChangesAsync() => (await StoredAsync()).DistinctBy(m => m.Id).Select(m => System.Text.Json.JsonElement.Parse(m.Data))
+        .Where(m => m.GetProperty("op").GetString() is "c" or "u" or "d")
+        .Select(m => (m.GetProperty("after").GetProperty("id").GetInt32(), Lsn.Parse(m.GetProperty("source").GetProperty("begin_lsn").GetString()), m.GetProperty("source").GetProperty("incarnation").GetString()!)).ToList();
+
+    /// <summary>
+    /// The control: an engine that stops and starts again, cleanly and as after a crash (its position behind what the stream holds, so that the change
+    /// there is compared with the log), compares every time and never takes it for a server that went back: no gap, the same identity, each change once.
+    /// </summary>
+    [Fact]
+    public async Task An_ordinary_restart_is_never_taken_for_a_server_that_went_back()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        var db = await TestServer.CreateDatabaseAsync("CREATE TABLE dbo.t (id int NOT NULL PRIMARY KEY, v int NOT NULL);", "t");
+        var gaps = new List<CaptureGap>();
+        try
+        {
+            var store = new MemoryCheckpointStore();
+            async Task<(CaptureEngine Engine, JetStreamSink Sink)> RunAsync()
+            {
+                var sink = Sink();
+                var engine = new CaptureEngine(new CaptureOptions
+                {
+                    ConnectionString = TestServer.ConnectionString(), DatabaseFilter = n => n == db, Workers = 1, CheckpointInterval = TimeSpan.FromMilliseconds(50), ReleaseInterval = TimeSpan.FromSeconds(1),
+                    Settings = new CaptureSettings { StartPosition = StartPosition.Earliest }, SweepInterval = TimeSpan.FromSeconds(1), HoldCheckInterval = TimeSpan.FromHours(1), Gaps = new GapList(gaps),
+                }, new DmvPollSignal(TestServer.ConnectionString(), TimeSpan.FromMilliseconds(5)), new EventEncoder(new EncoderOptions { ServerName = "it" }), sink, store);
+                await engine.StartAsync(CancellationToken.None);
+                return (engine, sink);
+            }
+            async Task InsertAsync(int id)
+            {
+                await TestServer.ExecAsync($"INSERT dbo.t VALUES ({id}, {id});", db);
+                for (var i = 0; i < 400 && !(await ChangesAsync()).Any(c => c.Id == id); i++) await Task.Delay(20);
+            }
+            async Task SavedAsync(CaptureEngine engine)
+            {
+                for (var i = 0; i < 200 && (await store.LoadAsync(db, CancellationToken.None))?.LastCommitLsn < engine.Captures.Single().AcknowledgedCommit; i++) await Task.Delay(20);
+            }
+            var (engine, sink) = await RunAsync();
+            for (var id = 1; id <= 3; id++) await InsertAsync(id);
+            await SavedAsync(engine);
+            var incarnation = (await store.LoadAsync(db, CancellationToken.None))!.Incarnation;
+            await engine.DisposeAsync(); await sink.DisposeAsync(); // a clean stop saves the position: the stream's newest change is at it
+            (engine, sink) = await RunAsync();
+            await InsertAsync(4);
+            await SavedAsync(engine);
+            var behind = (await store.LoadAsync(db, CancellationToken.None))!;
+            await InsertAsync(5);
+            await InsertAsync(6);
+            await SavedAsync(engine);
+            await engine.DisposeAsync(); await sink.DisposeAsync();
+            store = new MemoryCheckpointStore(); // as after a crash: the position that was saved last is behind what the stream holds
+            await store.SaveAsync([behind], CancellationToken.None);
+            (engine, sink) = await RunAsync();
+            await InsertAsync(7);
+            await SavedAsync(engine);
+            var now = (await store.LoadAsync(db, CancellationToken.None))!;
+            await engine.DisposeAsync(); await sink.DisposeAsync();
+            Assert.Empty(gaps);
+            Assert.Equal(incarnation, now.Incarnation);
+            Assert.Equal([1, 2, 3, 4, 5, 6, 7], (await ChangesAsync()).Select(c => c.Id));
+        }
+        finally { await TestServer.DropDatabaseAsync(db); }
+    }
+
+    /// <summary>
+    /// The stream comes back from a copy of its directory made before the safe position (a backup older than the release interval, or its host restored
+    /// from older disks): it lost more than what was published since the safe position, and the log behind that was released. The receipt says that it lost
+    /// what it acknowledged; its newest change says how much: the engine goes back to that change's transaction, read again from its beginning, and every
+    /// change is in the stream again. With the log backed up after the releases (and long enough for whole VLFs to go), what the log no longer has is a
+    /// recorded gap (Unknown), and the rest is published again. (Before, it went back to the safe position only, and nothing said what was missing.)
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task What_a_stream_restored_from_before_the_safe_position_lost_is_published_again(bool logBackedUp)
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        var db = await TestServer.CreateDatabaseAsync(Backups.Ddl, "t");
+        var copy = _dir + "-copy";
+        var gaps = new List<CaptureGap>();
+        try
+        {
+            var store = new MemoryCheckpointStore();
+            async Task<(CaptureEngine Engine, JetStreamSink Sink)> RunAsync()
+            {
+                var sink = Sink();
+                var engine = new CaptureEngine(new CaptureOptions
+                {
+                    ConnectionString = TestServer.ConnectionString(), DatabaseFilter = n => n == db, Workers = 1, CheckpointInterval = TimeSpan.FromMilliseconds(50), ReleaseInterval = TimeSpan.FromSeconds(1),
+                    Settings = new CaptureSettings { StartPosition = StartPosition.Earliest }, SweepInterval = TimeSpan.FromSeconds(1), HoldCheckInterval = TimeSpan.FromHours(1), Gaps = new GapList(gaps),
+                }, new DmvPollSignal(TestServer.ConnectionString(), TimeSpan.FromMilliseconds(5)), new EventEncoder(new EncoderOptions { ServerName = "it" }), sink, store);
+                await engine.StartAsync(CancellationToken.None);
+                return (engine, sink);
+            }
+            async Task InsertAsync(int id)
+            {
+                await TestServer.ExecAsync($"INSERT dbo.t VALUES ({id}, {id});", db);
+                for (var i = 0; i < 400 && !(await ChangesAsync()).Any(c => c.Id == id); i++) await Task.Delay(20);
+            }
+            var (engine, sink) = await RunAsync();
+            await InsertAsync(1);
+            await InsertAsync(2);
+            StopServer(); CopyDirectory(_dir, copy); await StartServerAsync(); // the copy: changes 1 and 2
+            for (var id = 3; id <= 6; id++) { await InsertAsync(id); await Task.Delay(2200); } // several looks: the safe position moves on, the log behind it is released
+            var before = await ChangesAsync();
+            var position = (await store.LoadAsync(db, CancellationToken.None))!;
+            var released = engine.Captures.Single().ReleasedThrough;
+            Assert.True(position.Safe is { } s && released > before.Single(c => c.Id == 3).Begin && s.CommitLsn > released, $"safe {position.Safe?.CommitLsn}, released through {released}"); // the premise
+            await engine.DisposeAsync(); await sink.DisposeAsync();
+            if (logBackedUp)
+            {
+                for (var i = 0; i < 2; i++)
+                    await TestServer.ExecAsync("INSERT dbo.noise (pad) SELECT TOP (1500) 'x' FROM sys.all_objects a CROSS JOIN sys.all_objects b; TRUNCATE TABLE dbo.noise; CHECKPOINT; BACKUP LOG [" + db + "] TO DISK = 'NUL';", db);
+                Assert.True((await ThrowawayLab.LogAsync(db)).Min > before.Single(c => c.Id == 2).Begin, "the log was not truncated behind the changes the stream lost");
+            }
+            StopServer(); Directory.Delete(_dir, recursive: true); Directory.Move(copy, _dir); await StartServerAsync();
+            Assert.Equal([1, 2], (await ChangesAsync()).Select(c => c.Id));
+            (engine, sink) = await RunAsync();
+            await InsertAsync(7);
+            var after = await ChangesAsync();
+            var min = (await ThrowawayLab.LogAsync(db)).Min;
+            await engine.DisposeAsync(); await sink.DisposeAsync();
+            var missing = Enumerable.Range(1, 7).Except(after.Select(c => c.Id)).ToList();
+            if (!logBackedUp)
+            {
+                Assert.Empty(gaps);
+                Assert.Empty(missing);
+            }
+            else
+            {
+                Assert.True(gaps.Count == 1 && gaps[0].Continuity == LogContinuity.Unknown, string.Join(" | ", gaps));
+                // only what the log no longer had is missing, and it is inside the gap
+                Assert.All(missing, id => Assert.True(before.Single(c => c.Id == id).Begin < min, $"change {id} is missing, and its transaction is still in the log"));
+            }
+            Assert.Single(after.Select(c => c.Incarnation).Distinct()); // the same stream: the destination went back, not the server
+        }
+        finally
+        {
+            await TestServer.DropDatabaseAsync(db);
+            try { Directory.Delete(copy, recursive: true); } catch (DirectoryNotFoundException) { }
+        }
     }
 
     /// <summary>Outages at any moment, sending again as the pipeline does: what is stored, taking the last copy of each message, is what was

@@ -23,6 +23,10 @@ internal sealed class Oracle
         /// <summary>By key. More than one row on a key only inside a transaction (two rows of a heap exchanging keys).</summary>
         public readonly Dictionary<string, List<Dictionary<string, string>>> Rows = new(StringComparer.Ordinal);
         public readonly HashSet<string> Loads = new(StringComparer.Ordinal);
+        /// <summary>Keys whose row may not be there: in the transaction that moved it onto a key nothing was known about, a row with its values
+        /// left the key (two rows that exchange their keys, or one that moves there and on). Nobody can tell which; the next message of the key
+        /// can.</summary>
+        public readonly HashSet<string> Maybe = new(StringComparer.Ordinal);
         public bool Complete;
     }
 
@@ -35,6 +39,9 @@ internal sealed class Oracle
         public readonly HashSet<(Table, string)> Touched = [];
         /// <summary>Keys a row moved onto in this transaction that nothing was known about: a row may have been there, and leave next.</summary>
         public readonly HashSet<(Table, string)> OntoUnknown = [];
+        /// <summary>Of those, the keys a row came onto from another key (or onto a row that may not be there): if a row alike leaves the key
+        /// next, which of the two left nobody can tell (see <see cref="Table.Maybe"/>).</summary>
+        public readonly HashSet<(Table, string)> MovedOnto = [];
     }
 
     private readonly Dictionary<SimDb, Db> _dbs = [];
@@ -85,10 +92,11 @@ internal sealed class Oracle
         if (db.Incarnation != e.Incarnation)
         {
             // another database under the name: nothing known holds
-            foreach (var other in _tables.Where(x => x.Key.Db == e.Table.Db)) { other.Value.Rows.Clear(); other.Value.Loads.Clear(); other.Value.Complete = false; }
+            foreach (var other in _tables.Where(x => x.Key.Db == e.Table.Db)) { other.Value.Rows.Clear(); other.Value.Loads.Clear(); other.Value.Maybe.Clear(); other.Value.Complete = false; }
             (db.Incarnation, db.Position, db.Transaction) = (e.Incarnation, null, null);
             db.Touched.Clear();
             db.OntoUnknown.Clear();
+            db.MovedOnto.Clear();
         }
         if (e.Op == 'l')
         {
@@ -107,6 +115,7 @@ internal sealed class Oracle
             }
             else if (t.Complete) See($"a row of a load that a complete replica lacks: {e}", chain: false);
             t.Rows[key] = [row];
+            t.Maybe.Remove(key);
             return;
         }
         var position = (e.CommitLsn!, e.Seq);
@@ -115,29 +124,47 @@ internal sealed class Oracle
         (db.Transaction, db.Position) = (e.CommitLsn, position);
         if (e.Key is null) return;
         var names = e.Key.Select(k => k.Name).ToList();
+        var ka = Key(e.Key.Select(k => k.Json));
+        var kb = e.Before is null ? ka : Key(names.Select(n => e.Before.First(c => c.Name == n).Json));
+        var leaves = e.Op == 'd' || kb != ka; // the key of the before image has one row less
         if (e.Before is not null)
         {
             var before = Row(e.Before);
-            var kb = Key(names.Select(n => e.Before.First(c => c.Name == n).Json));
             if (t.Rows.TryGetValue(kb, out var rows) && rows.Count > 0)
             {
-                // the row this is the before image of; if none is, the stream said something else about this row before
-                var which = rows.FindIndex(r => !Contradict(r, before));
-                if (which < 0 && db.OntoUnknown.Remove((t, kb))) which = -2; // the row that was there unseen
-                else if (which < 0) { See($"a before image differs: {e}", chain: true); which = rows.Count - 1; }
-                if (which >= 0) rows.RemoveAt(which);
-                if (rows.Count == 0) t.Rows.Remove(kb);
+                if (leaves && db.MovedOnto.Contains((t, kb)) && !Contradict(rows[^1], before))
+                {
+                    // the row that came onto this key in this transaction leaves again, or one alike that was there unseen does: whether a row
+                    // stays here nobody can tell (two rows that exchange their keys in one statement, or one that moves there and on in two)
+                    rows.RemoveRange(0, rows.Count - 1);
+                    t.Maybe.Add(kb);
+                }
+                else
+                {
+                    // the row this is the before image of; if none is, the stream said something else about this row before
+                    var which = rows.FindIndex(r => !Contradict(r, before));
+                    if (which < 0 && db.OntoUnknown.Remove((t, kb))) { which = -2; db.MovedOnto.Remove((t, kb)); } // the row that was there unseen
+                    else if (which < 0) { See($"a before image differs: {e}", chain: true); which = rows.Count - 1; }
+                    if (which >= 0) rows.RemoveAt(which);
+                    if (rows.Count == 0) { t.Rows.Remove(kb); t.Maybe.Remove(kb); }
+                }
             }
             else if (t.Complete) See($"a change of a row that a complete replica lacks: {e}", chain: true);
-            else db.OntoUnknown.Remove((t, kb));
+            else { db.OntoUnknown.Remove((t, kb)); db.MovedOnto.Remove((t, kb)); }
         }
         if (e.After is not null)
         {
-            var ka = Key(e.Key.Select(k => k.Json));
             if (!t.Rows.TryGetValue(ka, out var rows))
             {
                 t.Rows.Add(ka, rows = []);
                 if (!t.Complete && e.Op == 'u') db.OntoUnknown.Add((t, ka));
+                if (!t.Complete && e.Op == 'u' && leaves) db.MovedOnto.Add((t, ka));
+            }
+            else if (t.Maybe.Contains(ka) && (e.Op == 'c' || leaves))
+            {
+                // the row there may not be: as on a key nothing was known about
+                db.OntoUnknown.Add((t, ka));
+                db.MovedOnto.Add((t, ka));
             }
             rows.Add(Row(e.After));
             db.Touched.Add((t, ka));
@@ -150,11 +177,13 @@ internal sealed class Oracle
         foreach (var (t, key) in db.Touched)
         {
             if (!t.Rows.TryGetValue(key, out var rows) || rows.Count < 2) continue;
-            See($"a row arrived on key {key} that had one", chain: true);
+            // a row that may not have been there and did not leave was not there
+            if (!t.Maybe.Remove(key)) See($"a row arrived on key {key} that had one", chain: true);
             rows.RemoveRange(0, rows.Count - 1);
         }
         db.Touched.Clear();
         db.OntoUnknown.Clear();
+        db.MovedOnto.Clear();
         db.Transaction = null;
     }
 
@@ -171,7 +200,7 @@ internal sealed class Oracle
             var truth = table.Rows.Values.ToDictionary(r => Key(table.KeyCols.Select(k => r[k])), r => r.ToDictionary(c => c.Key, c => Canonical(c.Value), StringComparer.Ordinal), StringComparer.Ordinal);
             foreach (var (key, rows) in t.Rows)
             {
-                if (!truth.TryGetValue(key, out var row)) See($"the replica has a row {key} that {table.Name} does not have", chain: false);
+                if (!truth.TryGetValue(key, out var row)) { if (!t.Maybe.Contains(key)) See($"the replica has a row {key} that {table.Name} does not have", chain: false); }
                 else if (Contradict(rows[0], row)) See($"the replica's row {key} is not that of {table.Name}", chain: false);
             }
             if (t.Complete && truth.Keys.FirstOrDefault(k => !t.Rows.ContainsKey(k)) is { } missing) See($"a complete replica lacks row {missing} of {table.Name}", chain: false);

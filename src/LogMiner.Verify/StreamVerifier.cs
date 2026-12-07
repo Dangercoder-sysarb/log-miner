@@ -25,7 +25,9 @@ public sealed class VerifierOptions
 /// <para><b>Load.</b> A historical load publishes the table's rows at their place in the stream, between a begin and an end marker. Every row
 /// of it must be the row the stream has built; at the end, what the state has and the load neither read nor saw changed is not in the table;
 /// and once a state is complete (a load has ended), a row the load reads and the state lacks was never inserted in the stream. So a load
-/// compares the whole table with the stream without anybody reading the table a second time.</para>
+/// compares the whole table with the stream without anybody reading the table a second time. One thing the stream cannot say: when, before a
+/// state is complete, two rows with the same values exchange their keys (or one moves there and on), whether a row stays on the key the first
+/// one came to. That row is kept as one that may not be there, until a load reads its key, a change names it, or a load ends without either.</para>
 /// <para>After a difference the state takes what the stream says now, so one loss is reported once. Columns only one side has (DDL) are not
 /// compared; a value that is unavailable on either side matches; a value whose JSON kind changed counts as retyped. Changes at or below the
 /// database's high-water mark of (commit_lsn, seq) are repeats and passed over; rows of a load never touch that mark. Not thread-safe: the
@@ -198,7 +200,15 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
             {
                 if (Differing(t, t.Rows.Shape(address), t.Rows.Cells(address), before, count: true) > 0)
                     Report(t, DifferenceKind.BeforeImage, kb, t.Rows.Shape(address), t.Rows.Cells(address), before, doc, in e, sequence, "the before image is not the row the stream had: a change to this row is missing");
-                if (op == (byte)'d' || moved) t.Rows.Remove(kb, hb);
+                // The row that moved onto a key nothing was known about leaves it again, or the row that was there unseen leaves, with the same
+                // values: two rows that exchange their keys in one statement and one row that moves there and on in two publish the same changes.
+                // Whether a row stays here cannot be told, and a load that runs meanwhile does not tell (it drops the rows the transaction
+                // touched): the row stays, as one that may not be there, until something about its key says
+                if (op == (byte)'d' || moved)
+                {
+                    if (displaced is { Known: false }) t.Rows.SetStamp(address, (t.Rows.Stamp(address) & ~TableState.Read) | TableState.Maybe);
+                    else t.Rows.Remove(kb, hb);
+                }
             }
             else if (displaced is not null)
             {
@@ -241,7 +251,9 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
     private void Displace(TableState t, ReadOnlySpan<byte> key, long address, ReadOnlySpan<byte> doc, in Envelope e, ulong sequence)
     {
         t.Displaced ??= new Dictionary<byte[], Displaced>(Bytes.Comparer);
-        var waiting = new Displaced(t.Rows.Shape(address), t.Rows.Cells(address).ToArray(), Position(doc, in e), sequence);
+        // a row that may not be there is as one on a key nothing was known about: if it does not leave, nothing was deleted
+        var waiting = (t.Rows.Stamp(address) & TableState.Maybe) != 0 ? new Displaced(-1, [], "", sequence)
+            : new Displaced(t.Rows.Shape(address), t.Rows.Cells(address).ToArray(), Position(doc, in e), sequence);
         var displaced = t.Displaced.GetAlternateLookup<ReadOnlySpan<byte>>();
         if (displaced.TryGetValue(key, out var first) && first.Known) Count(t, DifferenceKind.RowAlreadyThere, key, waiting.Position, waiting.Sequence); // twice in one transaction
         else displaced[key] = waiting;
@@ -331,8 +343,9 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
         for (var slot = 0; slot < t.Rows.Slots; slot++)
         {
             var address = t.Rows.AddressAt(slot);
-            if (address < 0 || (t.Rows.Stamp(address) & ~TableState.Read) >= load.Epoch) continue;
-            if (Counted(t, DifferenceKind.RowNotInLoad))
+            if (address < 0 || (t.Rows.Stamp(address) & ~(TableState.Read | TableState.Maybe)) >= load.Epoch) continue;
+            // a row that may not have been there was not: nothing was deleted without the stream saying so
+            if ((t.Rows.Stamp(address) & TableState.Maybe) == 0 && Counted(t, DifferenceKind.RowNotInLoad))
                 Publish(t, new Difference(t.Name, DifferenceKind.RowNotInLoad, Canon.KeyText(t.Rows.Key(address), t.KeyNames()), [], Position(doc, in e), sequence,
                     $"the stream has a row that load {Canon.Name(id.Of(doc))} neither read nor saw changed: the table does not have it, its delete is missing"));
             t.Rows.RemoveAt(slot);
@@ -756,6 +769,9 @@ internal sealed class TableState(DbState db, byte[] id, string schema, string ta
     public uint Epoch = 1;
     /// <summary>In a row's stamp: it was read by a load in its epoch (and not changed since), so reading it again is not another row.</summary>
     public const uint Read = 1u << 31;
+    /// <summary>In a row's stamp: the row may not be there (a row with its values left its key in the transaction that moved it there). If it
+    /// is there, it is this one. A load's row, a change of its key or the end of a load that neither read nor saw it changed tells.</summary>
+    public const uint Maybe = 1u << 30;
     /// <summary>A load has ended since the state was empty: a key that is not in the state is not in the table.</summary>
     public bool Complete;
     public Dictionary<byte[], Load>? Loads;

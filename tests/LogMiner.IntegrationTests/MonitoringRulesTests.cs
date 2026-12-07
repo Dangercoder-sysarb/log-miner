@@ -128,7 +128,7 @@ public sealed partial class MonitoringRulesTests
         var metrics = services.GetRequiredService<LogMinerMetrics>();
         var log = new LogHoldSample(DateTimeOffset.UtcNow, 2, LogHolds.Reasons.ToDictionary(r => r, _ => 1), 10, "a", 8, "b", 0.5, "b", 3600, "a", TimeSpan.FromMinutes(3));
         var status = new SourceStatus([new StreamStatus("a", StreamState.Running, EventsPublished: 3, LastPublishedAt: DateTimeOffset.UtcNow, PublishLag: TimeSpan.FromSeconds(1), PublishLagAt: DateTimeOffset.UtcNow)],
-            SqlServerSource.EngineMetrics(new SqlServerSource.EngineNumbers(1, 1, 1, true, false, 5, 6, 7, TimeSpan.FromSeconds(9), DateTimeOffset.UtcNow, TimeSpan.FromSeconds(2))), new HeartbeatStatus(TimeSpan.FromSeconds(60), 3, 1));
+            SqlServerSource.EngineMetrics(new SqlServerSource.EngineNumbers(1, 1, 1, true, false, 5, 6, 7, TimeSpan.FromSeconds(9), DateTimeOffset.UtcNow, TimeSpan.FromSeconds(2), NotCompared: 1)), new HeartbeatStatus(TimeSpan.FromSeconds(60), 3, 1));
         metrics.Serve(() => SqlServerSource.LogMetrics(log));
         metrics.Phase = WorkerPhase.Active;
         metrics.Observe(new Reporting(status), new Sink());

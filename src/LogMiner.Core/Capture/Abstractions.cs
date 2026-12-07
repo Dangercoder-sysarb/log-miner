@@ -61,6 +61,18 @@ public sealed class LogTruncatedException : Exception
     public Lsn Oldest { get; }
 }
 
+/// <summary>
+/// The log ends before a position that was read in it earlier: the database went back without a new incarnation (a whole-server restore; SQL Server's
+/// own refusal is error 50004 of the reader). Reading cannot go on, and nothing may be published before the destination was asked what it holds: the run
+/// ends, and the next one compares (<see cref="Reconciliation"/>).
+/// </summary>
+public sealed class LogWentBackException : Exception
+{
+    public LogWentBackException() { }
+    public LogWentBackException(string message) : base(message) { }
+    public LogWentBackException(string message, Exception inner) : base(message, inner) { }
+}
+
 public enum LogContinuity
 {
     /// <summary>The held-back transaction is still unreleased: whatever was truncated held no captured change after the position.</summary>
@@ -109,7 +121,9 @@ public enum StartPosition
     /// <summary>Without a checkpoint: resume from SQL Server's own replication state when the database has undistributed
     /// transactions (it was captured before - nothing is skipped), otherwise start at the end of the log. Resolved by the engine.</summary>
     Auto,
-    /// <summary>Without a checkpoint, publish every replicated transaction still in the active log.</summary>
+    /// <summary>Without a checkpoint, publish every replicated transaction SQL Server holds: from its oldest unreleased one (the engine asks it), else
+    /// from the end of the log. What the log has from before was released already and is not published. Like Latest, nothing is published before that
+    /// start point is durable. (A caller that gives <see cref="DatabaseCapture"/> no start point gets what the log still has, and no such promise.)</summary>
     Earliest,
     /// <summary>Without a checkpoint, skip what is already in the log; publish transactions committed after the first catch-up.</summary>
     Latest,

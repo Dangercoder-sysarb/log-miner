@@ -24,18 +24,31 @@ namespace LogMiner.SqlServer;
 /// <see cref="LogOperation.Other"/> with no flags or images and are ignored by the assembler.</item>
 /// </list>
 /// </summary>
-public sealed class EngineLogReader(SqlConnection connection)
+/// <param name="connection">Its connection.</param>
+/// <param name="serverStarted">When SQL Server started (ticks of <see cref="ServerStartedSql"/>) as the caller knows it (0: not checked). Every read says when
+/// it started now: a server that started again since may have come back from older disks, and nothing of it is read before every database was compared with
+/// the destination again (<see cref="LogWentBackException"/>). A connection that SQL Server dropped while it was idle may be opened again by the client without
+/// a word (idle connection resiliency), so a new connection is not what says it.</param>
+public sealed class EngineLogReader(SqlConnection connection, long serverStarted = 0)
 {
+    /// <summary>
+    /// When SQL Server started, as every read and <see cref="CaptureEngine"/> ask it (VIEW SERVER STATE, which polling needs anyway). Not tempdb's creation
+    /// time: SQL Server lets logins in and starts user databases before it creates tempdb anew, and until then that says what master says (*measured* on the
+    /// lab: at the first login, 1.4 s after the process started, it was the start before's for 2.5 s more, user databases started 0.6 s before tempdb; after
+    /// a restore it was the time the copy had, which is the one a run that began before the copy was taken knows).
+    /// </summary>
+    public const string ServerStartedSql = "(SELECT sqlserver_start_time FROM sys.dm_os_sys_info)";
+
     // The minimum is exact to the slot, a caught-up reader's position is the last record it was given of its block: what else is in that block is not
     // captured (@settled), so reading goes on at the minimum. Any other position is not behind everything in its block, and is refused there, too.
-    private const string Prologue = """
+    private const string Prologue = $"""
         DECLARE @min nvarchar(46), @end nvarchar(46), @why nvarchar(200);
         SELECT @min = log_min_lsn, @end = log_end_lsn FROM sys.dm_db_log_stats(@dbid);
         IF @min IS NULL OR @end IS NULL THROW 50001, 'database is not readable (offline or no log stats)', 1;
         IF (@settled = 1 AND LEFT(@start, 17) COLLATE Latin1_General_BIN2 < LEFT(@min, 17) COLLATE Latin1_General_BIN2) OR (@settled = 0 AND @start COLLATE Latin1_General_BIN2 < @min COLLATE Latin1_General_BIN2) BEGIN SET @why = N'log starts at ' + @min; THROW 50002, @why, 1; END
         IF @start COLLATE Latin1_General_BIN2 >= @end COLLATE Latin1_General_BIN2 BEGIN SET @why = N'the log ends at ' + @end + N', before ' + @start + N' which was read earlier: the database was put back to an earlier state'; THROW 50004, @why, 1; END
         IF @start IS NULL OR @start COLLATE Latin1_General_BIN2 < @min COLLATE Latin1_General_BIN2 SET @start = @min;
-        SELECT @start, CURRENT_TIMEZONE_ID();
+        SELECT @start, CURRENT_TIMEZONE_ID(), {ServerStartedSql};
         """;
 
     public const string ReplicatedQuery = Prologue + """
@@ -71,6 +84,9 @@ public sealed class EngineLogReader(SqlConnection connection)
 
     private static readonly string Batch = DatabaseIdentity.HeldText(", @start nvarchar(46), @max int, @settled bit", ", @start, @max, @settled");
 
+    /// <summary>The log ends before a position that was read in it: the database went back without a new incarnation (<see cref="LogWentBackException"/>).</summary>
+    public const int WentBackError = 50004;
+
     public SqlConnection Connection { get; } = connection;
 
     /// <summary>The read that has ended ended before log that is not on disk yet and has captured changes in it.</summary>
@@ -93,10 +109,14 @@ public sealed class EngineLogReader(SqlConnection connection)
         try { reader = await cmd.ExecuteReaderAsync(System.Data.CommandBehavior.SequentialAccess, ct); }
         catch (SqlException ex) when (DatabaseIdentity.IsChanged(ex)) { throw new DatabaseChangedException(database, ex); }
         catch (SqlException ex) when (ex.Number == 50002) { throw new LogTruncatedException(start ?? default, Lsn.Parse(ex.Message["log starts at ".Length..].Trim())); }
+        catch (SqlException ex) when (ex.Number == WentBackError) { throw new LogWentBackException($"{database}: {ex.Message}", ex); }
         await using var r = reader;
         if (!await r.ReadAsync(ct)) throw new InvalidOperationException($"{database}: the log read returned nothing");
         var first = Lsn.Parse(r.GetString(0));
         var zone = TimeZoneInfo.FindSystemTimeZoneById(r.GetString(1));
+        if (r.GetDateTime(2).Ticks is var started && serverStarted != 0 && started != serverStarted)
+            throw new LogWentBackException($"{database}: SQL Server started again since this run began (it started at {new DateTime(started):O}; when the run began, at " +
+                                           $"{new DateTime(serverStarted):O}): it may have come back from older disks");
         await r.NextResultAsync(ct);
         var exact = false;
         Unhardened = false;

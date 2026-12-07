@@ -238,7 +238,7 @@ public sealed class DatabaseRestoreTests(ITestOutputHelper output)
                 await Task.Delay(TimeSpan.FromSeconds(8));
                 reported = string.Join(" | ", rig.Noteworthy("NOT captured", "CDC is not enabled", "cannot be captured").Distinct().Take(5));
                 await TestServer.ExecAsync("EXEC sys.sp_cdc_enable_db; EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N't', @role_name = NULL; EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'tick', @role_name = NULL;", a);
-                await TestServer.ExecAsync("IF EXISTS (SELECT 1 FROM msdb.dbo.cdc_jobs WHERE database_id = DB_ID() AND job_type = N'capture') EXEC sys.sp_cdc_drop_job @job_type = N'capture'; IF EXISTS (SELECT 1 FROM msdb.dbo.cdc_jobs WHERE database_id = DB_ID() AND job_type = N'cleanup') EXEC sys.sp_cdc_drop_job @job_type = N'cleanup';", a);
+                await TestServer.ExecAsync(TestServer.DropCdcJob("capture") + " " + TestServer.DropCdcJob("cleanup"), a);
             }
             for (var i = 101; i <= 120; i++) await Scenario.InsertAsync(a, i);
             await Scenario.UpdateAsync(a, 10);

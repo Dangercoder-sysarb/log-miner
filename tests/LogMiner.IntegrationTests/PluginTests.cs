@@ -161,6 +161,8 @@ public sealed class PluginTests
             // three runs fail, the pauses after them 1, 2 and 4 s
             await UntilAsync(port, "/readyz", 503, "a run fails", "Retrying: synthetic run ", lines);
             await UntilAsync(port, "/metrics", 200, "the fourth run publishes", "logminer_events_published_total 10\n", lines);
+            // each counted (a run the SQL Server source ends on purpose, LogWentBackException, comes to this same catch through CheckAsync)
+            await UntilAsync(port, "/metrics", 200, "three failed runs counted", "logminer_runs_failed_total 3\n", lines);
             for (var run = 1; run <= 3; run++)
                 Assert.True(lines.Contain($"capture stopped (synthetic run {run} fails, as configured); starting over"), lines.ToString());
             Assert.Equal(4, sources.Runs);

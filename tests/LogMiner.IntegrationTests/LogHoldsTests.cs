@@ -63,8 +63,8 @@ public sealed class LogHoldsTests(ITestOutputHelper output)
             await TestServer.ExecAsync($"CREATE DATABASE [{db}]; ALTER DATABASE [{db}] SET RECOVERY FULL;");
             await TestServer.ExecAsync(Scenario.Ddl, db);
             await TestServer.RetryOnDeadlockAsync(() => TestServer.ExecAsync("EXEC sys.sp_cdc_enable_db; EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N't', @role_name = NULL;", db));
-            await TestServer.RetryOnDeadlockAsync(() => TestServer.ExecAsync("IF EXISTS (SELECT 1 FROM msdb.dbo.cdc_jobs WHERE database_id = DB_ID() AND job_type = N'capture') EXEC sys.sp_cdc_drop_job @job_type = N'capture';", db));
-            await TestServer.RetryOnDeadlockAsync(() => TestServer.ExecAsync("IF EXISTS (SELECT 1 FROM msdb.dbo.cdc_jobs WHERE database_id = DB_ID() AND job_type = N'cleanup') EXEC sys.sp_cdc_drop_job @job_type = N'cleanup';", db));
+            await TestServer.RetryOnDeadlockAsync(() => TestServer.ExecAsync(TestServer.DropCdcJob("capture"), db));
+            await TestServer.RetryOnDeadlockAsync(() => TestServer.ExecAsync(TestServer.DropCdcJob("cleanup"), db));
             var holds = new LogHolds(64, n => n == db || n == renamed);
             var before = holds.Sample(await QueryAsync(), DateTimeOffset.UtcNow);
             output.WriteLine($"without a backup: the oldest log backup {before.OldestBackupDb ?? "-"} ({before.OldestBackupSeconds} s)");

@@ -129,6 +129,8 @@ public sealed class CaptureWorker(IOptions<LogMinerSettings> settings, IConfigur
             _sink = new SpoolSink(_sink, new SpoolOptions
             {
                 Directory = s.Sink.Spool.Directory, AckOn = s.Sink.Spool.AckOn, MaxBytes = s.Sink.Spool.MaxBytes, SegmentBytes = s.Sink.Spool.SegmentBytes,
+                // what a run with AckOn=Spooled left is not stored behind the end of a destination that went back before the receipts were checked
+                HoldAtStart = TimeSpan.FromMinutes(5),
             });
         }
         else if (SpoolSink.HasUndelivered(s.Sink.Spool.Directory))

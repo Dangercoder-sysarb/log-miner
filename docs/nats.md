@@ -35,6 +35,21 @@ logminer creates the stream when it is missing (`ManageStream`, default `true`),
 | largest message | 8 MiB, but never more than the server's `max_payload` (1 MiB by default) |
 | roll-ups | not allowed, unless `AllowRollup` (see [heartbeats](#heartbeats)) |
 
+A stream you manage yourself (`ManageStream=false`) must keep messages the same way: retention `limits`, and no limit per subject. A stream that removes
+messages by itself (interest or work-queue retention: what its consumers acknowledged; `max_msgs_per_subject`: the older messages of a subject) is not
+supported. logminer says so at every start and in every health line, as an error (`the stream ... removes messages by itself (...), which logminer does
+not support: ...`), and in the sink's health; it reads how the stream keeps messages at every connect, audit and check of receipts, so an edit of the
+stream is noticed. It cannot keep its promises on such a stream:
+
+- What the stream removes of what logminer acknowledged cannot be told from what it lost. At a start, a database whose receipt's message is not there any
+  more goes on from its position and is not compared (`NOT COMPARED` in the log, `logminer_databases_not_compared`): a loss of the stream's, such as its
+  tail after a power failure, is not noticed for it. (On a stream kept by limits that is a loss: the database goes back and publishes again.) A database
+  whose receipt's message is still there is compared as on any stream.
+- Before the log is released, the audit looks at the newest message logminer acknowledged of each database, and only at that one. A limit per subject
+  keeps the newest of a subject, so the log is released as on any stream, and what the limit removed is gone without a line: the error above is the only
+  sign. With interest or work-queue retention the release is refused (`THE LOG OF n DATABASE(S) IS NOT RELEASED`) whenever that newest message was
+  consumed already, which with consumers that keep up is most passes; while no consumer has taken it yet, the log is released.
+
 A message's subject is rendered from `LogMiner:Routing:DestinationTemplate`, by default `cdc.{server}.{db}.{schema}.{table}`; `{op}` is
 available too. For example: `cdc.sql01.lm_doc_sample.dbo.orders`. `{server}` is `LogMiner:ServerName`, the same for every instance that captures
 one SQL Server.
@@ -197,7 +212,9 @@ that is dropped publishes nothing more.
 3. It saves its position, durably and fenced by its lease, in the state database on the instance.
 4. It releases the log only behind such a position. Before that, it checks that the stream still holds the newest message it acknowledged, under
    its id. If the stream lost acknowledged messages (a NATS host lost power before its `sync_interval`), logminer goes back to a safe position
-   and publishes them again by itself. Until it can, it releases nothing, and the log says `THE LOG OF ... DATABASE(S) IS NOT RELEASED`.
+   and publishes them again by itself; further back, to the newest change the stream still holds, when it lost more (restored from an older
+   backup), and what SQL Server no longer has is then a recorded gap. Until it can, it releases nothing, and the log says `THE LOG OF ... DATABASE(S)
+   IS NOT RELEASED`.
 
 So if logminer, NATS or the network fails at any point, the change is still in SQL Server's log and is published again.
 
@@ -217,6 +234,9 @@ Never: a message that was not acknowledged and is skipped, or a later message of
 Some changes cannot be published at all:
 - log released by someone else (a CDC capture job, `sp_repldone` by hand)
 - a database restored or re-created (a new `incarnation`)
+- the whole server put back to an earlier state without a restore (a VM restore, Instant Recovery, a snapshot of the disks put back): its databases
+  keep their incarnation, and what was published after the backup is not their history any more. Each such database goes on under a new
+  `incarnation` (the same database: a generation of its incarnation), from where its log begins
 - CDC disabled and enabled again on a table
 - rows moved by `ALTER TABLE ... SWITCH`
 - a renamed table
@@ -224,6 +244,17 @@ Some changes cannot be published at all:
 logminer records each in `logminer.dbo.gaps` before the stream goes on. With `OnGap: Resync` (the default) it requests a historical load of the
 affected tables in the same transaction. The stream then carries a complete load, from which a consumer can correct its copy, deletes
 included. The stream itself has no gap message: the load is the signal, and `logminer.dbo.gaps` says why.
+
+**A database that goes on as a new generation** (the whole server put back, or a position beyond the end of its log). What a consumer sees: the same
+subjects and `lm-db`, and from one message on a new `source.incarnation` (a new hash of 12 hex digits; the generation is in its input, not in the
+JSON), so new message ids too, its changes from where the database's log begins now (some it has applied before, under the old `incarnation`), a load
+of every captured table (`OnGap: Resync`), and its heartbeats under the new `source.incarnation` as well (their ids begin like its changes'). Nothing
+of it is dropped as a duplicate or passed over by position: positions are compared within one `incarnation` only. What an operator sees: a `Broken`
+gap in `logminer.dbo.gaps` whose reason begins with `the database was put back to an earlier state without a restore` and names the old and the new
+identity (`<incarnation>~<n>.<tag>`: the generation `n` and a random tag, also in `logminer.dbo.checkpoints.incarnation`), the log's critical line
+`IT WENT BACK TO AN EARLIER STATE`, `logminer_gaps_total` counting it, and the alert `LogMinerGapRecorded`
+([monitoring.md](monitoring.md#logminergaprecorded)). A run that outlived the restore ends first (`SQL Server started again since this run began`, or
+error 50004: `the log ends at ..., before ... which was read earlier`), which `logminer_runs_failed_total` counts.
 
 ## Historical loads in the stream
 
@@ -343,8 +374,18 @@ for each message, in stream order (one database's messages in order):
 
 This is what `logminer-verify` does (`src/LogMiner.Verify/StreamVerifier.cs`).
 
+A heartbeat's claim holds for the history it was read in. When the whole server is put back to an earlier state and nothing captured was published
+after the backup (only other tables were written, and heartbeats went out), the database keeps its incarnation (nothing it published is reused by the
+history that follows), and changes written after the restore come behind a heartbeat whose `source.lsn` is beyond their commit positions: a consumer
+that took the heartbeat as a mark that nothing below it can come any more would drop them. Keep the position from changes only, as above (found by a
+review, *measured*: 30 changes after such a restore behind a heartbeat that said the log was read through a later position; the consumer above lost
+none of them).
+
 - **One position per incarnation.** A restored database starts a new incarnation; positions of the old one mean nothing for it, and a load
-  follows by default.
+  follows by default. So does a database after a whole-server restore: what it publishes afterwards would take positions (and message ids) that
+  were published for other changes, so it goes on under a new incarnation, and what was published under the old one after the backup is another
+  history, which the load that follows settles. Expect changes under the new incarnation that you have applied before (from where its log begins):
+  applied again in commit order, they end where they were.
 - **Transactions as a whole:** to apply them atomically, buffer a database's events until `txn_size` of them with the same `commit_lsn` have
   arrived (consecutive in the stream). This works only when the consumer sees every table of the database.
 - **With `PartitionKey` `Table` or `RowKey`:** keep the position per table, or per row, instead.

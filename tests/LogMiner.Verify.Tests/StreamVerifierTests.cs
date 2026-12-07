@@ -358,6 +358,78 @@ public class StreamVerifierTests
         Assert.Equal((1L, 0L, 1L), (T().Differences, T().Undecided, T().ByKind[DifferenceKind.RowAlreadyThere]));
     }
 
+    /// <summary>
+    /// The table's first load runs while row 1 moves onto key 2 and a row with the same values leaves key 2 in the same transaction. That is two
+    /// rows of a heap that exchange their keys in one statement, or one row that moves there and on (or back) in two: the same changes, and the
+    /// load drops its rows of both keys (the transaction changed them). Whether a row stays on key 2 nobody can tell, so the load's end must not
+    /// decide it: the next load does. Found by <see cref="StreamVerifierProperties.A_correct_stream_never_differs"/> (ReproduceFailure
+    /// "AXicvVFBCgAgCFMPHXxJvwp6SU9vkARdhML0sDGFDVknjDKgLTIlh4ohz5NvXdRRlEWWV5NjP75SHluJSde9FMCwI4BpAg6yBc0="): the row was taken for gone,
+    /// the load's end made the state complete, and the next load's row 2 was reported as an insert that is missing.
+    /// </summary>
+    [Theory]
+    [InlineData("1", true)]  // UPDATE t SET id = 3 - id
+    [InlineData("1", false)] // one row: 1 -> 2, then 2 -> 1
+    [InlineData("3", true)]  // shifted along: 1 -> 2 while 2 -> 3
+    [InlineData("3", false)] // one row: 1 -> 2, then 2 -> 3
+    [InlineData(null, true)] // MERGE: 1 -> 2 while the row on 2 is deleted
+    [InlineData(null, false)] // one row: 1 -> 2, then deleted
+    public void Whether_a_row_stays_where_alike_rows_exchanged_keys_during_a_first_load_is_told_by_the_next_load(string? then, bool twoRows)
+    {
+        Marker("begin");
+        Change("u", "{\"id\":2}", "{\"id\":1,\"v\":\"x\"}", "{\"id\":2,\"v\":\"x\"}", block: ++_block, seq: 0);
+        if (then is null) Change("d", "{\"id\":2}", "{\"id\":2,\"v\":\"x\"}", null, block: _block, seq: 1);
+        else Change("u", $"{{\"id\":{then}}}", "{\"id\":2,\"v\":\"x\"}", $"{{\"id\":{then},\"v\":\"x\"}}", block: _block, seq: 1);
+        Marker("end", rows: 0);
+        string[] table = [.. then is null ? [] : new[] { then }, .. twoRows ? new[] { "2" } : []];
+        foreach (var load in new[] { "L2", "L3" })
+        {
+            Marker("begin", load);
+            foreach (var key in table) Row($"{{\"id\":{key}}}", $"{{\"id\":{key},\"v\":\"x\"}}", load);
+            Marker("end", load, rows: table.Length);
+            Assert.True(T().Differences == 0 && T().RowsInState == table.Length, $"{load}: {_v.Report().ToText()}");
+        }
+        Assert.Equal((Verdict.Verified, 2L), (T().Verdict, T().LoadsCompared));
+    }
+
+    /// <summary>What a load and the changes after it can still tell about a row that may have stayed (<see cref="Whether_a_row_stays_where_alike_rows_exchanged_keys_during_a_first_load_is_told_by_the_next_load"/>),
+    /// and every other key of the table is known.</summary>
+    [Theory]
+    [InlineData("load")]
+    [InlineData("update")]
+    [InlineData("insert")]
+    public void A_row_that_may_have_stayed_is_compared_and_the_rest_of_the_table_is_complete(string next)
+    {
+        Marker("begin");
+        Change("u", "{\"id\":2}", "{\"id\":1,\"v\":\"x\"}", "{\"id\":2,\"v\":\"x\"}", block: ++_block, seq: 0);
+        Change("u", "{\"id\":1}", "{\"id\":2,\"v\":\"x\"}", "{\"id\":1,\"v\":\"x\"}", block: _block, seq: 1);
+        Marker("end", rows: 0);
+        switch (next)
+        {
+            case "load":
+                // if row 2 is there, it is the row that moved: an update to "y" is missing; if not, its insert is. Row 9's insert is missing
+                Marker("begin", "L2");
+                Row("{\"id\":1}", "{\"id\":1,\"v\":\"x\"}", "L2");
+                Row("{\"id\":2}", "{\"id\":2,\"v\":\"y\"}", "L2");
+                Row("{\"id\":9}", "{\"id\":9,\"v\":\"x\"}", "L2");
+                Marker("end", "L2", rows: 3);
+                Assert.Equal((2L, 1L, 1L), (T().Differences, T().ByKind[DifferenceKind.LoadRowDiffers], T().ByKind[DifferenceKind.LoadRowNotInStream]));
+                break;
+            case "update":
+                // whichever row is on key 2, the stream did not leave it with "y"; and row 9 the stream never had
+                Change("u", "{\"id\":2}", "{\"id\":2,\"v\":\"y\"}", "{\"id\":2,\"v\":\"z\"}");
+                Change("u", "{\"id\":9}", "{\"id\":9,\"v\":\"y\"}", "{\"id\":9,\"v\":\"z\"}");
+                Assert.Equal((2L, 1L, 1L), (T().Differences, T().ByKind[DifferenceKind.BeforeImage], T().ByKind[DifferenceKind.RowNotThere]));
+                break;
+            default:
+                // a row inserted on key 2 is no missing delete: there may have been none. On key 1 there is one
+                Change("c", "{\"id\":2}", null, "{\"id\":2,\"v\":\"new\"}");
+                Change("c", "{\"id\":1}", null, "{\"id\":1,\"v\":\"new\"}");
+                Change("c", "{\"id\":7}", null, "{\"id\":7,\"v\":\"new\"}");
+                Assert.Equal((1L, 1L, 3L), (T().Differences, T().ByKind[DifferenceKind.RowAlreadyThere], T().RowsInState));
+                break;
+        }
+    }
+
     [Fact]
     public void A_key_too_long_to_keep_still_tells_its_rows_apart()
     {

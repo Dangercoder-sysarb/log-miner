@@ -107,7 +107,7 @@ starts over.
 | `logminer_standby` | | | 1 while this instance waits for the lease | 1 on the instance that does not hold the lease |
 | `logminer_runs_failed_total` | counter | `{run}` | runs that ended with an error and were started again | every "capture stopped (...); starting over" in the log |
 | `logminer_events_published_total` | counter | `{event}` | events acknowledged by the destination since the process started | with every acknowledged batch; heartbeats are not events |
-| `logminer_gaps_total` | counter | `{gap}` | gaps recorded since the process started (see `logminer.dbo.gaps`) | every recorded gap, also those the engine records itself (a restored database, a destination that lost what it acknowledged) |
+| `logminer_gaps_total` | counter | `{gap}` | gaps recorded since the process started (see `logminer.dbo.gaps`) | every recorded gap, also those the engine records itself (a restored database, a server that went back, a destination that lost what it acknowledged and cannot have all of it published again: it cannot tell how much, holds nothing of the stream, more than one key per database, or it is another destination). A destination that lost what it acknowledged and gets all of it published again (back to the safe position, or to its newest change while the log still reaches it) is no gap: a critical log line, and the catch-up's [publish lag](#logminerpublishlag) |
 | `logminer_publish_lag_max_seconds` | | `s` | the largest publish lag of the databases' newest batches acknowledged in the last 5 minutes (*active*) | below |
 | `logminer_publish_lag_seconds` | histogram | `s` | publish lag of every acknowledged batch of changes | from the first batch after somebody collects it; buckets 5 ms to 30 min |
 
@@ -117,7 +117,9 @@ starts over.
 |---|---|---|---|---|
 | `logminer_databases` | | `{database}` | captured databases | a database created, dropped, restored, included |
 | `logminer_databases_faulted` | | `{database}` | captured databases whose stream has failed and is tried again | a stream that cannot go on (the health line says why); back when its retry works |
-| `logminer_databases_not_opened` | | `{database}` | included databases that cannot be opened and are not captured | single user, restoring, offline |
+| `logminer_databases_not_opened` | | `{database}` | included databases that cannot be opened or taken over and are not captured | single user, restoring, offline; or at its take-over its log or the destination cannot be asked now whether it went back, or how much the destination lost ([runbook](#logminerdatabasesnotopened)) |
+| `logminer_databases_not_compared` | | `{database}` | captured databases the destination said nothing comparable of at their take-over: a whole-server restore is noticed for them from the log alone (or, on a destination that removes messages by itself, a loss of the destination's is not noticed) | at each take-over (every start, every database that comes back); `NOT COMPARED` in the log, the first five by name, and in the health line (below) |
+| `logminer_databases_in_availability_group` | | `{database}` | databases logminer captures, should capture (not opened, or not online yet, with CDC enabled) or keeps its state in that are in an availability group at the last check, which logminer does not support yet | checked after the take-over and every five minutes while a run lasts; `<database> is IN AN AVAILABILITY GROUP` in the log, once per database and process. Not there until a check of the run has answered, nor after one that did not (`could not check for availability groups: ...` in the log, once until a check answers; tried again after a minute). No rule ([design.md](design.md#availability-groups-and-failover-cluster-instances)) |
 | `logminer_databases_with_untracked_tables` | | `{database}` | captured databases with tables that are not CDC-enabled | a table without CDC (its changes are not captured) |
 | `logminer_open_transactions` | | `{transaction}` | transactions read and not yet committed | |
 | `logminer_last_published_timestamp_seconds` | | `s` | when the newest event was acknowledged (0: nothing yet; it printed 0001-01-01, -62135596800, before) | with every batch; the newest the process saw |
@@ -182,15 +184,20 @@ once a log backup (in SIMPLE: a checkpoint) has cut the log at it. So more than 
 means the miner is behind, down or blocked, or the bookmark cannot be released yet. Not always the miner: SQL Server names one wait reason only, and while
 log backups fail it may still say REPLICATION for a while (design.md, section 3, *Failing log backups*).
 
-Two states keep log until the database's next captured change, by design, and do not end by themselves:
-* a database whose CDC tables have had no captured change since logminer took it on: the miner has acknowledged nothing there, so the hold check has
-  nothing it may release (the review measured 14 MB held for about 100 hold checks in SIMPLE recovery, `MaxHeldLogMb` 1, while other tables were
-  written);
-* a database that went quiet after a catch-up saved in one checkpoint (after a takeover or a restart): the miner makes the previous saved position
-  releasable, never the newest transaction, so what lies between them waits (the review measured 3,600 transactions, about 30 MB, held for minutes).
+One state keeps log until the database's next captured change, by design, and does not end by itself: a database whose CDC tables have had no
+captured change since logminer took it on. The miner has acknowledged nothing there, so the hold check has nothing it may release (the review measured
+14 MB held for about 100 hold checks in SIMPLE recovery, `MaxHeldLogMb` 1, while other tables were written). The next captured change moves it on:
+`Heartbeat:ActionQuery`, a statement that changes a CDC-enabled table in every database once per interval, makes one.
 
-The next captured change moves both on: `Heartbeat:ActionQuery`, a statement that changes a CDC-enabled table in every database once per interval, makes
-one.
+A database that went quiet after a catch-up saved in one checkpoint (after a takeover or a restart) was the second such state (the review measured 3,600
+transactions, about 30 MB, held for minutes): the miner made the previous saved position releasable and nothing more. It now makes the transaction
+acknowledged before the newest releasable too, so after a catch-up only the newest (the bookmark) stays, which the hold check releases, as before, once
+it holds more than `MaxHeldLogMb` (*measured* on the lab: 9.2 MB held before, still 6.6 MB 90 s after the catch-up; now 0.4 MB 12 s after it, below the
+limit, so the bookmark's release did not come into it). Only by the process that caught up: what it made releasable is kept in memory, and the release
+takes two looks and a save after the catch-up's checkpoint (about 12 s there; longer while release is withheld or fails). A process that ends in that
+time (a rollout that replaces the pod which just took over, a crash loop) leaves that log held until the next captured change, as before, and the hold
+check's release of the bookmark frees it only where the log begins in the bookmark's VLF (read from the code, not tested). The remedy is the same
+captured change.
 
 **Held over the limit** (`logminer_log_held_over_limit_max_seconds`) is an age by sampling: from the first sample that saw a database over the limit, as
 long as no three samples in a row miss it (SQL Server names one wait reason, and that of a held log can change for a sample: one or two that miss are no
@@ -199,14 +206,15 @@ break). It is up to one interval late. It is kept for the process, not the run, 
 `logminer_log_held_over_limit_databases`, which a new process reports from its first sample.
 
 **Release lag** (`logminer_release_lag_max_seconds`): per database, how long a saved position the miner made releasable has waited for `sp_repldone`.
-When a newer position is saved, the miner makes the previous one releasable (the newest transaction stays as the bookmark); one look makes it safe, the
+When a newer position is saved, the miner makes the previous one releasable, or the transaction acknowledged before the newest when that is later (the
+newest transaction stays as the bookmark); one look makes it safe, the
 next releases it (design.md, section 3). Normally that is up to two release intervals (`ReleaseIntervalMs`, 10 s). It grows while releasing is withheld
 (`logminer_release_blocked`), while `sp_repldone` fails, or while the release loop is stuck. Databases published for replication and `ReleaseLog=false`
 are left out (the miner never releases them). It is measured from when a position became releasable (the coordinator's clock, which only goes forward);
-at most 64 positions are remembered one by one, and the lag never comes out shorter than it is. It does **not** count acknowledged log behind the newest
-saved position that the miner has not made releasable yet (the second state above): that is the bookmark's design, not a release that is withheld or
-failing, and counting it would keep [LogMinerReleaseLag](#logminerreleaselag) firing for every database that goes quiet after a catch-up
-(`ReleaseLagTests` pins this). Its size shows in `logminer_log_replication_held_max_bytes`, and over `MaxHeldLogMb` in the age held over the limit.
+at most 64 positions are remembered one by one, and the lag never comes out shorter than it is. It does **not** count log the miner has not made
+releasable: the bookmark's (the newest saved transaction, which only the hold check releases), and the state above. That is the design, not a release
+that is withheld or failing, and counting it would keep [LogMinerReleaseLag](#logminerreleaselag) firing for every quiet database (`ReleaseLagTests`
+pins this). Its size shows in `logminer_log_replication_held_max_bytes`, and over `MaxHeldLogMb` in the age held over the limit.
 
 **The fullest log** is of the files' size now: a log that may still grow is full only when it cannot (max size, disk). Growth settings are not read:
 logminer asks nothing about the databases' logs but the statement above, which is known not to be in the way of a restore.
@@ -248,7 +256,7 @@ and text). `MonitoringRulesTests` also checks that every metric a rule names is 
 | [LogMinerReleaseBlocked](#logminerreleaseblocked) | critical | 5m | the log of some databases is not released: the destination does not have what it acknowledged |
 | [LogMinerReleaseLag](#logminerreleaselag) | warning | 10m | a position the miner made releasable has waited more than 10 minutes |
 | [LogMinerDatabasesFaulted](#logminerdatabasesfaulted) | warning | 10m | a database's stream has failed |
-| [LogMinerDatabasesNotOpened](#logminerdatabasesnotopened) | warning | 30m | an included database cannot be opened |
+| [LogMinerDatabasesNotOpened](#logminerdatabasesnotopened) | warning | 30m | an included database cannot be opened or taken over |
 | [LogMinerSinkUnhealthy](#logminersinkunhealthy) | critical | 2m | the destination is not connected |
 | [LogMinerPublishLag](#logminerpublishlag) | warning | 10m | changes reach the destination more than 60 s after their commit |
 | [LogMinerStreamStalled](#logminerstreamstalled) | warning | 5m | a database's read and publish has not come back for 5 minutes |
@@ -285,6 +293,18 @@ How they are built:
   nothing. `LogMinerGapRecorded` is `increase(logminer_gaps_total[1h]) > 0 or (logminer_gaps_total > 0 unless present_over_time(logminer_gaps_total[1h]
   offset 1h))`: a series with samples in the hour before the last is not new, also after a hole in the samples (a Prometheus restart; with an instant an
   hour ago a hole of 5 minutes was enough to page for an old gap). Tested.
+* **No alert on `logminer_databases_not_compared`.** At every take-over the miner compares each database's position with what the destination holds of
+  its stream (design.md, section 3, *Backups and restores*). A database it could not compare (the destination cannot tell: a sink without the member, a
+  template whose subjects several databases share, a look back past more than 100,000 messages; or it holds no change of the stream any more although it
+  acknowledged some, as a stream with a `MaxAge` does of every database quiet for longer) is still compared with its log: a position beyond the end of
+  the log, or not of the log, is noticed; a position that went back with the server is not. That is a state of the setup, not an event: with a `MaxAge`
+  it is above 0 for good, and an operator can do nothing about it at 3 a.m. So no rule; the gauge is for a dashboard, and the health line says
+  `<n> database(s) were not compared with the destination at their take-over, e.g. <database>`. It also counts a database whose receipt's message a
+  JetStream stream that removes messages by itself (not supported: an error at every start and in every health line) no longer holds: whether the stream
+  lost what it acknowledged cannot be told for it ([nats.md](nats.md#stream-and-subjects)). A whole-server restore that is noticed fires
+  `LogMinerGapRecorded`. A database the destination holds nothing of is counted only when its position keeps a receipt (it says that something was
+  acknowledged): with `AckOn=Spooled` positions get none of their own (at most they keep one an earlier `Delivered` run saved), so there the gauge does not show the databases a `MaxAge` emptied, and a restore to a backup
+  older than their last changes is not noticed for them either (found by a review).
 * **Thresholds to set for your instance**: the log's size (4 GiB), how long it may be held (1 h: a few log backup intervals), the age of the last log
   backup (6 h, and less than the interval of full backups, which set that time too), the publish lag (60 s), the heartbeat rules' windows (longer than
   `Heartbeat:IntervalSeconds`: a database tries one heartbeat per interval, and a window without one cannot see it fail).
@@ -330,13 +350,27 @@ host), drop this alert.
 Runs end with an error again and again. Each starts over from the saved position (repetitions, nothing lost), but it captures little meanwhile.
 * The log's `capture stopped (...)` lines: the lease lost (the state database, the network to SQL Server), the sink failed (NATS), a part of the engine
   stopped.
+* `SQL Server started again since this run began (...): it may have come back from older disks`, or `the log ends at ..., before ... which was read
+  earlier: the database was put back to an earlier state` (error 50004 of the reader): the run ends **on purpose**, so that the next one compares every
+  database with the destination before anything is read or sent (a whole-server restore takes SQL Server back without a RESTORE, design.md section 3).
+  After an ordinary restart of SQL Server that is one run, and the runs that fail to start while it is down or recovering come on top, each counted in
+  `logminer_runs_failed_total` (*measured* with the service by a review's probe: a kill and an immediate start, 3 runs: the lease lost, then two that
+  could not connect during recovery; a clean shutdown with about 20 s down, 5; later restarts in the same half hour 1 each, the retry delay having grown
+  to 8-30 s). So one restart with some downtime fires this alert (more than 3 in 30 minutes), and it clears by itself; no change was lost or detected
+  in any of them. The next run notices nothing (*tested*, `WholeServerRestoreTests`); after a restore it records a gap for each database that went back
+  ([LogMinerGapRecorded](#logminergaprecorded)). Again and again: SQL Server restarting again and again, which its own log shows.
 
 ### LogMinerGapRecorded
 
 A gap was recorded: changes of a database (or a table) may be missing between two positions, and consumers may not have them. The stream went on.
 * `SELECT * FROM logminer.dbo.gaps WHERE acknowledged = 0;`: `continuity` and `reason` say what happened: the database was restored or re-created,
   somebody else released the log (a CDC capture job, a Log Reader Agent, `sp_repldone` by hand), CDC was disabled and enabled again on a table, rows were
-  moved by `ALTER TABLE ... SWITCH`, the destination lost what it acknowledged.
+  moved by `ALTER TABLE ... SWITCH`, the destination lost what it acknowledged, **the database was put back to an earlier state without a restore**.
+* That last one (`continuity` `Broken`, the reason names the old and the new identity, `<incarnation>~<n>.<tag>`): a whole-server restore (a VM restore,
+  Instant Recovery, a snapshot of the disks put back), or a position kept elsewhere that is beyond the end of the database's log. The database goes on as
+  a new generation of its stream, from where its log begins: consumers see a new `source.incarnation` on the same subjects, its heartbeats under it too,
+  and a load ([nats.md](nats.md#when-changes-may-be-missing)). Every database that went back has a gap of its own; they all come at the next start. If
+  nobody restored the server, find out who put its disks back.
 * With `OnGap=Resync` (the default, `resync = 1`) a historical load was requested: `SELECT * FROM logminer.dbo.snapshot_requests` until `done`.
   Consumers converge with it (docs/nats.md, *Historical loads*). With `Continue`, request one yourself (README, *Historical loads*).
 * Find who released the log, if that was the reason ([LogMinerForeignRelease](#logminerforeignrelease)), and stop it.
@@ -344,8 +378,11 @@ A gap was recorded: changes of a database (or a table) may be missing between tw
 * The alert also fires for a counter with no sample in the hour before the last (`unless present_over_time(...[1h] offset 1h)`): a new process, or a
   target Prometheus could not scrape for over an hour (or lost the data of). Then the gap it reports may be old: the table above says when (`detected_at`).
 * Not seen by the alert: a process restarted in place under the same `instance` label (a container restarted in its pod, a Windows service) that records
-  a gap before its first scrape, when its count before the restart was as high (1, then 1 again: no increase, no reset). The gap is in the table and the
-  log (critical) all the same; a SQL Server monitoring can watch `SELECT COUNT(*) FROM logminer.dbo.gaps WHERE acknowledged = 0`.
+  a gap before its first scrape, when its count before the restart was as high (1, then 1 again: no increase, no reset). Nor a gap recorded by a process
+  that ends before it is scraped again (killed, evicted, redeployed) while the other instance takes over: the stream is on its new generation, so the
+  survivor records nothing, and no counter has the gap (*measured* by a review's probe: a whole-server restore noticed, the instance killed at once and
+  1.5 s later; the survivor's `logminer_gaps_total` was 2 and 0, its own gaps of tables, and the table held the `Broken` gap). The gap is in the table and
+  the log (critical) all the same; a SQL Server monitoring can watch `SELECT COUNT(*) FROM logminer.dbo.gaps WHERE acknowledged = 0`.
 
 ### LogMinerForeignRelease
 
@@ -374,8 +411,8 @@ the database (`the longest wait for a release: ...`).
 * [LogMinerReleaseBlocked](#logminerreleaseblocked) (above): the release of the databases the audit found a problem with is withheld.
 * `sp_repldone failed for <database> (is a CDC capture job or Log Reader Agent running?)` in the log: a release that fails is tried again an interval later.
 * The log grows meanwhile; nothing is lost.
-* Log behind the newest saved position of a database that went quiet after a catch-up is not counted here: it waits for the next captured change by
-  design ([Release lag](#the-log-of-the-sql-server-instance-every-phase)).
+* The bookmark's log (the newest saved transaction of a quiet database) is not counted here: only the hold check releases it, by design
+  ([Release lag](#the-log-of-the-sql-server-instance-every-phase)).
 
 ### LogMinerDatabasesFaulted
 
@@ -387,9 +424,17 @@ A database's stream has failed for 10 minutes and is tried again; the others go 
 
 ### LogMinerDatabasesNotOpened
 
-An included database cannot be opened and is not captured: single user, restoring, offline, or not readable. SQL Server keeps its log meanwhile.
-* The health line: `<n> database(s) cannot be opened and are NOT captured, e.g. <database>: <reason>`.
-* `SELECT name, state_desc, user_access_desc FROM sys.databases`.
+An included database cannot be opened or taken over and is not captured. SQL Server keeps its log meanwhile, and the database is tried again.
+* The health line: `<n> database(s) cannot be opened or taken over and are NOT captured, e.g. <database>: <reason>`, and an error in the log when it
+  was held back, with the same reason.
+* Single user, restoring, offline, or not readable: `SELECT name, state_desc, user_access_desc FROM sys.databases`.
+* At its take-over the miner asks its log and the destination whether the server went back to an earlier state, and, when the destination does not
+  have what it acknowledged, how much it lost (design.md, section 3, *Backups and restores*). A database whose log or destination cannot be asked now
+  is not started (`it cannot be told whether it went back`, `the destination cannot be asked now what it holds of the stream`, `how much it lost cannot be
+  asked now`): on JetStream a stream that does not answer within a minute, or the permissions its look further back needs
+  (`$JS.API.CONSUMER.CREATE`, `CONSUMER.MSG.NEXT` and `CONSUMER.DELETE` on the stream, [kubernetes.md](kubernetes.md), *Prepare NATS*; an ordinary
+  start needs only `STREAM.MSG.GET`, so a missing one shows after the first crash or failed run); on SQL Server a log that cannot be read (the
+  login's rights, the database's state). It clears once the destination or the log answers.
 
 ### LogMinerSinkUnhealthy
 
@@ -400,7 +445,10 @@ The destination is not connected. The run goes on, sends again when it is back, 
 ### LogMinerPublishLag
 
 Changes reach the destination more than a minute after their commit.
-* After an outage or a takeover the lag is the catch-up and comes down by itself.
+* After an outage or a takeover the lag is the catch-up and comes down by itself. So after a destination that lost what it acknowledged (restored from a
+  backup, a standby promoted without the newest commits): its streams go back to what it still holds and publish again, which the log says, critical
+  (`does not have what it acknowledged; publishing again from ...`). That is no gap when all of it can be published again, and consumers see changes
+  again that they had (they pass over what is at or below their mark).
 * A constant offset is the clocks: compare `SELECT SYSUTCDATETIME()` on the instance with the pod's time.
 * A destination that is slow: `logminer_sink_pending_messages`; a database that waits: `health: <database> has been waiting for the destination or the
   server for ...`.
@@ -453,9 +501,9 @@ pods does not start it over, as it does the age a process reports). Normally a b
 * Is release withheld or failing? [LogMinerReleaseBlocked](#logminerreleaseblocked), [LogMinerReleaseLag](#logminerreleaselag).
 * Do log backups fail? SQL Server names one wait reason, and while log backups fail it may still say REPLICATION: `logminer_log_wait_databases{reason="log_backup"}`,
   `logminer_log_backup_age_max_seconds`, the backup jobs ([LogMinerLogBackupsNotRunning](#logminerlogbackupsnotrunning)).
-* A database whose CDC tables had no captured change since logminer took it on, or one that went quiet after a catch-up: this does not end by itself
-  ([REPLICATION as such is normal](#the-log-of-the-sql-server-instance-every-phase)). The remedy is a captured change: `Heartbeat:ActionQuery`, a statement
-  that changes a CDC-enabled table in every database once per interval.
+* A database whose CDC tables had no captured change since logminer took it on, or one that went quiet after a catch-up whose process ended within
+  seconds of it (a rollout, a crash loop): this does not end by itself ([REPLICATION as such is normal](#the-log-of-the-sql-server-instance-every-phase)).
+  The remedy is a captured change: `Heartbeat:ActionQuery`, a statement that changes a CDC-enabled table in every database once per interval.
 * In the database: `DBCC OPENTRAN` shows the oldest unreleased replicated transaction; `SELECT log_reuse_wait_desc FROM sys.databases`.
 * Never `sp_repldone`, never CDC off ([Runbook](#runbook)).
 
@@ -541,8 +589,9 @@ normal wait reason of a captured database; alert on the size.
 *Measured* (2026-12-06, SQL Server 2022 CU28 on Linux, the lab container; this host):
 * OTLP into Prometheus 3.16.0 (`--web.enable-otlp-receiver`, default translation) against `/metrics` scraped by the same Prometheus, from the real
   service: the same 36 `logminer_*` series names; labels `job` and `instance` on both ways, `logminer_server` when promoted, `reason` and `le` where they
-  belong; `target_info` carries the resource. (Two gauges came after that measurement, `logminer_log_held_over_limit_databases` and
-  `logminer_stream_wait_max_seconds`, named by the same code; not measured again.)
+  belong; `target_info` carries the resource. (Four gauges came after that measurement, `logminer_log_held_over_limit_databases`,
+  `logminer_stream_wait_max_seconds`, `logminer_databases_not_compared` and `logminer_databases_in_availability_group`, named by the same code; not
+  measured again.)
 * After a run ended (its lease session killed, NATS stopped), the SDK sent no more points of the active-only series (the newest 49 s old), and Prometheus
   still returned them; the scraped ones were gone. The log series went on through a minute of runs that failed as they started (Retrying, Starting): the
   newest sample 1 s old scraped, 2 s old over OTLP.
@@ -562,7 +611,9 @@ metrics with the resource; the standard variables, `OTEL_RESOURCE_ATTRIBUTES` wi
 wrong settings of the variables used are exit code 2, generic ones the metrics do not use are not checked; where the metrics go and a failing export are
 in the log), `MonitoringTests` (the real service on the lab: log held by REPLICATION in size and age on the active instance and on a standby whose lease
 is held, the standby naming the database in its own log, released after the takeover; a log backup resets the age; a gap the engine records itself is
-counted; no doorbell gauge with push off), `LogHoldsTests` (the statement with a database snapshot present; no backup age without a backup, kept through
+counted, and so is the gap of a database whose position is beyond the end of its log (a server that went back), whose new generation goes on; no doorbell
+gauge with push off; the log of a database that went quiet after a catch-up saved in one checkpoint released without a new transaction), `TakeOverTests` (the gap of a destination that lost what it acknowledged and cannot tell how much is in the process's totals),
+`PluginTests` (failed runs counted in `logminer_runs_failed_total`), `LogHoldsTests` (the statement with a database snapshot present; no backup age without a backup, kept through
 a rename; one or two samples that miss are no break; a new process counts what is held from its first sample), `MonitoringRulesTests` and promtool (the
 rules, among them a crash loop, one instance gone among several, the log held across a rollout, the log not sampled, a stalled stream, an old gap after
 a hole in the samples), `ReleaseLagTests` (the release lag, three mutants caught; what waits for the next captured change is not counted).
@@ -573,6 +624,7 @@ Alertmanager, the container image with the OpenTelemetry packages (not built her
 round of bookmark checks is not tested at that size), SQL Server on Windows. `LogMinerStreamStalled`'s 5 minutes: one read and publish is bounded by
 `MaxRowsPerRead` rows (read from the code), but how long the largest legitimate one takes (a transaction of millions of rows published at once) is not
 measured; nor is it measured that a JetStream destination that stops acknowledging trips `LogMinerSinkUnhealthy` (the sink breaks such a connection
-after `AckTimeoutSeconds`: read from the code). The two states that keep log until the next captured change (no captured
-change yet, quiet after a catch-up) are the engine's design and are not changed here; the review measured them, and whether the engine should release
-that log by itself is open.
+after `AckTimeoutSeconds`: read from the code). The state that keeps log until the next captured change (no captured change yet) is the engine's
+design; the review measured it, and whether the engine should release that log by itself is open. The other one the review measured (quiet after a
+catch-up) is released since (`MonitoringTests`), by the process that caught up: one that ends within seconds of it leaves the log held as before (read
+from the code, not tested).

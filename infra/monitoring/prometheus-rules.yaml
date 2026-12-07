@@ -97,7 +97,7 @@ groups:
         for: 30m
         labels: { severity: warning }
         annotations:
-          summary: "logminer {{ $labels.namespace }}{{ $labels.logminer_server }}: {{ $value }} included database(s) cannot be opened and are not captured"
+          summary: "logminer {{ $labels.namespace }}{{ $labels.logminer_server }}: {{ $value }} included database(s) cannot be opened or taken over and are not captured"
           runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerdatabasesnotopened
 
       - alert: LogMinerSinkUnhealthy

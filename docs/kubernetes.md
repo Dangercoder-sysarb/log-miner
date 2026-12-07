@@ -56,7 +56,8 @@ docker push registry.example.com/logminer:1.0
 
 ## 2. Prepare SQL Server
 
-Once per instance, as a sysadmin. SQL Server 2022, on Windows or Linux, with TCP enabled and reachable from the pods.
+Once per instance, as a sysadmin. SQL Server 2022, on Windows or Linux, with TCP enabled and reachable from the pods. A single instance: availability
+groups and failover cluster instances are not supported yet ([design.md](design.md#availability-groups-and-failover-cluster-instances)).
 
 1. **Capture.** Enable CDC on the tables to capture, then drop the CDC jobs, because logminer reads the log itself. See
    [Prepare a SQL Server](../README.md#prepare-a-sql-server) in the README.
@@ -102,7 +103,9 @@ Once per instance, as a sysadmin. SQL Server 2022, on Windows or Linux, with TCP
   sync interval is shorter than that.
 - **The stream.** logminer creates it when it is missing: `LOGMINER`, subjects `cdc.>`, file storage, 7 days, `Replicas` from the settings. It never
   changes a stream that already exists. To manage the stream yourself, set `LogMiner__Sink__NatsJetStream__ManageStream=false`; it must capture the
-  subjects of `Routing:DestinationTemplate`.
+  subjects of `Routing:DestinationTemplate` and keep messages by limits (retention `limits`, no limit per subject): one that removes messages by itself
+  (what its consumers acknowledged, or the older messages of a subject) is not supported, and logminer says so in an error at every start and in every
+  health line ([nats.md](nats.md#stream-and-subjects): what it cannot notice there).
 - **Credentials.** Choose one way to log in, and put its secret in `secret.env`. A file (a credentials file or an NKey seed) is mounted as described
   in step 4 of [4. Configure](#4-configure).
 
@@ -119,7 +122,8 @@ Once per instance, as a sysadmin. SQL Server 2022, on Windows or Linux, with TCP
 
   ```
   # logminer (the service)
-  publish:   [ "cdc.>", "$JS.API.STREAM.INFO.LOGMINER", "$JS.API.STREAM.CREATE.LOGMINER", "$JS.API.STREAM.MSG.GET.LOGMINER" ]
+  publish:   [ "cdc.>", "$JS.API.STREAM.INFO.LOGMINER", "$JS.API.STREAM.CREATE.LOGMINER", "$JS.API.STREAM.MSG.GET.LOGMINER",
+               "$JS.API.CONSUMER.CREATE.LOGMINER.>", "$JS.API.CONSUMER.MSG.NEXT.LOGMINER.>", "$JS.API.CONSUMER.DELETE.LOGMINER.>" ]
   subscribe: [ "_INBOX.>" ]
   # logminer-verify (reads the stream through an ephemeral ordered consumer; publishes nothing to it)
   publish:   [ "$JS.API.STREAM.INFO.LOGMINER", "$JS.API.CONSUMER.CREATE.LOGMINER.>", "$JS.API.CONSUMER.DELETE.LOGMINER.>",
@@ -127,7 +131,12 @@ Once per instance, as a sysadmin. SQL Server 2022, on Windows or Linux, with TCP
   subscribe: [ "_INBOX.>" ]
   ```
 
-  Without `ManageStream`, `$JS.API.STREAM.CREATE.LOGMINER` is not needed. Heartbeats (off by default) go to `cdc.<server>.<db>._heartbeat`, which
+  Without `ManageStream`, `$JS.API.STREAM.CREATE.LOGMINER` is not needed. The service reads the stream at every start, to compare each database with
+  what the stream holds of it (design.md, a whole-server restore): one request per database (`STREAM.MSG.GET`), and further back through a consumer
+  of its own, deleted after it (`CONSUMER.*`), when the newest message of a database is a row of a load or of another identity of it, or a change
+  stored after the receipt saved with the position (after a crash between an acknowledgement and the next save: a change sent again after the
+  duplicate window may hide a newer one). Without those three such a database is not started, and the log says why (*tested*, nats-server 2.15.3:
+  before, such a start did not return, and the server logged a permissions violation every 10 s). Heartbeats (off by default) go to `cdc.<server>.<db>._heartbeat`, which
   `cdc.>` covers; with another `Heartbeat__DestinationTemplate`, publishing to it must be permitted, too. A publish that is not permitted gets no
   answer, only an error of the connection (nats-server 2.15.3, measured with natscli). A change that is not answered in time gives up the connection
   with everything in it, for every database; a heartbeat that is not answered fails alone and the changes go on as before (*measured*, see
@@ -315,7 +324,7 @@ table), and a schema of another miner, are refused when a run starts (the log sa
 | `LogMiner__ServerName` | (required off Windows) | the instance's name in subjects, lease and positions; the same in both pods, never changed |
 | `LogMiner__Databases__0`, `__1`, ... | every CDC-enabled database | names to capture, `*` and `?` as wildcards |
 | `LogMiner__ExcludeDatabases__0`, ... | | names not to capture |
-| `LogMiner__StartPosition` | `Auto` | a database without a position: `Auto` (where SQL Server's replication state says, else the end), `Earliest`, `Latest` |
+| `LogMiner__StartPosition` | `Auto` | a database without a position: `Auto` (where SQL Server's replication state says, else the end), `Earliest` (from SQL Server's oldest unreleased transaction, else the end: what the log has from before was released and is not published), `Latest`; nothing is published before that start point is saved |
 | `LogMiner__OnGap` | `Resync` | when changes may be missing (log released by someone else, a restore): `Resync` loads the tables again, `Continue` goes on; always recorded in `logminer.dbo.gaps` |
 | `LogMiner__SelfTest` | `Require` | verify a new SQL Server build in a scratch database before capturing: `Require`, `Warn`, `Off`. Needs `sysadmin` |
 | `LogMiner__Workers` | 8 | databases read at the same time |
@@ -372,7 +381,12 @@ that allows them keeps the newest of each database, and lets anybody who may pub
 | `Logging__Console__FormatterName` | `simple` | `json` for log collectors |
 
 The spool (`LogMiner__Sink__Spool__*`) and file positions (`LogMiner__State__Type=File`) need a durable disk on the host. They are not meant for a
-pod.
+pod. At start, what a run with `AckOn=Spooled` left in the spool undelivered is held until the source sends something, has checked its receipts, or
+5 minutes have passed (not a setting): a destination that lost what it acknowledged is asked first. With `AckOn=Spooled` positions have no receipts of
+their own, so there is usually nothing to check, and after a restart in a quiet period those records reach the destination up to 5 minutes late (read
+from the code; not changed). This version writes `dropped.lmc` and fills
+`spooled.lmc` in the spool's directory; an older version does not read them and would forward records that must not be (those dropped for a
+destination that went back, those a `Delivered` run left behind a `Spooled` run). Do not roll back to an older version over a spool that is not empty.
 
 ### Metrics over OTLP
 
