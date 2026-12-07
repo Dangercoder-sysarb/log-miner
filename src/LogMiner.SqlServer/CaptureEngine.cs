@@ -84,8 +84,9 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
     public IReadOnlyCollection<string> NotCompared => _notCompared.Keys.ToArray();
     /// <summary>Databases that should be captured and cannot be opened (name, reason). They are tried again; SQL Server keeps their log.</summary>
     public IReadOnlyCollection<(string Database, string Reason)> NotOpened => _notOpened.Select(x => (x.Key, x.Value)).ToArray();
-    /// <summary>Databases the filter includes that cannot be captured as they are (offline, read-only, CDC not enabled), as of the last refresh.</summary>
-    public IReadOnlyCollection<(string Database, string Reason)> NotCapturable { get; private set; } = [];
+    /// <summary>Databases the filter includes that cannot be captured as they are (offline, read-only, CDC not enabled), as of the last refresh, and whether
+    /// their CDC is enabled (sys.databases says so without opening the database: *measured*, also of one that is OFFLINE, RESTORING or READ_ONLY).</summary>
+    public IReadOnlyCollection<(string Database, string Reason, bool CdcEnabled)> NotCapturable { get; private set; } = [];
     /// <summary>The reason in <see cref="NotCapturable"/> of a database whose CDC is not enabled (the others: its state, READ_ONLY, SNAPSHOT).</summary>
     public const string CdcNotEnabled = "CDC is not enabled";
     /// <summary>The longest a read-and-publish has been running: a destination or a server that does not answer.</summary>
@@ -869,7 +870,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
     {
         var listed = new List<(int Id, string Name, string Created, bool Published)>();
         var found = new Dictionary<int, (string Name, string Incarnation, bool Published)>();
-        var notCapturable = new List<(string, string)>();
+        var notCapturable = new List<(string, string, bool)>();
         var closed = new Dictionary<string, string>(StringComparer.Ordinal);
         await using (var conn = new SqlConnection(options.ConnectionString))
         {
@@ -879,7 +880,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
             await using var cmd = new SqlCommand("""
                 SELECT d.database_id, d.name, '-' + CONVERT(char(17), d.create_date, 121),
                        CASE WHEN d.state <> 0 THEN d.state_desc WHEN d.is_read_only = 1 THEN N'READ_ONLY' WHEN d.source_database_id IS NOT NULL THEN N'SNAPSHOT'
-                            WHEN d.is_cdc_enabled = 0 THEN N'CDC is not enabled' END, CONVERT(bit, d.is_published | d.is_merge_published)
+                            WHEN d.is_cdc_enabled = 0 THEN N'CDC is not enabled' END, CONVERT(bit, d.is_published | d.is_merge_published), CONVERT(bit, ISNULL(d.is_cdc_enabled, 1))
                 FROM sys.databases d
                 WHERE d.database_id > 4
                 """, conn);
@@ -888,7 +889,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
             {
                 var name = r.GetString(1);
                 if (name == SelfTest.DatabaseName || !(options.DatabaseFilter?.Invoke(name) ?? true)) continue;
-                if (!r.IsDBNull(3)) { if (options.DatabaseFilter is not null || r.GetString(3) != CdcNotEnabled) notCapturable.Add((name, r.GetString(3))); }
+                if (!r.IsDBNull(3)) { if (options.DatabaseFilter is not null || r.GetString(3) != CdcNotEnabled) notCapturable.Add((name, r.GetString(3), r.GetBoolean(5))); }
                 else listed.Add((r.GetInt32(0), name, r.GetString(2).Replace(" ", "", StringComparison.Ordinal), r.GetBoolean(4)));
             }
         }
@@ -921,7 +922,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
         finally { if (open is not null) await open.DisposeAsync(); }
     }
 
-    private async Task TakeOverAsync(Dictionary<int, (string Name, string Incarnation, bool Published)> found, List<(string, string)> notCapturable, Dictionary<string, string> closed,
+    private async Task TakeOverAsync(Dictionary<int, (string Name, string Incarnation, bool Published)> found, List<(string, string, bool)> notCapturable, Dictionary<string, string> closed,
                                      Func<Task<SqlConnection>> openAsync, CancellationToken ct)
     {
         // first whatever is over: a stale capture must not save a position under a name that belongs to another database now

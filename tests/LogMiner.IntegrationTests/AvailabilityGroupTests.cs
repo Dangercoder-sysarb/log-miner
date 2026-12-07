@@ -253,11 +253,11 @@ public sealed class AvailabilityGroupTests : IAsyncLifetime
 
     /// <summary>A run of the SQL Server source as the service has it (state database, lease, engine), with this check (and <paramref name="also"/> included).</summary>
     private static async Task<(SqlServerSource Source, MemorySink Sink)> StartAsync(string server, string db, string state, AvailabilityGroupCheck check, Lines lines, TimeSpan within,
-                                                                                    string? also = null)
+                                                                                    params string[] also)
     {
         var s = new SqlServerSourceSettings
         {
-            ServerName = server, Databases = also is null ? [db] : [db, also], SelfTest = SelfTestMode.Off, StartPosition = StartPosition.Earliest, CheckpointIntervalMs = 200, ReleaseIntervalMs = 500,
+            ServerName = server, Databases = [db, .. also], SelfTest = SelfTestMode.Off, StartPosition = StartPosition.Earliest, CheckpointIntervalMs = 200, ReleaseIntervalMs = 500,
             HoldCheckIntervalSeconds = 5,
         };
         s.State.Database = state;
@@ -279,34 +279,38 @@ public sealed class AvailabilityGroupTests : IAsyncLifetime
     /// <summary>
     /// An included database that is not online when the run begins (here OFFLINE; after SQL Server starts again, or a failover, RECOVERING) is not captured yet,
     /// and is checked all the same: its error at the run's start, and it counts. Found by a review: the check asked about captured databases and those that
-    /// could not be opened only, so a database still recovering was captured minutes later and never reported in that run. Then a second run of the process,
-    /// whose check does not answer: its gauge is its own, not known, never the first run's count.
+    /// could not be opened only, so a database still recovering was captured minutes later and never reported in that run. Not one whose CDC is not enabled,
+    /// also OFFLINE and in a group: logminer never captures it (found by the review of that: it was reported and counted as one of logminer's). Then a second
+    /// run of the process, whose check does not answer: its gauge is its own, not known, never the first run's count.
     /// </summary>
     [Fact]
     public async Task An_included_database_that_is_not_online_is_checked_and_each_run_has_its_own_gauge()
     {
         var state = $"lm_it_agstate_{_tag}";
-        var offline = $"lm_it_agoff_{_tag}";
-        await TestServer.ExecAsync($"CREATE DATABASE [{state}]; CREATE DATABASE [{offline}];");
+        var plain = $"lm_it_agoff_{_tag}"; // no CDC
+        await TestServer.ExecAsync($"CREATE DATABASE [{state}]; CREATE DATABASE [{plain}];");
         _databases.Add(state);
+        _databases.Add(plain);
+        var offline = await TestServer.CreateDatabaseAsync("CREATE TABLE dbo.t (id int NOT NULL PRIMARY KEY, v int NULL);", "t");
         _databases.Add(offline);
-        await TestServer.ExecAsync($"ALTER DATABASE [{offline}] SET OFFLINE WITH ROLLBACK IMMEDIATE;");
+        await TestServer.ExecAsync($"ALTER DATABASE [{offline}] SET OFFLINE WITH ROLLBACK IMMEDIATE; ALTER DATABASE [{plain}] SET OFFLINE WITH ROLLBACK IMMEDIATE;");
         var db = await TestServer.CreateDatabaseAsync("CREATE TABLE dbo.t (id int NOT NULL PRIMARY KEY, v int NULL);", "t");
         _databases.Add(db);
         var answers = 0;
         var check = new AvailabilityGroupCheck(async (_, ct) =>
         {
-            if (Interlocked.Increment(ref answers) == 1) return InGroup(offline);
+            if (Interlocked.Increment(ref answers) == 1) return InGroup(offline, plain);
             await Task.Delay(Timeout.Infinite, ct);
             return InGroup();
         }, TimeSpan.FromSeconds(3));
         try
         {
             var lines = new Lines();
-            var (source, _) = await StartAsync($"ag-{_tag}-off", db, state, check, lines, within: TimeSpan.FromSeconds(60), also: offline);
+            var (source, _) = await StartAsync($"ag-{_tag}-off", db, state, check, lines, TimeSpan.FromSeconds(60), offline, plain);
             try
             {
                 await UntilAsync(() => lines.About("IN AN AVAILABILITY GROUP").Count > 0, "no error for the database that is not online", lines);
+                await UntilAsync(() => Gauge(source) is not null, "no gauge", lines); // reported once the check has said everything
                 Assert.StartsWith($"{offline} is IN AN AVAILABILITY GROUP", Assert.Single(lines.About("IN AN AVAILABILITY GROUP")).Text, StringComparison.Ordinal);
                 Assert.Equal(1.0, Gauge(source));
             }
@@ -315,7 +319,7 @@ public sealed class AvailabilityGroupTests : IAsyncLifetime
                 await source.StopAsync();
                 await source.DisposeAsync();
             }
-            var (second, _) = await StartAsync($"ag-{_tag}-off", db, state, check, lines, within: TimeSpan.FromSeconds(60), also: offline);
+            var (second, _) = await StartAsync($"ag-{_tag}-off", db, state, check, lines, TimeSpan.FromSeconds(60), offline, plain);
             try
             {
                 Assert.Null(Gauge(second)); // its check has not answered
@@ -328,7 +332,7 @@ public sealed class AvailabilityGroupTests : IAsyncLifetime
                 await second.DisposeAsync();
             }
         }
-        finally { await TestServer.ExecAsync($"ALTER DATABASE [{offline}] SET ONLINE;"); }
+        finally { await TestServer.ExecAsync($"ALTER DATABASE [{offline}] SET ONLINE; ALTER DATABASE [{plain}] SET ONLINE;"); }
     }
 
     private static async Task ArrivedAsync(MemorySink sink, int count, Lines lines)

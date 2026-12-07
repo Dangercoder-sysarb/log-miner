@@ -297,12 +297,14 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
 
     /// <summary>
     /// The databases a run captures or should capture, as the check of availability groups counts them: captured, not opened now, and included but not online
-    /// (recovering, restoring, offline, read-only), whose CDC may be enabled. Left out, a database still recovering when the run began (after SQL Server started
-    /// again, or a failover) was captured minutes later and never checked (found by a review). Not one whose CDC is not enabled: it is not captured.
+    /// (recovering, restoring, offline, read-only) whose CDC is enabled. Left out, a database still recovering when the run began (after SQL Server started
+    /// again, or a failover) was captured minutes later and never checked (found by a review). Not one whose CDC is not enabled, whatever its state: it is not
+    /// captured (found by the review of that: a read-only archive without CDC in a group would have been reported, and counted, as one of logminer's). sys.databases says
+    /// whether CDC is enabled without opening the database (*measured*: also of one that is OFFLINE, RESTORING or READ_ONLY).
     /// </summary>
     internal static string[] Included(CaptureEngine engine) =>
         [.. engine.Captures.Select(c => c.Name), .. engine.NotOpened.Select(n => n.Database),
-         .. engine.NotCapturable.Where(n => n.Reason != CaptureEngine.CdcNotEnabled).Select(n => n.Database)];
+         .. engine.NotCapturable.Where(n => n.CdcEnabled && n.Reason != CaptureEngine.CdcNotEnabled).Select(n => n.Database)];
 
     /// <summary>The engine saves what was acknowledged; if it waits for the destination, the host's disposing the sink releases it.</summary>
     public async Task StopAsync()
