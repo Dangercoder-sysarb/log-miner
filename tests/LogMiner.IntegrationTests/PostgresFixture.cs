@@ -56,14 +56,71 @@ internal static class TestPostgres
         await ScalarAsync<string>("SELECT current_setting('synchronous_standby_names')") is "" or NoStandby
         && await ScalarAsync<bool>("SELECT rolsuper FROM pg_roles WHERE rolname = current_user");
 
-    /// <summary>Every commit of the server waits for a synchronous standby that is not there (<paramref name="on"/>), or not any more: then the waiting
-    /// ones are let go, as Postgres does when synchronous_standby_names is emptied.</summary>
-    public static async Task StandbyAwayAsync(bool on)
+    /// <summary>
+    /// Every commit of the server waits for a synchronous standby that is not there (<paramref name="on"/>), or not any more: then the waiting ones are
+    /// let go, as Postgres does when synchronous_standby_names is emptied. Returns once a probe's commit shows it (what that took, for the test's output).
+    /// A COMMIT does not read the setting: it reads a flag in shared memory that the checkpointer sets once it has read the configuration again, after
+    /// the postmaster has (PostgreSQL 17's syncrep.c, SyncRepWaitForLSN and SyncRepUpdateSyncStandbysDefined). So neither pg_reload_conf() returning nor
+    /// a new session showing the name is enough: a COMMIT sent then can skip the wait (measured on the lab Postgres, under CPU load: 21 of 800 sent right
+    /// after pg_reload_conf(), as the unknown-commit test did when it failed now and then; 1 of 600 sent once a new session showed the name, which this
+    /// waited for before; every one while a CHECKPOINT ran; the unknown-commit test failed as it had, the checkpointer stopped). The flag changes only when the setting goes from empty to a name or back, so one probe whose
+    /// commit waited is enough.
+    /// </summary>
+    public static async Task<string> StandbyAwayAsync(bool on)
     {
         await ExecAsync(on ? $"ALTER SYSTEM SET synchronous_standby_names = '{NoStandby}'" : "ALTER SYSTEM RESET synchronous_standby_names");
         await ExecAsync("SELECT pg_reload_conf()");
-        for (var i = 0; i < 200 && await ScalarAsync<string>("SELECT current_setting('synchronous_standby_names')") != (on ? NoStandby : ""); i++) await Task.Delay(10);
+        var sw = Stopwatch.StartNew();
+        for (var probes = 1; ; probes++)
+        {
+            if (await ProbeWaitsAsync(cancel: on) == on) return $"synchronous_standby_names = '{(on ? NoStandby : "")}' in effect after {probes} probe(s), {sw.ElapsedMilliseconds} ms after pg_reload_conf()";
+            if (sw.Elapsed > SettingBound)
+                throw new InvalidOperationException($"synchronous_standby_names = '{(on ? NoStandby : "")}' did not take effect in {SettingBound.TotalSeconds:F0} s: the commits of all {probes} probes since " +
+                    $"pg_reload_conf() {(on ? "returned without waiting for a standby" : "waited for one")}, while a new session shows '{await ScalarAsync<string>("SELECT current_setting('synchronous_standby_names')")}' " +
+                    "(a COMMIT reads a flag the checkpointer sets once it has read the configuration again)");
+            await Task.Delay(10);
+        }
     }
+
+    /// <summary>How long the setting may take to reach the commits (measured: at most 58 ms under CPU load; a CHECKPOINT of the lab's 100 MB, 0.4 s, 2.2 s under CPU load).</summary>
+    private static readonly TimeSpan SettingBound = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// A transaction of a session of its own (never a sink's application name) that writes (a transactional logical message: it takes a transaction id
+    /// and writes WAL, so its COMMIT waits like the sink's, measured; it needs no table), and whether its COMMIT waited for a standby: seen waiting in
+    /// pg_stat_activity (SyncRep). With <paramref name="cancel"/> that wait is cancelled (pg_cancel_backend), which Postgres answers by committing without
+    /// the standby, with the warning that says so; without, the COMMIT is waited for: with no standby only the checkpointer, clearing the flag, lets it go.
+    /// </summary>
+    private static async Task<bool> ProbeWaitsAsync(bool cancel)
+    {
+        await using var probe = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(Admin) { ApplicationName = "logminer-tests-probe" }.ConnectionString);
+        await probe.OpenAsync();
+        string? warning = null;
+        probe.Notice += (_, e) => { if ((e.Notice.InvariantSeverity ?? e.Notice.Severity) == "WARNING") warning ??= e.Notice.MessageText; };
+        await using var tx = await probe.BeginTransactionAsync();
+        await using (var write = new NpgsqlCommand("SELECT pg_logical_emit_message(true, 'logminer-tests', 'probe')", probe, tx)) await write.ExecuteNonQueryAsync();
+        await using var commit = new NpgsqlCommand("COMMIT", probe, tx) { CommandTimeout = 0 }; // a timeout would cancel the wait
+        var done = commit.ExecuteNonQueryAsync();
+        var waited = false;
+        var sw = Stopwatch.StartNew();
+        while (!done.IsCompleted && !waited)
+        {
+            waited = await ScalarAsync<long>("SELECT count(*) FROM pg_stat_activity WHERE pid = $1 AND wait_event = 'SyncRep'", probe.ProcessID) > 0;
+            if (!waited && sw.Elapsed > SettingBound) throw new InvalidOperationException($"the probe's COMMIT neither returned nor waited for a standby in {SettingBound.TotalSeconds:F0} s");
+        }
+        if (waited && cancel && !await ScalarAsync<bool>("SELECT pg_cancel_backend($1)", probe.ProcessID)) throw new InvalidOperationException("the probe's wait could not be cancelled");
+        try { await done.WaitAsync(SettingBound); }
+        catch (TimeoutException)
+        {
+            await KillPidAsync(probe.ProcessID);
+            throw new InvalidOperationException($"the probe's COMMIT still waits for a standby {SettingBound.TotalSeconds:F0} s after synchronous_standby_names was reset");
+        }
+        if (waited && cancel ? warning?.StartsWith("canceling wait for synchronous replication", StringComparison.Ordinal) != true : warning is not null)
+            throw new InvalidOperationException($"the probe's COMMIT {(waited ? "waited for a standby" : "returned")}, with {(warning is null ? "no warning" : $"the warning \"{warning}\"")}");
+        return waited;
+    }
+
+    private static Task<long> KillPidAsync(int pid) => ScalarAsync<long>("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE pid = $1", pid);
 
     /// <summary>Until a session of the application waits for <paramref name="waitEvent"/> (e.g. SyncRep: a COMMIT waiting for a synchronous standby).</summary>
     public static async Task<bool> WaitingAsync(string application, string waitEvent)

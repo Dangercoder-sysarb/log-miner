@@ -48,11 +48,7 @@ public sealed class PostgresSinkTests(ITestOutputHelper output) : IAsyncLifetime
         if (ConnectionString is null) return;
         // a run that died in the middle of the unknown-commit test would leave every commit of the server waiting for a standby; only that value is
         // taken back (a server with a real synchronous standby keeps it)
-        if (await ScalarAsync<string>("SELECT current_setting('synchronous_standby_names')") == NoStandby)
-        {
-            await ExecAsync("ALTER SYSTEM RESET synchronous_standby_names");
-            await ExecAsync("SELECT pg_reload_conf()");
-        }
+        if (await ScalarAsync<string>("SELECT current_setting('synchronous_standby_names')") == NoStandby) await StandbyAwayAsync(false);
     }
 
     public async Task DisposeAsync()
@@ -170,7 +166,9 @@ public sealed class PostgresSinkTests(ITestOutputHelper output) : IAsyncLifetime
     /// <summary>
     /// A COMMIT whose outcome the sink cannot know: Postgres has it on disk and waits for a synchronous standby that never answers, and the session is
     /// killed meanwhile ("the transaction has already committed locally"). The call faults although its rows are there; sent again, nothing is stored
-    /// twice, the receipt is the newest, and nothing is taken for a go-back. (It changes synchronous_standby_names of the whole server, for a moment.)
+    /// twice, the receipt is the newest, and nothing is taken for a go-back. (It changes synchronous_standby_names of the whole server, for a moment, and
+    /// sends only once a probe's commit has waited: sent right after pg_reload_conf(), the commit now and then ran before Postgres took the setting up,
+    /// and did not wait.)
     /// </summary>
     [Fact]
     public async Task A_commit_whose_outcome_is_unknown_faults_and_sending_again_stores_nothing_twice()
@@ -187,8 +185,7 @@ public sealed class PostgresSinkTests(ITestOutputHelper output) : IAsyncLifetime
         Task call;
         try
         {
-            await ExecAsync($"ALTER SYSTEM SET synchronous_standby_names = '{NoStandby}'");
-            await ExecAsync("SELECT pg_reload_conf()");
+            output.WriteLine(await StandbyAwayAsync(true));
             call = await sink.SendAsync([Msg("a"), Msg("b")], CancellationToken.None);
             var waiting = false;
             for (var i = 0; i < 400 && !waiting; i++)
@@ -202,11 +199,7 @@ public sealed class PostgresSinkTests(ITestOutputHelper output) : IAsyncLifetime
             Assert.Equal(1L, await KillAsync(_app, "AND wait_event = 'SyncRep'"));
             await Assert.ThrowsAnyAsync<Exception>(() => call.WaitAsync(TimeSpan.FromSeconds(30)));
         }
-        finally
-        {
-            await ExecAsync("ALTER SYSTEM RESET synchronous_standby_names");
-            await ExecAsync("SELECT pg_reload_conf()");
-        }
+        finally { await StandbyAwayAsync(false); }
         Assert.Equal(["before", "a", "b"], (await RowsAsync()).Select(r => r.Id)); // committed, although the call failed
         Assert.EndsWith("|before", sink.ReceiptOf("db"), StringComparison.Ordinal);
         await SendAsync(sink, Msg("a"), Msg("b"), Msg("c"));

@@ -106,7 +106,7 @@ public sealed class PostgresSinkCustodyTests(ITestOutputHelper output) : IAsyncL
         Task call;
         try
         {
-            await StandbyAwayAsync(true);
+            output.WriteLine(await StandbyAwayAsync(true));
             call = await sink.SendAsync([Msg("a"), Msg("b")], CancellationToken.None);
             Assert.True(await WaitingAsync(_app, "SyncRep"), "the commit did not wait for the standby");
             await Task.Delay(5000); // well past the command timeout
@@ -134,7 +134,7 @@ public sealed class PostgresSinkCustodyTests(ITestOutputHelper output) : IAsyncL
         Task again;
         try
         {
-            await StandbyAwayAsync(true);
+            output.WriteLine(await StandbyAwayAsync(true));
             var call = await sink.SendAsync([Msg("a"), Msg("b")], CancellationToken.None);
             Assert.True(await WaitingAsync(_app, "SyncRep"), "the commit did not wait for the standby");
             Assert.Equal(1L, await ScalarAsync<long>("SELECT count(pg_cancel_backend(pid)) FROM pg_stat_activity WHERE application_name = $1 AND wait_event = 'SyncRep'", _app));
@@ -174,7 +174,7 @@ public sealed class PostgresSinkCustodyTests(ITestOutputHelper output) : IAsyncL
         Task call;
         try
         {
-            await StandbyAwayAsync(true);
+            output.WriteLine(await StandbyAwayAsync(true));
             call = await sink.SendAsync([Msg("a"), Msg("b")], CancellationToken.None);
             Assert.True(await WaitingAsync(_app, "SyncRep"), "the commit did not wait for the standby");
             await Task.Delay(4000); // four times the statement timeout
@@ -200,7 +200,7 @@ public sealed class PostgresSinkCustodyTests(ITestOutputHelper output) : IAsyncL
         Task again;
         try
         {
-            await StandbyAwayAsync(true);
+            output.WriteLine(await StandbyAwayAsync(true));
             var call = await sink.SendAsync([Msg("a"), Msg("b")], CancellationToken.None);
             Assert.True(await WaitingAsync(_app, "SyncRep"), "the commit did not wait for the standby");
             Assert.Equal(1L, await KillAsync(_app, "AND wait_event = 'SyncRep'"));
@@ -230,7 +230,7 @@ public sealed class PostgresSinkCustodyTests(ITestOutputHelper output) : IAsyncL
         Task call;
         try
         {
-            await StandbyAwayAsync(true);
+            output.WriteLine(await StandbyAwayAsync(true));
             call = await sink.SendAsync([Msg("a")], CancellationToken.None);
             Assert.True(await WaitingAsync(_app, "SyncRep"), "the commit did not wait for the standby");
             var sw = Stopwatch.StartNew();
@@ -242,6 +242,54 @@ public sealed class PostgresSinkCustodyTests(ITestOutputHelper output) : IAsyncL
         finally { await StandbyAwayAsync(false); }
         try { await call.WaitAsync(TimeSpan.FromSeconds(30)); }
         catch (Exception ex) { output.WriteLine($"once the commit was let go: {ex.Message}"); }
+    }
+
+    /// <summary>
+    /// The moment after synchronous_standby_names goes from empty to a name (docs/postgres.md, "The moment after the standby is named"): a COMMIT reads a
+    /// flag that the checkpointer sets once it has read the configuration again, which it does not while it runs a CHECKPOINT. A new session shows the
+    /// name, and yet the sink's call is acknowledged, confirmed by no standby (the name is no standby's). A measurement of Postgres, the moment held open
+    /// by the CHECKPOINT; once the checkpointer has taken the name up, a call waits.
+    /// </summary>
+    [Fact]
+    public async Task Until_Postgres_takes_up_a_standby_named_a_moment_ago_a_commit_does_not_wait_for_it()
+    {
+        if (await SkipStandbyAsync()) return;
+        var sink = await StartedAsync();
+        await SendAsync(sink, Msg("before"));
+        // about 100 MB of pages written since the last checkpoint: a CHECKPOINT that takes a while (measured: 0.4 s on the lab)
+        await ExecAsync($"CREATE TABLE {_schema}.ballast (id int, pad text); INSERT INTO {_schema}.ballast SELECT g, repeat('x', 200) FROM generate_series(1, 400000) g");
+        await using var session = await OpenAsync();
+        await using var command = new NpgsqlCommand("CHECKPOINT", session) { CommandTimeout = 0 };
+        Task call, again;
+        try
+        {
+            var sw = Stopwatch.StartNew();
+            var checkpoint = command.ExecuteNonQueryAsync();
+            var started = false; // the checkpointer is at it once the session that asked for it waits for its end
+            for (var i = 0; i < 400 && !started && !checkpoint.IsCompleted; i++)
+                started = await ScalarAsync<long>("SELECT count(*) FROM pg_stat_activity WHERE pid = $1 AND wait_event = 'CheckpointDone'", session.ProcessID) > 0;
+            Assert.True(started, "the CHECKPOINT did not start, or ended at once");
+            await ExecAsync($"ALTER SYSTEM SET synchronous_standby_names = '{NoStandby}'");
+            await ExecAsync("SELECT pg_reload_conf()");
+            for (var i = 0; i < 200 && await ScalarAsync<string>("SELECT current_setting('synchronous_standby_names')") != NoStandby; i++) await Task.Delay(10);
+            Assert.Equal(NoStandby, await ScalarAsync<string>("SELECT current_setting('synchronous_standby_names')")); // what a new session shows
+            call = await sink.SendAsync([Msg("a")], CancellationToken.None);
+            try { await call.WaitAsync(TimeSpan.FromSeconds(10)); }
+            catch (TimeoutException) { } // it waits: asserted below
+            var held = !checkpoint.IsCompleted; // the premise: the checkpointer was still at the CHECKPOINT, so it had not read the configuration again
+            await checkpoint;
+            output.WriteLine($"the call: {Outcome(call)}, the CHECKPOINT still running then: {held}; it took {sw.Elapsed.TotalSeconds:F2} s");
+            Assert.True(held, "the CHECKPOINT ended before the call did: the moment was not held open");
+            Assert.True(call.IsCompletedSuccessfully, $"the call: {Outcome(call)}, although the checkpointer had not taken the name up");
+            Assert.EndsWith("|a", sink.ReceiptOf("db"), StringComparison.Ordinal); // acknowledged, and on no standby
+            output.WriteLine(await StandbyAwayAsync(true)); // the checkpointer has taken the name up
+            again = await sink.SendAsync([Msg("b")], CancellationToken.None);
+            Assert.True(await WaitingAsync(_app, "SyncRep"), $"the call after the CHECKPOINT did not wait for the standby ({Outcome(again)})");
+        }
+        finally { await StandbyAwayAsync(false); }
+        await again.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.EndsWith("|b", sink.ReceiptOf("db"), StringComparison.Ordinal);
+        Assert.Equal(["before", "a", "b"], (await RowsAsync()).Select(r => r.Id));
     }
 
     /// <summary>
@@ -262,6 +310,10 @@ public sealed class PostgresSinkCustodyTests(ITestOutputHelper output) : IAsyncL
         Assert.True(await ReplicatingAsync(standby.Name, sync: false), $"{standby.Name} does not stream from the primary");
         try
         {
+            // a name no standby has first, until a commit waits, then the standby's: a commit reads whether to wait from a flag that the checkpointer sets
+            // when the setting goes from empty to a name (StandbyAwayAsync), so the commits right after a switch straight from empty could skip the wait,
+            // unseen; from one name to another the flag stays set, and until the standby counts as synchronous a commit waits (measured)
+            output.WriteLine(await StandbyAwayAsync(true));
             await ExecAsync($"ALTER SYSTEM SET synchronous_standby_names = '{standby.Name}'");
             await ExecAsync("SELECT pg_reload_conf()");
             Assert.True(await ReplicatingAsync(standby.Name, sync: true), $"{standby.Name} is not a synchronous standby");
