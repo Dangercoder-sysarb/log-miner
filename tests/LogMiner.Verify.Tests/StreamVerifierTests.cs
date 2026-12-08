@@ -960,6 +960,49 @@ public class StreamVerifierTests
     }
 
     /// <summary>
+    /// Not told at once (a review of this round, on the stop rule's "unless" side: a table with a clustered key reports later, and as another kind, than
+    /// at 826b5bd, which reported a BeforeImage at the delete): before a table's first load ends, a row inserted onto a key nothing is known about may
+    /// have a row unseen there whose own change follows in the transaction (a MERGE on a heap logs the insert first: 138aaa9), so "c2x d2y" passes as
+    /// that, and the row inserted stays in the state. On a clustered key that stream is an insert, its update lost, and its delete. The stream does not
+    /// say whether the key is the clustered index (the miner knows it since this round, TableLayout.KeyIsClustered; carrying it in "source" would
+    /// change the envelope). It shows at the next load that does not read the key (RowNotInLoad), or at a later insert on the key (RowAlreadyThere);
+    /// with neither the table is not verified (one complete load is a baseline), never verified. Pinned so that a fix shows here.
+    /// </summary>
+    [Theory]
+    [InlineData("c2x d2y", "", "RowNotInLoad")]                     // the next load does not read row 2: "its delete is missing"
+    [InlineData("c2x d2y | c2x", "2x", "RowAlreadyThere")]          // a later insert on the key
+    [InlineData("c2x u2y>2x", "2x", "RowAlreadyThere")]             // the row updated: the row unseen would have been there twice
+    public void A_change_lost_between_an_insert_and_the_next_change_of_its_row_before_a_first_load_ends_shows_later(string story, string table, string later)
+    {
+        var (_, first, _, last, text) = Play(story, table);
+        var kind = Enum.Parse<DifferenceKind>(later);
+        if (later == "RowAlreadyThere" && !story.Contains('|', StringComparison.Ordinal))
+            Assert.True(first.Differences == 1 && first.ByKind[kind] == 1, text); // at the end of the transaction
+        else
+        {
+            Assert.True(first.Differences == 0 && first.Verdict != Verdict.Verified, text);
+            Assert.True(last.Differences == 1 && last.ByKind[kind] == 1 && last.Verdict == Verdict.Different, text);
+        }
+    }
+
+    /// <summary>
+    /// Not told (a review of this round, on the stop rule's "unless" side by its letter, not fixed: design.md): a row that moved onto a key nothing was
+    /// known about and left it again as itself is kept as one that may not be there, also where a row that changed twice shows that a statement ended in
+    /// between, at which every key held one row, so nothing unseen was there. The doubt outlasts the first load (the transaction ran during it), and a
+    /// lost insert of a row alike on that key, then its delete or the next load's row of it, passes; 826b5bd reported both (RowNotThere,
+    /// LoadRowNotInStream). The oracle keeps the same doubt. Pinned so that a fix shows here.
+    /// </summary>
+    [Theory]
+    [InlineData("u2y>1y u3y>2y u1y>2y u2y>3y | d1y", "2y 3y")]            // the lost insert's row deleted: no load can tell
+    [InlineData("u2y>1y u3y>2y u1y>2y u2y>3y", "1y 2y 3y")]              // the next load reads it
+    [InlineData("c3y / u1x>4x u2x>3x u3y>2y d3x d4x | d4x", "2y")]        // three rows rotate, the two alike are deleted; a lost insert of 4x deleted
+    public void A_row_kept_as_one_that_may_not_be_there_where_no_row_can_be_is_not_told(string story, string table)
+    {
+        var (seenFirst, first, seen, last, text) = Play(story, table);
+        Assert.True(first.Differences == 0 && last.Differences == 0 && seenFirst is null && seen is null, text);
+    }
+
+    /// <summary>
     /// The same, with a load's begin marker inside that first transaction: a capture that stopped while publishing it starts again, publishes the begin of
     /// a load that was running (a load starts over), and the transaction again, whose first part is passed over as a repeat. The marker says nothing of
     /// the transaction's beginning, so what follows of it is still in a transaction that may lack it (a review: it ended the exception, and a correct

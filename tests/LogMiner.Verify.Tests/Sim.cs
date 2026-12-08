@@ -288,16 +288,25 @@ internal sealed class Sim
         }
     }
 
-    private void Transaction(SimDb db)
+    /// <summary>A transaction of at least two changes, where it can: where its messages begin in <see cref="Out"/>, and how many there are (a stream
+    /// whose head is cut inside it begins after the first).</summary>
+    public (int Start, int Count) TransactionOfSeveral()
+    {
+        var start = Out.Count;
+        Transaction(_t.Pick(Dbs), least: 2);
+        return (start, Out.Count - start);
+    }
+
+    private void Transaction(SimDb db, int least = 1)
     {
         var commit = NextLsn(db);
         var seq = _t.Next(2);
         var events = new List<Ev>();
-        for (var ops = 1 + _t.Next(4); ops > 0; ops--)
+        for (var ops = least + _t.Next(4); ops > 0; ops--)
         {
             var t = _t.Pick(db.Tables);
             var keys = t.Rows.Keys.ToList();
-            var op = _t.Next(10);
+            var op = _t.Next(12);
             if (op is 6 or 7 && keys.Count >= 2 && t.Keyed)
             {
                 // two rows of a heap change keys in one statement: the first gets a key the second still has. Swapped, or shifted along
@@ -329,6 +338,40 @@ internal sealed class Sim
                 t.Rows.Remove(key);
                 events.Add(new Ev { Table = t, Incarnation = db.Incarnation, Op = 'd', Key = KeyObject(t, row), Before = Image(t, row, 12), Lsn = commit, CommitLsn = commit, Seq = seq });
                 Cover("delete");
+            }
+            else if (op is 10 && t.Keyed && keys.Count > 0 && t.Cols.Any(c => !t.KeyCols.Contains(c.Name)))
+            {
+                // a MERGE on a heap that inserts a row onto the key of a row it deletes, the insert logged first (138aaa9, KeyChangeTests), the rows
+                // differing in a value both images carry (alike ones are a false difference the verifier writes down)
+                var key = _t.Pick(keys);
+                var old = t.Rows[key];
+                var row = new Dictionary<string, string>(old, StringComparer.Ordinal);
+                var others = t.Cols.Where(c => !t.KeyCols.Contains(c.Name)).ToList();
+                foreach (var c in others) if (_t.Chance(2)) row[c.Name] = Value(c.Type);
+                var differ = _t.Pick(others);
+                for (var attempt = 0; attempt < 8 && (row[differ.Name] == "null" || old[differ.Name] == "null" || Oracle.Canonical(row[differ.Name]) == Oracle.Canonical(old[differ.Name])); attempt++)
+                    row[differ.Name] = Value(differ.Type);
+                if (row[differ.Name] == "null" || old[differ.Name] == "null" || Oracle.Canonical(row[differ.Name]) == Oracle.Canonical(old[differ.Name])) continue;
+                Touch(t, old);
+                t.Rows[key] = row;
+                events.Add(new Ev { Table = t, Incarnation = db.Incarnation, Op = 'c', Key = KeyObject(t, row), After = Image(t, row, 0), Lsn = commit, CommitLsn = commit, Seq = seq });
+                seq += 1 + _t.Next(2);
+                events.Add(new Ev { Table = t, Incarnation = db.Incarnation, Op = 'd', Key = KeyObject(t, old), Before = Image(t, old, 0), Lsn = commit, CommitLsn = commit, Seq = seq });
+                Cover("merge-inserts-first");
+            }
+            else if (op is 11 && t.Keyed && keys.Count > 0)
+            {
+                // a row deleted and another inserted on its key in the same transaction (an application that replaces a row)
+                var key = _t.Pick(keys);
+                var old = t.Rows[key];
+                Touch(t, old);
+                t.Rows.Remove(key);
+                events.Add(new Ev { Table = t, Incarnation = db.Incarnation, Op = 'd', Key = KeyObject(t, old), Before = Image(t, old, 12), Lsn = commit, CommitLsn = commit, Seq = seq });
+                seq += 1 + _t.Next(2);
+                var row = Insert(t, [.. t.KeyCols.Select(k => old[k])]);
+                Touch(t, row);
+                events.Add(new Ev { Table = t, Incarnation = db.Incarnation, Op = 'c', Key = KeyObject(t, row), After = Image(t, row, 12), Lsn = commit, CommitLsn = commit, Seq = seq });
+                Cover("replaced");
             }
             else if (op is 4 && t.Keyed && NewKey(t) is { } moved)
             {

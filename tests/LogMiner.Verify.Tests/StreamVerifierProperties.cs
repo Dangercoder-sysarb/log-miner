@@ -70,6 +70,13 @@ public class StreamVerifierProperties
             sim.Forget();
             from = sim.Out.Count;
             Cover("stream-without-its-head");
+            // or inside a transaction: its first changes are gone (the verifier's exception for a database's first transaction; before, no generated
+            // stream began there, and a verifier without the exception passed this property)
+            if (tc.Draw(Generators.Booleans(), "the head is cut inside a transaction"))
+            {
+                var (start, count) = sim.TransactionOfSeveral();
+                if (count >= 2) { from = start + 1 + tape.Next(count - 1); Cover("stream-head-inside-a-transaction"); }
+            }
         }
         sim.Run();
         var v = new StreamVerifier();
@@ -175,6 +182,11 @@ public class StreamVerifierProperties
     /// exchanged are a lost change: the first is then below the high-water mark.)</item>
     /// <item>tables without a key.</item>
     /// </list>
+    /// <para>And what someone could see but this oracle does not ask for, as the verifier does not tell it (docs/design.md; a review of this round, not
+    /// fixed): a row kept as one that may not be there where a row that changed twice in the transaction shows nothing unseen was on the key, and that
+    /// doubt past the first load when the transaction ran during it (the oracle keeps the same doubt); and, before a first load ends, a change lost
+    /// between an insert and the next change of its row in one transaction on a clustered key, which the verifier reports only at the next load or
+    /// insert there (the oracle takes the same stream for a heap's MERGE).</para>
     /// </summary>
     [HegelTest(TestCases = 3000)]
     public void Nothing_is_missed(TestCase tc) => NothingIsMissed(tc);
@@ -247,7 +259,7 @@ public class StreamVerifierProperties
             "insert", "insert-without-key", "update", "delete", "key-changed", "keys-swapped", "keys-shifted", "transaction-of-several", "unavailable", "new-vlf",
             "load-begins", "load-row", "load-ends", "chunk-row-dropped", "load-starts-over", "chunk-published-again", "restart-during-load", "replay", "restart-inside-transaction",
             "load-message-redelivered", "column-added", "column-dropped", "column-retyped", "column-retyped-back", "incarnation", "incarnation-noted",
-            "stream-without-its-head", "table-with-replays", "retyped-value-seen", "table-with-load-started-over",
+            "stream-without-its-head", "stream-head-inside-a-transaction", "merge-inserts-first", "replaced", "table-with-replays", "retyped-value-seen", "table-with-load-started-over",
             "seen-by-chain", "seen-by-load", "harmless", "loaded-first", "seen-on-a-key-emptied-before",
             "seen: dropped-c", "seen: dropped-u", "seen: dropped-d", "seen: dropped-r", "seen: altered-c", "seen: altered-u", "seen: altered-d", "seen: altered-r", "seen: swapped",
         ];

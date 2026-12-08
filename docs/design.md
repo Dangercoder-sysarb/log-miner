@@ -1026,7 +1026,11 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
   changed neither (*measured* alternately with the version before, six runs each: 124,000-144,000 messages/s before, 129,000-138,000 after, 81.7
   bytes per row both); a delete of a million rows the stream never showed, while the table's first load runs, goes at 1.00-1.04 million deletes/s
   instead of 1.13-1.15 million and holds 36.7 bytes per key.
-* It cannot tell: what happened before a table's first whole load, tables without a key, a lost update that a later one hides in columns that are
+* It cannot tell: what happened before a table's first whole load (on a clustered key too: a change lost between an insert and the next change of
+  its row in one transaction shows only at the next load that does not read the key, as a missing delete, or at a later insert there, not at once
+  as at 826b5bd, since the stream does not say the key is the clustered index and a heap's `MERGE` logs its insert first: a review of this round,
+  on the stop rule's "unless" side and not fixed, as the fix is a field in `source`;
+  `A_change_lost_between_an_insert_and_the_next_change_of_its_row_before_a_first_load_ends_shows_later`), tables without a key, a lost update that a later one hides in columns that are
   unavailable or were retyped in between, a delete that is missing at the very end of the stream (reported as undecided until the next message), a
   change lost on a key it emptied while a table that emptied more keys before its first load ended than it remembers was not fully checked (it
   says so, below). A load whose begin marker is not in the stream (lost, or begun before the stream's first message: it cannot tell which) compares
@@ -1038,7 +1042,16 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
   same transaction: two rows that exchange their keys in one statement, and one row that moves there and on in two, publish the same changes
   (*measured*, `KeyChangeTests`), and a load that runs meanwhile drops both rows (the transaction changed them). That one row is kept as one that may
   not be there until a load reads its key, a change says which, or a load ends without either; a lost delete or insert of it in between shows only
-  if a value differs. The doubt arises once for each row that comes onto the key: a further row that leaves it, a row that comes and leaves as
+  if a value differs. That doubt outlasts the first load when the transaction ran during it (the row carries that load's epoch: the load saw it
+  changed), until the next load ends: a lost insert of a row alike on the key in that time, then that row's delete or update, passes, and after
+  a delete no load can tell, so the table can end verified. And the doubt is kept also where no history publishes the stream: a row that changed
+  twice in the transaction shows that a statement ended in between, when every key held one row, so nothing unseen was on the key
+  (`u2y>1y u3y>2y u1y>2y u2y>3y` on rows 2y and 3y the stream never showed: key 1 is empty; 826b5bd removed the row there and reported the later
+  loss, a `RowNotThere` or a `LoadRowNotInStream`). Telling that needs statement boundaries, which the verifier does not reason about (a review
+  of this round; on the stop rule's "unless" side by its letter, since a table reports less after its first load than at 826b5bd, and **not
+  fixed**: the rule that would tell it is a search over where the transaction's statements may end, of the kind the stop rule holds back;
+  `A_row_kept_as_one_that_may_not_be_there_where_no_row_can_be_is_not_told` pins it). The property's oracle keeps the same doubt, so
+  `Nothing_is_missed` does not ask for it. The doubt arises once for each row that comes onto the key: a further row that leaves it, a row that comes and leaves as
   itself, and a before image of neither row show as they did before. (Before, the row was taken for gone and the next load's row reported as a
   missing insert: found by the property tests. A review then found that every row leaving the key raised the doubt again, and that a row coming
   onto such a key was taken for one onto a key nothing was known about, so a loss there passed without a word; the property's oracle did the same.)
@@ -1152,7 +1165,7 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
 | `LoadChunkTests` | when a chunk of a load is read again: a row came onto a key and a row left it in one transaction committed while the chunk was read; where the key is not the clustered index whatever the chunk read (the alike `MERGE` a scan met neither row of, an insert deleted again: not read again on 6b33963), where it is only where the key is among the chunk's rows or the transaction moved a row (or brought two onto a key), never for inserts and deletes of keys the chunk did not read; readings discarded in a row: the first again at once, the second after the retry delay, then under the table's lock, the count starting again with a chunk acknowledged |
 | `LoadReadAgainTests` (integration) | which keys are the clustered index (a clustered primary key, a unique clustered index, a heap, a table clustered on another column); writers committing a row that comes onto a key and leaves it while a heap is loaded: its chunks are read again, after three in a row under the table's lock; a load whose every reading takes the lock (ten chunks, also with RCSI) reads none again while the writers commit on; the replica of every event equals the table. And the scan that meets neither row of a key a `MERGE` replaced (above, *measured*): read again, the copy of the docs' consumer has the row (on 6b33963: one reading, the copy lacked it) |
 | `DocsConsumerTests` (no server) | the consumer of nats.md on streams by hand: a value not in the log only from the row taken away; a stale row through its load when a row alike is inserted and deleted on its key; every row a row arrives on set aside; no value from a row the transaction wrote while a load runs; a typed store compares like with like |
-| `StreamVerifierProperties` | the verifier against simulated tables, streams and losses |
+| `StreamVerifierProperties` | the verifier against simulated tables, streams and losses; since a review of this round the generator also has a heap's `MERGE` that inserts first (rows that differ), a row deleted and another inserted on its key, and a stream whose head is cut inside a transaction, so that the properties reach the exception for a database's first transaction and a key a row unseen left (before, verifiers without either passed them; the oracle still models the verifier's doubt rules, not a search for a history that publishes the stream) |
 | `SqlStateStoreTests` (integration) | checkpoints round trip; standby takes over when the active instance dies; a fenced instance cannot overwrite |
 | `FormatGoldenTests` | message ids, headers, the JSON envelope, spool records (of both layouts) and checkpoints as literal bytes and strings: taken before the sink and source seams were cut, unchanged since |
 | `StreamPositionProperties` | positions are bytes: SQL Server's order as (commit LSN, sequence), read back exactly, compared as unsigned bytes |

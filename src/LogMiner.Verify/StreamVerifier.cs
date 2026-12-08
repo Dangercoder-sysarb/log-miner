@@ -34,6 +34,10 @@ public sealed class VerifierOptions
 /// until a load ends, and says so). One thing the stream cannot say: when, before a state is complete, two rows with the same values exchange
 /// their keys (or one moves there and on), whether a row stays on the key the first one came to. That row is kept as one that may not be there,
 /// until a load reads its key, a change names it, or a load ends without either.</para>
+/// <para>What it does not tell although the stream could (docs/design.md, "Comparing tables with the stream"): that doubt also where a row that changed
+/// twice in the transaction shows that nothing unseen was on the key, and past the first load when the transaction ran during it, so a lost insert of a
+/// row alike there passes until the next load ends; and, before a first load ends, a change lost between an insert and the next change of its row in
+/// one transaction on a clustered key, which shows only at the next load or insert on the key (the stream does not say the key is clustered).</para>
 /// <para>After a difference the state takes what the stream says now, so one loss is reported once. Columns only one side has (DDL) are not
 /// compared; a value that is unavailable on either side matches; a value whose JSON kind changed counts as retyped. Changes at or below the
 /// database's high-water mark of (commit_lsn, seq) are repeats and passed over; rows of a load never touch that mark. Not thread-safe: the
