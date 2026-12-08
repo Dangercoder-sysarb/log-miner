@@ -945,7 +945,10 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
   `MERGE` that inserts a row onto key 2 before it deletes the row that had it (a hash join) gave, on rows the stream never saw, a false `BeforeImage`
   for that delete and then a false `LoadRowNotInStream` for row 2: the verifier allowed for a row that may be there unseen only after a `u` onto a
   key nothing was known about, not after a `c` (138aaa9; tests in `StreamVerifierTests` that fail before).
-* About 120,000 messages/s from a local NATS server and 82 bytes per row of five columns (*measured*, a million rows).
+* About 120,000 messages/s from a local NATS server and 82 bytes per row of five columns (*measured*, a million rows). Remembering emptied keys
+  changed neither (*measured* alternately with the version before, six runs each: 124,000-144,000 messages/s before, 129,000-138,000 after, 81.7
+  bytes per row both); a delete of a million rows the stream never showed, while the table's first load runs, goes at 1.00-1.04 million deletes/s
+  instead of 1.13-1.15 million and holds 36.7 bytes per key.
 * It cannot tell: what happened before a table's first whole load, tables without a key, a lost update that a later one hides in columns that are
   unavailable or were retyped in between, a delete that is missing at the very end of the stream (reported as undecided until the next message), a
   change lost on a key it emptied while a table that emptied more keys before its first load ended than it remembers was not fully checked (it
