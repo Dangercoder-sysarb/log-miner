@@ -41,7 +41,9 @@ spec:
             runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminernostandby
 
         - alert: LogMinerRunsRestarting
-          expr: increase(logminer_runs_failed_total[30m]) > 3
+          # whole runs: increase() extrapolates to the window's edges by up to a scrape interval, and with scrapes every minute 3 runs read as 3.05 to 3.1
+          # and fired. A process younger than a few scrapes is extrapolated further (3 runs in its first 2 minutes read as 4.25: that still fires)
+          expr: floor(increase(logminer_runs_failed_total[30m])) > 3
           labels: { severity: warning }
           annotations:
             summary: "logminer {{ $labels.namespace }}{{ $labels.logminer_server }} ({{ $labels.instance }}): {{ $value | humanize }} runs ended with an error in 30 minutes"

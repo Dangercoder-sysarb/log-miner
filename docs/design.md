@@ -417,7 +417,7 @@ follows [nats.md](nats.md#writing-a-consumer), and `logminer-verify`.
 | What the backup does | What SQL Server does | What logminer does (*measured*) |
 |---|---|---|
 | **Whole-VM restore, Instant Recovery, a disk snapshot put back** | Comes back from older disks. No RESTORE: the recovery fork and the creation time stay, the state database goes back too | Noticed before anything is sent: each database that went back is a gap with a load and goes on as a new stream (a new `source.incarnation`). Nothing lost, no id or position for two changes (below; before the fix 72 of 105 changes were lost without a gap) |
-| Application-aware snapshot: writes frozen for seconds (VSS), recorded as a full backup | Writers wait; `BACKUP ... WITH METADATA_ONLY` is recorded as a full backup (not copy-only), of every database for a whole server, the state database too | Nothing missing, no gap; changes come when the writes are thawed. Frozen longer than 30 s with the state database: the service loses its lease and starts over after the thaw (repetitions) |
+| Application-aware snapshot: writes frozen for seconds, recorded as a full backup (emulated with `SUSPEND_FOR_SNAPSHOT_BACKUP` on Linux, below; no Windows VSS writer was run) | Writers wait; `BACKUP ... WITH METADATA_ONLY` is recorded as a full backup (not copy-only), of every database for a whole server, the state database too | Nothing missing, no gap; changes come when the writes are thawed. Frozen longer than 30 s with the state database: the service loses its lease and starts over after the thaw (repetitions) |
 | Log backups (to NUL: Veeam's "truncate logs"; to files: "backup logs periodically"), or SIMPLE, CHECKPOINT, FULL; BULK_LOGGED | The log is truncated up to SQL Server's oldest unreleased transaction, never beyond (wait REPLICATION) | Nothing missing and no gap, whether the miner runs, lags or is down |
 | Full backup, copy-only or not | Truncates nothing (wait LOG_BACKUP) | Nothing to do |
 | Log backups failing for a long time | The log grows; SQL Server says REPLICATION first, then LOG_BACKUP | Releases go on, the bookmark is kept, no gap once they work again |
@@ -826,7 +826,8 @@ name, `MultiSubnetFailover`): hence a warning, not an error. The warning relies 
 instance is not aware of the cluster, which manages it from outside; what `IsClustered` says there is not measured, and an FCI there may not be reported.
 
 ### Heartbeats
-Optional, off by default (`Heartbeat:IntervalSeconds`, as Debezium's `heartbeat.interval.ms`): a database's stream says how far it has read, also when
+Optional, off by default (`Heartbeat:IntervalSeconds`; Debezium's nearest is `heartbeat.interval.ms`, which works otherwise:
+[below](#debeziums-heartbeats-and-where-logminer-differs)): a database's stream says how far it has read, also when
 nothing of it changes, and a consumer or an alert can tell a quiet database from a stuck one. The claim of a heartbeat: *the log was read through LSN X by
 a read that began at T, and every change committed at or before X that is published at all was acknowledged by the destination before this message*.
 That is progress, not completeness: what is inside a recorded gap is not published. The format and how to use it: [nats.md](nats.md#heartbeats).
@@ -877,6 +878,60 @@ That is progress, not completeness: what is inside a recorded gap is not publish
   after any failure its connection, which is not pooled, is closed, which ends whatever a timeout left (*tested*: `HeartbeatActionQueryTests`). With a
   CDC-enabled table it makes quiet databases publish changes, which also keeps their bookmarks fresh (*Bounded*, above). It writes to every captured
   database.
+
+#### Debezium's heartbeats, and where logminer differs
+
+Read on 2026-12-08 in [debezium/debezium at 878eb3b](https://github.com/debezium/debezium/tree/878eb3b7e88e436f60c5a38d0e99daabaf914538) (main): the
+package `io.debezium.heartbeat`, which is in `debezium-connector-common` now, not in `debezium-core` (`Heartbeat`, `HeartbeatImpl`,
+`HeartbeatFactory`, `DatabaseHeartbeatFactory`, `DatabaseHeartbeatImpl`, `CompositeHeartbeat`); `EventDispatcher`, `SchemaFactory`,
+`AbstractTopicNamingStrategy` and `CommonConnectorConfig`; the SQL Server connector's `SqlServerConnectorTask`,
+`SqlServerChangeEventSourceCoordinator`, `SqlServerStreamingChangeEventSource` and `SqlServerPartition`; the PostgreSQL connector's
+`PostgresStreamingChangeEventSource`; and the sources of the two connectors' documentation
+(`documentation/modules/ROOT/pages/connectors/sqlserver.adoc` and `postgresql.adoc`: the heartbeat properties, PostgreSQL's *WAL disk space
+consumption*), not the rendered site. Nothing of it was run.
+
+* **One heartbeat topic per connector.** `heartbeat.interval.ms` (0: off, the default) sends to `<topic.heartbeat.prefix>.<topic.prefix>`, by default
+  `__debezium-heartbeat.<topic.prefix>`, or to `topic.heartbeat.name`, which several connectors may share. The record's key is a struct with
+  `serverName` (the `topic.prefix`), its value one with `ts_ms` (when it was made), in partition 0; besides, as every Kafka Connect source record, the
+  source partition and offset it was made with (a SQL Server database's: `{server, database}`), which go to Kafka Connect's offsets, not into the
+  message. It names no database and no position for a consumer.
+* **A timer, looked at from the connector's loop.** `emitWithDelay` makes one when the interval has passed since the last one, and none while there is
+  no offset yet; it is put into the queue of change events, behind those read before it. The SQL Server connector asks after a poll that found no
+  change, after a query of the change tables that returned nothing, and after every change event it dispatches; its documentation says heartbeats come
+  only with polls (`poll.interval.ms`). The PostgreSQL connector asks after a read of the replication stream that returned nothing and after every
+  transaction's commit message. The timer is one per task: the SQL Server coordinator polls the databases of a task (`database.names`) in turn with
+  one dispatcher, so after an interval the heartbeat goes to whichever database asks first, not to each (read from the code). A heartbeat is made when
+  the connector has *read* something, not when the destination acknowledged it.
+* **What it is for**, in their documentation: to move the offset. SQL Server: a database whose captured tables do not change for long has its offset
+  in Kafka committed rarely, and a restart sends many change events again. PostgreSQL: with changes only outside the captured tables no offset is
+  committed and the replication slot's confirmed LSN does not move, so WAL is kept; a heartbeat lets the connector send the newest LSN to the
+  database. How Kafka Connect commits those offsets: not read.
+* **The action query** (`heartbeat.action.query`) runs right after a heartbeat (`CompositeHeartbeat`), on a JDBC connection the connector gives it
+  (`DatabaseHeartbeatImpl`; the SQL Server connector a new one): a statement that writes to a heartbeat table, so that a low-traffic database has a
+  change of its own whose LSN the connector receives and acknowledges (PostgreSQL: a low-traffic database next to a busy one on the same server, whose
+  WAL the slot otherwise holds; the table must be in the publication). A failure goes to the connector's handler and is then logged; the SQL Server
+  connector's handler throws a `DebeziumException` ("Could not execute heartbeat action query"), before the log line. What the task does then, and in
+  which database the statement runs when one task captures several: not read.
+
+Where logminer differs, on purpose:
+
+* **Per database, on the database's own subject.** Every heartbeat names its database, incarnation and position (`source.lsn`, `last_commit_lsn`,
+  `read_at`), so a consumer can tell a quiet database from a stuck one, and a dead man's switch is a subscription per database or per server
+  ([nats.md](nats.md#heartbeats)); `logminer_heartbeat_stale_databases` counts those that went silent. With 1,200 databases one heartbeat per
+  connector could not say which one stopped, and one timer per task would not reach each of them every interval.
+* **Made from the pump after acknowledgements, not from a timer after reads.** Debezium's heartbeat moves an offset; logminer's is a statement to
+  consumers: every change committed at or before its LSN that is published at all is in the stream before it. That can only be made after the
+  destination acknowledged those changes, at the end of a read that reached the end of the log, which is also what makes a stuck or faulted stream
+  fall silent by itself. Its acknowledgement moves no position (above): positions are saved from the acknowledgements of changes, and the log is
+  released from those.
+* **Never through a spool with `AckOn=Spooled`.** There an acknowledgement means "on this host's disk", and the claim would be false at the
+  destination; heartbeats are off, and a spool that holds such records refuses them until those are delivered. Debezium's heartbeat goes into the
+  queue with the change events and claims nothing about them.
+* **The action query** runs in every captured database once per interval (Debezium: one statement per heartbeat, on one connection), in the database's
+  context with its identity checked, with a timeout, and is never fatal: failures are counted (`logminer_heartbeat_action_failures_total`,
+  [LogMinerHeartbeatActionFailing](monitoring.md#logminerheartbeatactionfailing)) and logged, and it never leaves a transaction open. Its purpose is
+  the one Debezium's PostgreSQL documentation gives it, on SQL Server: a quiet database gets a captured change, so its position and its bookmark move
+  and the hold check can release its log (*Bounded*, above). It is not needed for a heartbeat: logminer sends those for quiet databases too.
 
 ## 4. Historical loads (snapshots)
 
@@ -1079,7 +1134,7 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
 | `MonitoringTests` (integration) | the real service: log held by REPLICATION shows in size and age on the active instance and on a standby whose active instance is stuck (the lease held), and goes once the standby takes over and releases; a log backup resets the backup age; a gap the engine records itself (a database reverted to a snapshot) is counted in `/metrics` and the health line (it was not: failing test, then the fix); the standby names the held database in its own log; with push off by setting there is no doorbell gauge; **a position beyond the end of the log (a server that went back, the position kept elsewhere): the reconciliation's Broken gap is counted in `/metrics` and the health line, and the new generation goes on** (written with the merge); **a database that went quiet after a catch-up saved in one checkpoint: its log released without a new transaction** (it was held until the next captured change) |
 | `LogHoldsTests` (integration) | the log's one statement with a database snapshot present (it threw for every database before), no backup age for a database that never had a backup, kept through a rename; one or two samples that miss are no break; a new process counts what is held from its first sample |
 | `AvailabilityGroupTests` (integration; partly no server) | the check at the start of every run and every few minutes: each line once per process (every run of a process has the same check), the gauge of the last check; a check that throws, faults, does not answer within its timeout (also when it does not stop when told) or is cut short by the process stopping; a logger that throws; **a run asks again with the databases of the moment (one that came online, one that joined a group), and not after it ended; a check of a run that fails is tried again after the retry and said once until one answers** (found by a review); on the lab, a server without availability groups says nothing and counts 0, a run whose check the server refuses, or which does not come back, starts without waiting for it and publishes before and after, **an included database that is OFFLINE when the run begins is checked and counted, and a second run's gauge is its own (not known while its check does not answer)**; **one without CDC, also OFFLINE and in a group, is neither reported nor counted** (a review); with its harness, **a destination that removes messages by itself is an error at the run's start and in every health line, and one that keeps messages by its limits says nothing** (a review) |
-| `MonitoringRulesTests` (no server) | the alert rules: the `PrometheusRule` has the rules file's groups word for word, every metric a rule names is reported, and with `LOGMINER_PROMTOOL` promtool checks the rules, runs their unit tests (`prometheus-rules.test.yaml`: among them a crash loop, one instance gone among several, the log held across a rollout, the log not sampled, a stalled stream, an old gap after a hole in the samples) and lints `/metrics` |
+| `MonitoringRulesTests` (no server) | the alert rules: the `PrometheusRule` has the rules file's groups word for word, every metric a rule names is reported, and with `LOGMINER_PROMTOOL` promtool checks the rules, runs their unit tests (`prometheus-rules.test.yaml`: every one of the 22 alerts fires in a case of its own with its labels and text and not a minute earlier or at its threshold, a healthy pair fires none; among them a crash loop, one instance gone among several, the log held across a rollout, the log not sampled, a stalled stream, an old gap after a hole in the samples, a database not opened across a takeover, a gap recorded by a process older than an hour; 68 mutants of the rules each failed them; they found `LogMinerRunsRestarting` firing on 3 runs, monitoring.md) and lints `/metrics` |
 | `ReleaseLagTests` | the release lag: from when the oldest releasable position became so until it is released, never shorter, also when more waits than is remembered; what the miner has not made releasable (the bookmark) is not counted |
 | `AvailabilityCheckTests` | what SQL Server's answer about availability groups and failover clustering means: an error per captured database or state database in a group (both counted, the state database once), a warning for a failover cluster instance, an information line when groups are enabled and nothing of logminer's is in one, each once per process; a check that could not be made is a warning and no gauge (section 3, *Availability groups and failover cluster instances*) |
 | `PluginTests` (integration, no server) | a source and a sink of their own project, built against `LogMiner.Abstractions` alone, in the service's host: the standby does not touch the destination, order per stream, heartbeats not counted, a failed run started again, a source's exit code ending the process, probes, `/metrics` and the health line |
@@ -1322,6 +1377,12 @@ began during it was not, at the very start of a stream.
 
 ## 7. Measured end-to-end (lab host, 1,200 databases, 200 transactions/s spread over all of them)
 
+The numbers of this section up to the end of *Off the database host* were written down between 2026-11-24 and 2026-11-26 (`git blame`), on .NET 10:
+the tree targeted `net10.0` (SDK 10.0.101, the container image on `runtime:10.0`) until the move to .NET 11 on 2026-12-06. The latency and CPU
+tables are of the Windows instance on this host, the lab host of the heading (SQL Server on Windows, 1,200 databases); the failover and the repeated
+reads are the lab container's (SQL Server on Linux). None of them was measured again on .NET 11 on the Windows instance; what was measured on .NET 11,
+on the lab, is [below](#latency-and-cpu-before-and-after-this-round-and-net-10-against-net-11-2026-12-08).
+
 Again on 2026-11-25, with everything since (held reads, names and layouts as of the change, receipts, safe positions), log release on, 60 s after the start
 (`--warm-s 60`: the first 45-60 s with 1,200 databases are start-up), 12,001 of 12,001 events and 0 duplicates in every run, versions in turn:
 
@@ -1395,12 +1456,47 @@ after 60 s; run to run, p99 varies between 7 and 14 ms):
 * Probes and metrics: `HealthPort` (`/livez`, `/readyz`, `/metrics`). The standby is ready, too. Liveness fails only for a run that neither works nor ends: what can
   be started over is started over inside the process.
 
+### Latency and CPU before and after this round, and .NET 10 against .NET 11 (2026-12-08)
+
+*This round*: the commits on `next` after master 31aad1e.
+
+Measured on a lab, not on the Windows instance of the numbers above: SQL Server 2022 CU28 on Linux in a Docker container in WSL2
+(8 CPUs, 12 GB, max server memory 10.5 GB), 1,200 databases lmbench_0001..1200 (TDE, FULL with a full backup, CDC tables customers and
+orders, CDC jobs dropped), NATS 2 with JetStream in WSL2, logminer.exe on Windows reaching both through WSL2's localhost forwarding.
+`lab service --also none --release true`: the service captures, polls and checks all 1,200 databases; the load is 50 tx/s for 60 s into
+100 of them (one insert per transaction into dbo.orders, stamped with the time the application issued it). Every build framework-dependent,
+Release, from `git archive` of its commit; the harness the same binary for every run; runs alternating, nothing else running.
+
+Why not the 200 tx/s over 1,200 databases of the numbers above: on this lab the inserts themselves take 8 ms (31 ms at 200 tx/s: commits on
+the WSL2 disk), SQL Server on Linux announces log blocks before they are on disk so reads are repeated (section 2: thousands of "early reads
+repeated" per run), and at 200 tx/s over 1,200 databases its per-database reads fell behind (master delivered 664 of 3,001 events within the
+drain window, neither logminer.exe nor its SQL sessions saturated). The load generator could also not hold more than about 100 connections
+open through WSL2's forwarding. These numbers compare builds with each other; they are not comparable with the Windows instance's.
+
+| build | runtime | runs | events delivered | commit -> consumed p50 | p99 (Linux's repeated reads) | logminer.exe, % of one core |
+|---|---|---|---|---|---|---|
+| master 31aad1e | .NET 10.0.1 | 3 | all, no duplicate | 3.1 ms | 3.3 s | 15.1 |
+| this round, adcfe9e | .NET 10.0.1 | 3 (+5) | all, no duplicate | 2.9 ms | 3.3 s | 14.0 (13.4 - 17.3 in the later runs) |
+| this round on .NET 11, 99c7511 | .NET 11.0.0 | 3 (+5) | all, no duplicate | 2.6 ms | 4.5 s (range 3.3 s: noise) | 24.8 (21.9 - 23.7 in the later runs) |
+| adcfe9e rolled forward onto .NET 11 | .NET 11.0.0 | 3 | all, no duplicate | 3.2 ms | 4.7 s | 27.2 |
+| 99c7511 with DOTNET_ThreadPool_UnfairSemaphoreSpinLimit=0 | .NET 11.0.0 | 2 | all, no duplicate | 2.9 ms | 4.6 s | 14.9 |
+| adcfe9e with the same | .NET 10.0.1 | 2 | all, no duplicate | 2.7 ms | 2.9 s | 12.2 |
+| next with the spin limit in its runtime configuration (the shipped form) | .NET 11.0.0 | 3, against 99c7511 x3 alternating | all, no duplicate | 2.9 ms (99c7511: 3.1) | 2.1 s (3.5) | 13.5 (99c7511: 31.1 in the same session) |
+
+- The round's work did not make the miner slower or costlier: master and adcfe9e are the same within noise (latency and CPU).
+- .NET 11 did not change the latency; it costs about 9 points of a core more at this load, and it is the runtime, not the code: adcfe9e's own
+  binaries on the .NET 11 runtime cost the same. Idle thread-pool workers spin longer before they sleep on .NET 11, and the service wakes every
+  few milliseconds (dispatch 4 ms, hot polls 5 ms); with the spin limit at 0 the cost is back at .NET 10's, the latency the same. The service
+  now sets `System.Threading.ThreadPool.UnfairSemaphoreSpinLimit` to 0 in its runtime configuration (LogMiner.Service.csproj).
+- The p99 on this lab is Linux's repeated early reads (seconds), the same path in every build, and noisy run to run (one build's three runs
+  spread 3.3 s); it says nothing about Windows, where section 7's p99 was 7-9 ms.
+
 ### One active pod and a standby, or several active ones?
 
 One pod captures an instance; the other waits. Spreading the databases over several active pods is possible, but at the load measured here it buys
 nothing and costs safety:
 
-* **The work does not need it.** 1,200 databases at 200 tx/s take 12-16 % of one core in `logminer` and 5-6 % in its SQL sessions (*measured*,
+* **The work does not need it.** 1,200 databases at 200 tx/s take 12-16 % of one core in `logminer` and 5-6 % in its SQL sessions (*measured* on .NET 10,
   section 7); 1,000 tx/s kept p50 at 3.7 ms (*measured*, `lab e2e`). What one database can push is one round trip per message, whichever pod
   reads it. CPU at 1,000 tx/s and beyond, and one pod's ceiling, were **not measured**.
 * **Scaling out does not make SQL Server's share smaller.** Every change is read once whoever reads it, and each active pod adds what a miner
@@ -1477,7 +1573,8 @@ pod can read (not measured yet), or when the ~20 s catch-up after a takeover mat
   * The state database restored from an older backup: repetitions, or a gap with a load (whose reason says "someone else released the log" and that a
     state database restored from an older backup looks the same: then it was the miner itself, before the restore). Lost: create it again, empty; the
     service resumes from SQL Server's own replication state.
-  * Snapshot freezes (VSS): nothing to do. One that holds the whole server longer than 30 s restarts the service's run (critical lines in its
-    log, then repetitions).
+  * Snapshot freezes: nothing to do. One that holds the whole server longer than 30 s restarts the service's run (critical lines in its log, then
+    repetitions). Measured with SQL Server 2022's `SUSPEND_FOR_SNAPSHOT_BACKUP` on Linux (section 3, *Snapshot freezes*), not with a Windows VSS
+    writer: that was not run.
   * An active process that is suspended (not its host) keeps its lease: the standby waits until it ends. Liveness probes or a watchdog end it; SQL
     Server does not.

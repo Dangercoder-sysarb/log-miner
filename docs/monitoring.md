@@ -359,6 +359,10 @@ Runs end with an error again and again. Each starts over from the saved position
   to 8-30 s). So one restart with some downtime fires this alert (more than 3 in 30 minutes), and it clears by itself; no change was lost or detected
   in any of them. The next run notices nothing (*tested*, `WholeServerRestoreTests`); after a restore it records a gap for each database that went back
   ([LogMinerGapRecorded](#logminergaprecorded)). Again and again: SQL Server restarting again and again, which its own log shows.
+* The rule counts whole runs, `floor(increase(logminer_runs_failed_total[30m])) > 3`. `increase()` extrapolates to the edges of its window by up to a
+  scrape interval, so with scrapes every minute 3 runs read as 3.05 to 3.1, and the rule without `floor` fired on 3 (found by the rules' tests: the
+  counter of a process that had failed runs before; 3.05 for a counter at 0, evaluated between two scrapes, *measured* with promtool). In a process
+  younger than a few scrapes the extrapolation is larger: 3 runs in its first 2 minutes read as 4.25 (*measured* with promtool), and that still fires.
 
 ### LogMinerGapRecorded
 
@@ -616,11 +620,15 @@ gauge with push off; the log of a database that went quiet after a catch-up save
 `PluginTests` (failed runs counted in `logminer_runs_failed_total`), `LogHoldsTests` (the statement with a database snapshot present; no backup age without a backup, kept through
 a rename; one or two samples that miss are no break; a new process counts what is held from its first sample), `MonitoringRulesTests` and promtool (the
 rules, among them a crash loop, one instance gone among several, the log held across a rollout, the log not sampled, a stalled stream, an old gap after
-a hole in the samples), `ReleaseLagTests` (the release lag, three mutants caught; what waits for the next captured change is not counted).
+a hole in the samples; every one of the 22 alerts fires in a case of its own with its labels and text, and does not one minute earlier or at its
+threshold; a standby's leftover value does not count; a database not opened across a takeover does not start the 30 minutes over; a heartbeat or an
+action query that failed once does not fire; a gap recorded by a process older than an hour fires by the increase alone; a healthy pair fires none;
+68 mutants of the rules, one at a time, each failed the tests), `ReleaseLagTests` (the release lag, three mutants caught; what waits for the next captured change is not counted).
 
 *Not measured or not done*: an OpenTelemetry Collector and its Prometheus exporters (only Prometheus' own OTLP receiver), export over gRPC (only
 http/protobuf was sent end to end), the components on a real cluster with the Prometheus Operator (kustomize 5.8.3 builds them), the alerts in
-Alertmanager, the container image with the OpenTelemetry packages (not built here), 1,200 databases (the lab has a few: the sampler filling in for a slow
+Alertmanager, OTLP from the container image (the image is built now and its self-test passed against the lab, `logminer:net11-final` of 99c7511 on
+2026-12-08, but its OTLP export was not exercised: the measurement above is not of the image), 1,200 databases (the lab has a few: the sampler filling in for a slow
 round of bookmark checks is not tested at that size), SQL Server on Windows. `LogMinerStreamStalled`'s 5 minutes: one read and publish is bounded by
 `MaxRowsPerRead` rows (read from the code), but how long the largest legitimate one takes (a transaction of millions of rows published at once) is not
 measured; nor is it measured that a JetStream destination that stops acknowledging trips `LogMinerSinkUnhealthy` (the sink breaks such a connection
