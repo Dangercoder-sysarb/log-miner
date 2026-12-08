@@ -162,8 +162,8 @@ each with a runbook: [docs/monitoring.md](docs/monitoring.md).
 
 ## Historical loads
 
-Request one with a row in the state database. It runs inside the database's live stream: no table lock, no long
-transaction, resumable. Rows arrive as `op: "r"` events, in order with the changes, between two `op: "l"` markers (a consumer that does not need them passes over
+Request one with a row in the state database. It runs inside the database's live stream: no long transaction, resumable, and no table
+lock, except for one chunk's reading when transactions on the table made that chunk be read again three times in a row (docs/design.md, section 4). Rows arrive as `op: "r"` events, in order with the changes, between two `op: "l"` markers (a consumer that does not need them passes over
 them; what it holds and a whole load did not mention is gone from the table):
 
 ```sql

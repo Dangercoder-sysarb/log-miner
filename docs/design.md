@@ -1078,8 +1078,8 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
   load's marker that is the database's first message in the stream makes the transaction after it count as whole, though it may sit inside it
   (a capture that starts again publishes the begin of a running load before the transaction it had published in part, and the destination's
   duplicate window drops the part that comes again, while the first copy of that part went with the stream's head): a false difference, in a
-  stream that begins exactly there; taking every first transaction for one that may lack its beginning cost what 20 of the hand-written stories
-  show, so it is not done. (The first two were found with the merge of 138aaa9 into the
+  stream that begins exactly there; taking every first transaction for one that may lack its beginning made 21 of the verifier's tests fail
+  (stories that begin with a load's marker, and told a loss in the transaction after it), so it is not done. (The first two were found with the merge of 138aaa9 into the
   corrections above, the second for a move too: a before image of no row that can be there passed, or showed only at the next load as another
   kind, and a lost insert on a key that can hold no row passed without a word. A review of heapkey found the same where the row unseen left before
   a row came, and that a before image on a key the transaction had emptied passed, or with the first load running was settled by the next load's
