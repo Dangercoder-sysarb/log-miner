@@ -50,7 +50,7 @@ public class CapturePipelineProperties
             "ddl", "ddl-in-transaction", "ddl-rolled-back", "ddl-during-catalog-read", "crash-behind-ddl", "hidden-change",
             "foreign-release", "gap", "resumed-after-truncation", "engine-forgets",
             "checkpoint-while-preparing", "fault-while-preparing", "crash-while-preparing", "nothing-left-of-it", "power-failure-with-loss", "rewound-to-safe",
-            "settled-in-block", "refused-in-block", "load-arrived-whole",
+            "settled-in-block", "refused-in-block", "load-arrived-whole", "chunk-read-again", "chunk-read-locked", "load-ended-after-reading-again",
             "heartbeat", "heartbeat(spool)", "heartbeats-fail", "heartbeat-failed, stream on", "latest-silent-catch-up", "pump-while-a-heartbeat-is-unanswered",
             "spool-spooled-to-delivered", "spool-delivered-to-spooled",
             "compared-on-restart", "destination-lost-before-safe", "rewound-beyond-safe", "lost-receipt(spool)",
@@ -827,6 +827,73 @@ public class CapturePipelineProperties
         finally { t.Sink.Shutdown(); }
     }
 
+    /// <summary>
+    /// A transaction that brings a row onto a key and takes it away again commits while every chunk of a load is read. Each reading was discarded and the
+    /// chunk read again at once, without end and without a word, holding the load and every load queued behind it (a review of 40ff5e8). Now the first
+    /// <see cref="TableSnapshot.MaxReadsAgain"/> readings of a chunk in a row are read again and counted, and the next one takes a shared lock on the
+    /// table, which no change commits through: the load ends, and what was delivered makes the table.
+    /// </summary>
+    [Fact]
+    public void A_load_ends_when_its_chunks_are_read_again_at_every_reading_that_does_not_lock_the_table()
+    {
+        using var t = new Tenant(5);
+        for (var i = 0; i < 7; i++) t.Work();
+        t.Db.DuringChunkRead = after => t.Db.CommitCameAndLeft(after);
+        var load = new TableSnapshot(SimulatedLog.Layout, "load1", 3) { RetryDelay = TimeSpan.FromMilliseconds(1) };
+        t.Capture.RequestSnapshot(load);
+        var sw = Stopwatch.StartNew();
+        while (!load.Done && sw.Elapsed < TimeSpan.FromSeconds(10)) { t.Pump(); t.Save(); }
+        Assert.True(load.Done && !load.Failed,
+            $"the load did not end in 10 s: {load.ReadsAgain} reading(s) discarded, {load.Chunks} chunk(s) acknowledged, {t.Db.LockedChunkReads} read under the table's lock, error {load.Error}");
+        // 7 rows in chunks of 3: three chunks, each read three times and then under the lock
+        Assert.Equal((3, 9, 3, 3), (load.Chunks, load.ReadsAgain, load.LockedReads, t.Db.LockedChunkReads));
+        Assert.Equal(9, t.Capture.ChunksReadAgain);
+        Assert.Contains(Notices(t.Capture), n => n.Contains("is read again", StringComparison.Ordinal) && n.Contains("load1", StringComparison.Ordinal));
+        t.Db.DuringChunkRead = null;
+        t.Pump();
+        Assert.Equal(string.Join(",", t.Db.Committed.Select(kv => $"{kv.Key}={kv.Value}")), string.Join(",", Replica(t.Sink.Stored).Select(kv => $"{kv.Key}={kv.Value}")));
+    }
+
+    private static List<string> Notices(DatabaseCapture capture)
+    {
+        var notices = new List<string>();
+        while (capture.TryTakeNotice(out var notice)) notices.Add(notice);
+        return notices;
+    }
+
+    /// <summary>What a consumer of the docs makes of what was delivered (first delivery of each message, in order): changes and a load's rows applied, and
+    /// at the end of a load that arrived whole what it neither read nor saw changed deleted.</summary>
+    private static SortedDictionary<int, int> Replica(IEnumerable<SinkMessage> stored)
+    {
+        var replica = new SortedDictionary<int, int>();
+        var seen = new HashSet<string>();
+        var loads = new Dictionary<string, (HashSet<int> Mentioned, HashSet<int> Loaded)>();
+        foreach (var m in stored)
+        {
+            if (!seen.Add(m.MessageId)) continue;
+            using var doc = JsonDocument.Parse(m.Payload);
+            var root = doc.RootElement;
+            var op = root.GetProperty("op").GetString();
+            if (op == "h") continue;
+            var load = root.GetProperty("source").TryGetProperty("snapshot", out var x) ? x.GetString() : null;
+            if (op == "l")
+            {
+                var marker = root.GetProperty("load");
+                if (marker.GetProperty("phase").GetString() == "begin") { loads[load!] = ([], []); continue; }
+                if (!loads.Remove(load!, out var whole) || marker.GetProperty("rows").GetInt64() > whole.Loaded.Count) continue;
+                foreach (var k in replica.Keys.Where(k => !whole.Mentioned.Contains(k)).ToList()) replica.Remove(k);
+                continue;
+            }
+            var image = root.GetProperty(op == "d" ? "before" : "after");
+            var id = image.GetProperty("id").GetInt32();
+            foreach (var (_, l) in loads) l.Mentioned.Add(id);
+            if (op == "d") { replica.Remove(id); continue; }
+            replica[id] = image.GetProperty("v").GetInt32();
+            if (op == "r" && loads.TryGetValue(load!, out var its)) its.Loaded.Add(id);
+        }
+        return replica;
+    }
+
     private static T Sync<T>(Func<Task<T>> f) => LogMiner.Tests.Blocking.Run(f);
     private static void Sync(Func<Task> f) => LogMiner.Tests.Blocking.Run(f);
 
@@ -1046,18 +1113,22 @@ public class CapturePipelineProperties
         /// <summary>The next n chunk reads fail (lock timeout, ...).</summary>
         public int FailChunkReads { get; set; }
 
-        public async Task<SnapshotChunk> ReadChunkAsync(TableLayout table, object?[]? afterKey, int chunkSize, CancellationToken ct)
+        /// <summary>Chunks read under the table's lock.</summary>
+        public int LockedChunkReads { get; private set; }
+
+        public async Task<SnapshotChunk> ReadChunkAsync(TableLayout table, object?[]? afterKey, int chunkSize, bool lockTable, CancellationToken ct)
         {
             await Task.Yield();
             if (FailChunkReads > 0) { FailChunkReads--; throw new TimeoutException("simulated lock timeout"); }
+            if (lockTable) LockedChunkReads++;
             var low = End();
             var after = afterKey is null ? int.MinValue : (int)afterKey[0]!;
-            DuringChunkRead?.Invoke(after);                  // commits before the rows are read
+            if (!lockTable) DuringChunkRead?.Invoke(after);  // commits before the rows are read (none under the table's lock: they wait for it)
             var rows = _committed.Where(kv => kv.Key > after).Take(chunkSize)
                 .Select(kv => new LogMiner.Rows.RowImage(table, [kv.Key, kv.Value])).ToList();
-            DuringChunkRead?.Invoke(after);                  // commits after the rows were read: the chunk now holds older values
+            if (!lockTable) DuringChunkRead?.Invoke(after);  // commits after the rows were read: the chunk now holds older values
             var high = End();
-            return new SnapshotChunk { Table = table, Low = low, High = high, Rows = rows, LastKey = rows.Count == 0 ? null : [rows[^1].Values[0]] };
+            return new SnapshotChunk { Table = table, Low = low, High = high, Rows = rows, LastKey = rows.Count == 0 ? null : [rows[^1].Values[0]], Locked = lockTable };
         }
 
         /// <summary>A block is closed when it is full or written to disk, and what a read returns is on disk: nothing is added to a block that was read
@@ -1103,6 +1174,19 @@ public class CapturePipelineProperties
             Commit(t);
         }
 
+        /// <summary>A transaction in which a row comes onto a key and a row leaves it later: on the first row above <paramref name="afterKey"/> (a row of
+        /// the chunk being read) "d K, c K, d K, c K", deleted and inserted again twice, so the row stays with another value; without such a row "c K, d K",
+        /// a row inserted and deleted again. A chunk that it commits while being read is read again, the first because its key is among the chunk's rows,
+        /// the second because the simulated table's layout does not say its key is the clustered index.</summary>
+        public void CommitCameAndLeft(int afterKey = int.MinValue)
+        {
+            var id = _rows.Where(r => r.Key > afterKey && r.Value.Value is not null && r.Value.Lock is null).Select(r => r.Key).Order().FirstOrDefault();
+            var t = BeginTxn();
+            if (id == 0) { Insert(t, untracked: false); DeleteRow(t, _nextId - 1); }
+            else { DeleteRow(t, id); Insert(t, untracked: false, id); DeleteRow(t, id); Insert(t, untracked: false, id); }
+            Commit(t);
+        }
+
         /// <summary>A transaction that changes the captured table and undoes it before it commits (a rollback to a savepoint): replicated, and it
         /// publishes nothing.</summary>
         public void CommitWithoutAChange()
@@ -1142,9 +1226,9 @@ public class CapturePipelineProperties
         public void CommitOp(TestCase tc) { if (Pick(tc) is { } t) Commit(t); }
         public void AbortOp(TestCase tc) { if (Pick(tc) is { } t) Abort(t); }
 
-        private void Insert(Txn t, bool untracked)
+        private void Insert(Txn t, bool untracked, int? key = null)
         {
-            var id = _nextId++;
+            var id = key ?? _nextId++;
             var v = _nextValue++;
             var au = untracked ? UntrackedAu : Au;
             if (!untracked) { _rows[id] = (v, t.Xid); t.Replicated++; }
@@ -1479,6 +1563,8 @@ public class CapturePipelineProperties
 
         private readonly StartPosition _start;
         private int _snapshotCount;
+        /// <summary>Every load requested, for the coverage of the ones read again.</summary>
+        private readonly List<TableSnapshot> _loadsMade = [];
         private string? _lastFault;
 
         private readonly int _finalFailures;
@@ -2594,8 +2680,12 @@ public class CapturePipelineProperties
             Cover("snapshot-requested");
         }
 
-        private static TableSnapshot NewSnapshot(string id, int chunkSize) =>
-            new(SimulatedLog.Layout, id, chunkSize) { RetryDelay = TimeSpan.FromMilliseconds(1), MaxConsecutiveFailures = 4 };
+        private TableSnapshot NewSnapshot(string id, int chunkSize)
+        {
+            var load = new TableSnapshot(SimulatedLog.Layout, id, chunkSize) { RetryDelay = TimeSpan.FromMilliseconds(1), MaxConsecutiveFailures = 4 };
+            _loadsMade.Add(load);
+            return load;
+        }
 
         /// <summary>Chunk reads fail for a while (fewer times in a row than the load tolerates).</summary>
         [Rule]
@@ -2612,10 +2702,14 @@ public class CapturePipelineProperties
             var insert = tc.Draw(Generators.Booleans(), "insertDuringChunkRead");
             var mutate = tc.Draw(Generators.Booleans(), "mutateChunkRowDuringChunkRead");
             var delete = tc.Draw(Generators.Booleans(), "deleteInsteadOfUpdate");
-            _db.DuringChunkRead = !insert && !mutate ? null : after =>
+            // a transaction that brings a row onto a key and takes it away again, at every reading that does not lock the table: the chunk is read again
+            // each time, until it is read under the table's lock (before, the model had no such transaction and said nothing of a chunk read again)
+            var cameAndLeft = tc.Draw(Generators.Booleans(), "insertAndDeleteDuringChunkRead");
+            _db.DuringChunkRead = !insert && !mutate && !cameAndLeft ? null : after =>
             {
                 if (mutate) _db.MutateCommittedRow(delete, after);
                 if (insert) _db.CommitNewInsert();
+                if (cameAndLeft) _db.CommitCameAndLeft(after);
             };
         }
 
@@ -2745,6 +2839,9 @@ public class CapturePipelineProperties
                 if (!more) Thread.Sleep(1);
             }
             CheckDelivered(complete: true);
+            if (_loadsMade.Any(l => l.ReadsAgain > 0)) Cover("chunk-read-again");
+            if (_loadsMade.Any(l => l.LockedReads > 0)) Cover("chunk-read-locked");
+            if (_loadsMade.Any(l => l is { Done: true, Failed: false, ReadsAgain: > 0 })) Cover("load-ended-after-reading-again");
             // also when log was gone before the first position: what was published before it may be in the destination's copy (a delete that is gone behind
             // an insert that was published). Without that, the model met a change lost without a gap only when a load had been asked for as well
             if (_gaps.Count > 0 || _start == StartPosition.Latest || _snapshotCount > 0 || _db.GoneBeforeStart.Count > 0) CheckReplica();

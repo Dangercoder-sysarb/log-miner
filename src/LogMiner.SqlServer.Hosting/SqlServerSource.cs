@@ -362,7 +362,8 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
                 HeartbeatStale: beats > TimeSpan.Zero && now - (c.LastHeartbeatAt ?? c.Started) > 3 * beats, PublishLag: c.PublishLag, PublishLagAt: c.PublishLagAt)).ToArray();
             var numbers = new EngineNumbers(engine.NotOpened.Count, captures.Count(c => c.UntrackedTables.Count > 0), engine.ForeignReleases.Count, engine.AuditProblem is not null,
                 settings.Signal.Push ? signal is { Pushing: true } : null, signal?.Pushed, signal?.FoundByAudit, engine.BellRetries, settings.ReleaseLog ? LongestReleaseWait(captures)?.Lag ?? TimeSpan.Zero : null,
-                _leaseAcquired, engine.LongestPump?.Since ?? TimeSpan.Zero, engine.NotCompared.Count, Volatile.Read(ref _inGroup) is var inGroup and >= 0 ? inGroup : null);
+                _leaseAcquired, engine.LongestPump?.Since ?? TimeSpan.Zero, engine.NotCompared.Count, Volatile.Read(ref _inGroup) is var inGroup and >= 0 ? inGroup : null,
+                engine.Totals.ChunksReadAgain, engine.Totals.ChunksReadLocked);
             var metrics = EngineMetrics(numbers);
             // with spooled acknowledgements there are no heartbeat messages, but the action query runs all the same
             var actions = settings.Heartbeat.IntervalSeconds > 0 && !string.IsNullOrWhiteSpace(settings.Heartbeat.ActionQuery);
@@ -396,8 +397,11 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
     /// <param name="NotCompared">Captured databases the destination said nothing comparable of at their take-over (<see cref="CaptureEngine.NotCompared"/>).</param>
     /// <param name="InAvailabilityGroup">Databases of logminer's in an availability group at the run's last check (<see cref="AvailabilityGroupCheck"/>): those it
     /// captures or should capture, and the state database; null: no check has answered in this run, or the last one did not.</param>
+    /// <param name="LoadChunksReadAgain">Chunks of historical loads whose reading was discarded to read them again, in this run (<see cref="CaptureTotals"/>).</param>
+    /// <param name="LoadChunksReadLocked">Chunks of historical loads read under a shared lock on their table, in this run.</param>
     internal sealed record EngineNumbers(int NotOpened, int Untracked, int ForeignReleases, bool ReleaseBlocked, bool? Pushing, long? Pushed, long? FoundByAudit, long EarlyReads,
-                                         TimeSpan? ReleaseLag, DateTimeOffset? LeaseAcquired, TimeSpan? StreamWait = null, int NotCompared = 0, int? InAvailabilityGroup = null);
+                                         TimeSpan? ReleaseLag, DateTimeOffset? LeaseAcquired, TimeSpan? StreamWait = null, int NotCompared = 0, int? InAvailabilityGroup = null,
+                                         long LoadChunksReadAgain = 0, long LoadChunksReadLocked = 0);
 
     /// <summary>The engine's metrics, as /metrics names them, while it captures.</summary>
     internal static List<SourceMetric> EngineMetrics(EngineNumbers e)
@@ -419,6 +423,12 @@ public sealed class SqlServerSource(SqlServerSourceSettings settings, string con
         if (e.Pushed is { } pushed) metrics.Add(new("doorbell_flushes_total", MetricType.Counter, "pushed log flushes", pushed, Unit: "{flush}"));
         if (e.FoundByAudit is { } found) metrics.Add(new("doorbell_found_by_audit_total", MetricType.Counter, "log writes the audit found before the push", found, Unit: "{write}"));
         metrics.Add(new("early_reads_total", MetricType.Counter, "reads repeated because a pushed block was not on disk yet", e.EarlyReads, Unit: "{read}"));
+        // a load whose chunks are read again and again says so here and in the log (before, only a request staying "running" did); no label per database or
+        // table, as for every number here: the log line names them
+        metrics.Add(new("load_chunks_read_again_total", MetricType.Counter, "chunks of historical loads read again: a transaction committed while the chunk was read brought a row onto a key "
+            + "and took one away, or changed a row whose key is not known", e.LoadChunksReadAgain, Unit: "{chunk}"));
+        metrics.Add(new("load_chunks_read_locked_total", MetricType.Counter, "chunks of historical loads read under a shared lock on their table after readings discarded in a row: "
+            + "the table's writers waited for that reading", e.LoadChunksReadLocked, Unit: "{chunk}"));
         if (e.ReleaseLag is { } lag)
             metrics.Add(new("release_lag_max_seconds", MetricType.Gauge, "the longest a saved position the miner made releasable has waited to be released (normally up to two release intervals)",
                 lag.TotalSeconds, Unit: "s"));

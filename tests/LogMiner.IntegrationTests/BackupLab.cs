@@ -648,7 +648,7 @@ internal static class TableOracle
         await conn.OpenAsync();
         var schema = await SchemaLoader.LoadAsync(conn, await ThrowawayLab.RefAsync(db), CaptureScope.CdcTrackedTables, null, new HashSet<long>(), CancellationToken.None);
         var layout = schema.Tables.First(l => $"{l.Schema}.{l.Table}" == table);
-        var chunk = await new SqlSnapshotSource(TestServer.ConnectionString()).ReadChunkAsync(layout, null, 1_000_000, CancellationToken.None);
+        var chunk = await new SqlSnapshotSource(TestServer.ConnectionString()).ReadChunkAsync(layout, null, 1_000_000, lockTable: false, CancellationToken.None);
         var rows = new Dictionary<string, Dictionary<string, string>>();
         foreach (var r in chunk.Rows)
         {

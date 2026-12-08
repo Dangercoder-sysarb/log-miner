@@ -935,8 +935,8 @@ Where logminer differs, on purpose:
 
 ## 4. Historical loads (snapshots)
 
-Watermark chunking, as in Netflix DBLog, run inside each database's ordered stream. No table lock, no long transaction, no
-second pipeline:
+Watermark chunking, as in Netflix DBLog, run inside each database's ordered stream. No long transaction, no second pipeline, and no
+table lock, except for a chunk read again three times in a row (below):
 
 1. One round trip reads the log end **L**, then `TOP (n)` rows after the last key `WITH (READCOMMITTEDLOCK)`, then the log
    end again (**H**).
@@ -961,12 +961,34 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
   in it, the chunk is read again (as for a change whose key is not known). On a heap, two rows alike that exchange their keys publish what one row
   moved there and back publishes, an alike shift what one row moved on twice, a `MERGE` that inserts (or moves) a row alike the one it deletes what an
   insert (a move) deleted again: a consumer whose copy lacked the rows ended without one, and nothing said so (a review of heapkey; before, the
-  consumer recipe said only the alike exchange could not be told). Read again, the chunk's rows come after those changes. Only where the key is
-  among the chunk's rows, or the transaction shows a key that is not the clustered index (a `u` that moves a row, or a second row arriving on a key
-  before one left it, where the key may have been empty when the chunk was read): inserts and deletes of keys the chunk did not read, the usual way
-  of a clustered key, never hold a load up. A table where such transactions commit during every chunk's reading would not get on, as for changes
-  whose key is not known (`LoadChunkTests`; *measured* in `KeyChangeTests`: the first loads of the heap and of the table clustered on another column
-  are read again, those of the clustered key and of the unique column not).
+  consumer recipe said only the alike exchange could not be told). Read again, the chunk's rows come after those changes. Where the key is the
+  clustered index (`sys.indexes`: the key's index is index 1) only where the key is among the chunk's rows, or the transaction shows a key that is not
+  the clustered index (a `u` that moves a row, or a second row arriving on a key before one left it): two rows never share a clustered key and a scan
+  in key order meets each key once, so inserts and deletes of keys the chunk did not read never hold a load up. Where it is not (a heap, a table
+  clustered on other columns), for every such transaction in [L, H), whatever the chunk read: the row that comes onto a key and the row that leaves
+  it are two rows at two places, and a scan in physical order (a table scan and a sort, an ordinary plan for `TOP (n) ... ORDER BY` on a heap) can
+  pass the place of the one before the transaction and reach the place of the other after it, meeting neither, so the chunk lacks a key the table
+  had all along. Found by a review of 40ff5e8 (by reading, and a model of the scan); *measured* on the lab (CU28 on Linux,
+  `LoadReadAgainTests.A_chunk_whose_scan_met_neither_row_of_a_key_a_MERGE_replaced_is_read_again_and_the_copy_has_the_row`): a `MERGE` on a heap
+  inserts a row 2 alike the row 2 it deletes, logged insert first; the new row lands in a free slot of a page the scan has passed, the scan waits for
+  a lock on the next row of that page, the old row is on the next page and gone when the scan comes to it. The chunk had 302 rows and no key 2, the
+  table 303; on 6b33963 the chunk's rows went out and the docs' consumer, whose copy began empty, ended without row 2, without a word. Now the chunk
+  is read again and the copy has it. Before, such a chunk was read again only where it held the key (`LoadChunkTests`; *measured* in
+  `KeyChangeTests`: the first loads of the heap and of the table clustered on another column are read again, those of the clustered key and of the
+  unique column not, as now).
+* **A chunk read again too often:** a table where such transactions commit during every reading would not get on, and since a database loads one
+  table at a time, neither would the tables queued behind it, nor the loads of later gaps; a restart starts the load over and meets the same table.
+  Before, nothing said so: each reading was discarded and the chunk read again at once, with nothing to see but a request staying `running` (a review
+  of 40ff5e8; `A_load_ends_when_its_chunks_are_read_again_at_every_reading_that_does_not_lock_the_table` fails on 6b33963: the load did not end in
+  10 s). Now the first reading discarded is read again at once, the second after the retry delay (1 s), and after three in a row the chunk is read
+  under a shared lock on the table, taken before L is read and held until after H (`TABLOCK, HOLDLOCK` in a transaction, `DEADLOCK_PRIORITY LOW`):
+  every transaction that changed the table committed before L, none commits before H, and nothing makes that reading be read again. Its cost: the
+  table's writers wait for one chunk's reading. The lock waits 1 s at most (a request that waits holds up the writers that ask after it); one that
+  times out fails the reading as any failure does, with the backoff, and after about half an hour of them the table's load fails, the request ends
+  `partial`, and the log says so (an error). No row is given up on the way: a chunk is emitted only from a reading nothing voided. What an operator
+  sees: `logminer_load_chunks_read_again_total` and `logminer_load_chunks_read_locked_total` move, and the log has a warning naming the database,
+  the load and the table, at most one a minute per database (monitoring.md, *Historical loads*). Nothing to do for a load that gets on; a table whose
+  writers cannot spare the lock is loaded when it is quieter (request it again).
 * **Errors:** a failing chunk read (lock timeout, dropped table) never faults the stream. The load retries with backoff and
   fails on its own after 5 consecutive failures (about half an hour of what the server reports: locks, deadlocks, maintenance). A load that
   did not deliver everything is an error in the log, not information.
@@ -1091,7 +1113,7 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
 | `RowDecoderProperties` | random layouts × values decode exactly; arbitrary bytes only raise decoder exceptions |
 | `TransactionAssemblerProperties` (stateful) | interleaved transactions, savepoints, aborts → exactly the committed effects, commit order, restart LSN |
 | `SpoolProperties` (stateful) | sends, replays, remote failures (stored / not stored / half / throw), **asynchronous outcomes reported late**, restarts, **crashes before fsync with torn tails + garbage** → no phantoms, per-stream order, every acknowledged message delivered |
-| `CapturePipelineProperties` (stateful) | the capture + checkpoint coordinator (± spool) against a simulated log with replication-accurate truncation and error-9005 behaviour, faulty sink, crashes, saves interleaved with pumps, **`Latest` starts over existing history, historical loads with commits, updates and deletes landing inside chunk windows, failing chunk reads and lost chunk sends, DDL (rebuilds, new physical columns; inside transactions, rolled back, racing the catalog read), undo of changes that were never captured, log released by someone else** → gaps are never silent and never invented; every committed change delivered once (after dedupe), correct images, commit order, no gap once a stream has started; a replica built from stream + snapshot events equals the committed table; `sp_repldone` never beyond the durable checkpoint, **and only at a commit (the simulated server refuses another position beyond what is released, as SQL Server does)** |
+| `CapturePipelineProperties` (stateful) | the capture + checkpoint coordinator (± spool) against a simulated log with replication-accurate truncation and error-9005 behaviour, faulty sink, crashes, saves interleaved with pumps, **`Latest` starts over existing history, historical loads with commits, updates and deletes landing inside chunk windows, a row brought onto a key and taken away inside them (chunks read again, then under the table's lock: coverage `chunk-read-again`, `chunk-read-locked`, `load-ended-after-reading-again`; a load whose every unlocked reading is voided ends, which it did not on 6b33963), failing chunk reads and lost chunk sends, DDL (rebuilds, new physical columns; inside transactions, rolled back, racing the catalog read), undo of changes that were never captured, log released by someone else** → gaps are never silent and never invented; every committed change delivered once (after dedupe), correct images, commit order, no gap once a stream has started; a replica built from stream + snapshot events equals the committed table; `sp_repldone` never beyond the durable checkpoint, **and only at a commit (the simulated server refuses another position beyond what is released, as SQL Server does)** |
 | `EngineRoundTripProperties` (integration) | **the real engine as oracle**: random DML over every supported type on fresh TDE + CDC databases; a replica rebuilt from the published JSON equals `SELECT *` after every step, across log backups, `sp_repldone`, key changes and restarts; **historical loads emit every row once, byte-identical to its stream image** |
 | `HistoricalLoadTests` (integration) | `Latest` start over 300 existing rows + 3 concurrent writers (insert / update / delete) during a load with chunks of 1, 3 and 17 rows → the replica built from all events equals the table |
 | `SchemaEvolutionProperties` (integration) | **the real engine as oracle for DDL**: random add / drop / alter column, rebuilds, re-clustering, rolled-back DDL and row changes, while the miner lags, restarts, loses its sink and truncates the log; heaps, non-unique clustered keys, row versioning, accelerated database recovery → every change is delivered once, in order, with exactly the columns and values the row had at that moment |
@@ -1123,7 +1145,8 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
 | `SelfTestTests` (integration) | passes here, leaves nothing behind, never drops a database it did not create |
 | `StreamVerificationTests` (integration) | tables against the stream, end to end, with `logminer-verify`: nothing differs, and every event that is taken away is noticed |
 | `KeyChangeTests` (integration) | **key changes as published**, TDE on: a heap and a table clustered on another column, with a nonclustered primary key, publish a `u` with two keys (one row, an exchange, alike rows, changed and changed back, an insert whose key changes, a shift, also alike), a clustered key a delete and an insert, or `u`s that keep their keys; a `MERGE` on a heap can put a row on a key before the row there leaves (`c 2, d 2`, also alike; with a `varchar(max)` column a loop join does, a hash join deletes first); every message asserted. Each way of applying them to a copy against the table: only the rule of nats.md is right in every case on a whole copy (a row a `MERGE` inserts has its off-row value not known until a load; the other rules gave it the deleted row's); with the first load reading while the rows change, the heap's and the other table's chunks are read again and the rule is right at its end; `logminer-verify` finds no difference and every change taken away |
-| `LoadChunkTests` | when a chunk of a load is read again: a row came onto a key and a row left it in one transaction committed while the chunk was read, where the key is among the chunk's rows or the transaction moved a row (or brought two onto a key); never for inserts and deletes of keys the chunk did not read |
+| `LoadChunkTests` | when a chunk of a load is read again: a row came onto a key and a row left it in one transaction committed while the chunk was read; where the key is not the clustered index whatever the chunk read (the alike `MERGE` a scan met neither row of, an insert deleted again: not read again on 6b33963), where it is only where the key is among the chunk's rows or the transaction moved a row (or brought two onto a key), never for inserts and deletes of keys the chunk did not read; readings discarded in a row: the first again at once, the second after the retry delay, then under the table's lock, the count starting again with a chunk acknowledged |
+| `LoadReadAgainTests` (integration) | which keys are the clustered index (a clustered primary key, a unique clustered index, a heap, a table clustered on another column); writers committing a row that comes onto a key and leaves it while a heap is loaded: its chunks are read again, after three in a row under the table's lock; a load whose every reading takes the lock (ten chunks, also with RCSI) reads none again while the writers commit on; the replica of every event equals the table. And the scan that meets neither row of a key a `MERGE` replaced (above, *measured*): read again, the copy of the docs' consumer has the row (on 6b33963: one reading, the copy lacked it) |
 | `DocsConsumerTests` (no server) | the consumer of nats.md on streams by hand: a value not in the log only from the row taken away; a stale row through its load when a row alike is inserted and deleted on its key; every row a row arrives on set aside; no value from a row the transaction wrote while a load runs; a typed store compares like with like |
 | `StreamVerifierProperties` | the verifier against simulated tables, streams and losses |
 | `SqlStateStoreTests` (integration) | checkpoints round trip; standby takes over when the active instance dies; a fenced instance cannot overwrite |

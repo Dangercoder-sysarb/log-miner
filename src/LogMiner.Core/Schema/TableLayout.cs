@@ -130,6 +130,11 @@ public sealed class TableLayout
     /// <summary>Primary/clustered key columns in key order (empty for heaps without a declared key).</summary>
     public IReadOnlyList<ColumnLayout> Key { get; }
 
+    /// <summary>The <see cref="Key"/> is the clustered index: rows are stored in key order, two rows never share a key, and a scan in key order meets each
+    /// key once. False for a heap or a table clustered on other columns, and wherever it is not known (layouts of the catalog's history, tests): the safe
+    /// side for a historical load, which then reads a chunk again more often (<see cref="Capture.TableSnapshot"/>).</summary>
+    public bool KeyIsClustered { get; init; }
+
     internal Dictionary<int, int> VisibleIndex { get; }
 
     /// <summary>Position of a column (by column_id) in <see cref="Visible"/> / row images.</summary>

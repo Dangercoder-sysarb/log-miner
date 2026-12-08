@@ -153,6 +153,24 @@ said "since this run began" before; they count for the process now.
 | `logminer_doorbell_found_by_audit_total` | counter | `{write}` | log writes the audit found before the push |
 | `logminer_early_reads_total` | counter | `{read}` | reads repeated because a pushed block was not on disk yet |
 
+### Historical loads, *active*
+
+| Name | Type | Unit | What it is |
+|---|---|---|---|
+| `logminer_load_chunks_read_again_total` | counter | `{chunk}` | chunks of historical loads read again: a transaction committed while the chunk was read brought a row onto a key and took one away, or changed a row whose key is not known |
+| `logminer_load_chunks_read_locked_total` | counter | `{chunk}` | chunks of historical loads read under a shared lock on their table after readings discarded in a row: the table's writers waited for that reading |
+
+A chunk is read again where the changes committed while it was read cannot say which rows stay (design.md, *Historical loads*). On a table whose key is
+the clustered index that is rare; on a heap, or a table clustered on other columns, every transaction that brings a row onto a key and takes one away
+(an insert deleted again, a key changed and changed back, rows renumbered, a `MERGE`) does it. A chunk read again three times in a row is then read
+under a shared lock on its table (the first again at once, the second after the retry delay): the load gets on, and the table's writers wait for that
+one reading (up to 1 s for the lock, then the reading fails and is tried again after a pause; after enough failures in a row the load fails and says
+so). No label per database or table, as for every number here: the log names them, at most one line a minute per database
+(`<database>: historical load <id>: a chunk of <schema.table> is read again, as ...: <n> reading(s) of it discarded in a row, ...`, a warning). Both
+are counted for the process, and come with every engine. No alert: a load requested while such a table is busy reads chunks again all the time,
+which says nothing wrong; what to look at is a request that stays `running` (below, *LogMinerGapRecorded*): with these counters still and no such
+line it is slow, with them moving its table is busy and every lock it takes holds the writers up for a moment.
+
 ### The log of the SQL Server instance, *every phase*
 
 From one statement of master per `HoldCheckIntervalSeconds` (60), the one the hold check has always run, with more columns:
@@ -376,7 +394,12 @@ A gap was recorded: changes of a database (or a table) may be missing between tw
   and a load ([nats.md](nats.md#when-changes-may-be-missing)). Every database that went back has a gap of its own; they all come at the next start. If
   nobody restored the server, find out who put its disks back.
 * With `OnGap=Resync` (the default, `resync = 1`) a historical load was requested: `SELECT * FROM logminer.dbo.snapshot_requests` until `done`.
-  Consumers converge with it (docs/nats.md, *Historical loads*). With `Continue`, request one yourself (README, *Historical loads*).
+  Consumers converge with it (docs/nats.md, *Historical loads*). With `Continue`, request one yourself (README, *Historical loads*). A request
+  that stays `running` with `rows_emitted` standing still: a load reads one table of a database at a time, so one table holds the rest. If
+  `logminer_load_chunks_read_again_total` moves and the log says `a chunk of <table> is read again`, transactions on that table keep making its
+  chunks be read again: each such chunk is read under the table's lock after three tries ([Historical loads](#historical-loads-active)), so the load
+  gets on; a reading that cannot get the lock fails and is tried again, and after enough failures in a row the table's load fails, the request ends
+  `partial` and the log says which table (request it again when the table is quieter).
 * Find who released the log, if that was the reason ([LogMinerForeignRelease](#logminerforeignrelease)), and stop it.
 * Then mark it: `UPDATE logminer.dbo.gaps SET acknowledged = 1 WHERE id = ...`.
 * The alert also fires for a counter with no sample in the hour before the last (`unless present_over_time(...[1h] offset 1h)`): a new process, or a

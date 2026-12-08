@@ -730,10 +730,10 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
         /// <summary>Chunks read (one read again counts again).</summary>
         public int Reads { get; private set; }
 
-        public async Task<SnapshotChunk> ReadChunkAsync(TableLayout table, object?[]? afterKey, int chunkSize, CancellationToken ct)
+        public async Task<SnapshotChunk> ReadChunkAsync(TableLayout table, object?[]? afterKey, int chunkSize, bool lockTable, CancellationToken ct)
         {
             Reads++;
-            var chunk = await inner.ReadChunkAsync(table, afterKey, chunkSize, ct);
+            var chunk = await inner.ReadChunkAsync(table, afterKey, chunkSize, lockTable, ct);
             await during(chunk);
             return new SnapshotChunk { Table = chunk.Table, Low = chunk.Low, High = await end(), Rows = chunk.Rows, LastKey = chunk.LastKey };
         }

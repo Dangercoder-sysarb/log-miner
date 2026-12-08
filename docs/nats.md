@@ -465,9 +465,12 @@ two rows alike in every other column that exchange their keys in one statement, 
 `(2, x)`, then `(2, x)` to `(1, x)`); alike rows shifted onto the next key, and one row moved on twice; a `MERGE` on a heap that inserts a row, or
 moves one, onto the key of a row alike that it deletes, and an insert, or a move, deleted again. Rows that differ only in values that are not in the
 log are alike too. A copy that has the rows tells them apart; one that lacks them takes them for the second, and lacks a row. So a load reads a chunk
-again when a transaction committed while it was read brought a row onto a key and a row left that key later in it, where the key is among the
-chunk's rows or the transaction shows a key that is not the clustered index (a `u` that moves a row, a second row arriving on a key before one left
-it): the chunk's rows then come after those changes, and the load's end leaves the copy with the table's rows. *Measured* with the first load
+again when a transaction committed while it was read brought a row onto a key and a row left that key later in it: for a table whose primary key is
+not the clustered index every such transaction counts (a scan in physical order may meet neither the row that came nor the one that left: *measured*,
+[design.md](design.md#4-historical-loads-snapshots)), for one whose primary key is the clustered index only where the key is among the chunk's rows
+or the transaction shows a key that is not the clustered index (a `u` that moves a row, a second row arriving on a key before one left it). The
+chunk's rows then come after those changes, and the load's end leaves the copy with the table's rows. A chunk read again three times in a row is read
+under a lock on its table, so a busy table does not hold its load up for ever. *Measured* with the first load
 reading the rows while they changed (`KeyChangeTests`): every way above was then right except `u: upsert after` (changed and changed back, the
 insert whose key changed: its rows stay, as the load saw them changed). Before, with no second reading, the recipe lacked a row in each case
 above (*measured*: two alike rows exchanging keys, an alike shift, both alike `MERGE`s, on the heap and on the other table), and nothing said so. A load that begins after the change reads the rows anyway. `written` is for such a copy too: a row that a

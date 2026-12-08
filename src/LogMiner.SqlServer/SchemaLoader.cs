@@ -34,17 +34,18 @@ public static class SchemaLoader
                pc.leaf_offset, pc.leaf_null_bit, pc.leaf_bit_position, pc.internal_offset, pc.internal_null_bit, pc.internal_bit_position, pc.key_ordinal,
                CONVERT(int, pc.is_replicated) + 2 * pc.is_dropped + 4 * pc.is_logged_for_replication + 8 * pc.is_descending_key + 16 * pc.is_uniqueifier
                  + 32 * pc.is_filestream + 64 * pc.is_anti_matter + 128 * (1 - pc.is_nullable) + 256 * pc.is_sparse,
-               ISNULL(k.key_ordinal, 0), pc.has_default, pc.default_value, t.is_tracked_by_cdc
+               ISNULL(k.key_ordinal, 0), pc.has_default, pc.default_value, t.is_tracked_by_cdc, CONVERT(bit, CASE WHEN ki.index_id = 1 THEN 1 ELSE 0 END)
         FROM sys.tables t
         JOIN sys.partitions p ON p.object_id = t.object_id AND p.index_id IN (0, 1)
         JOIN sys.system_internals_partition_columns pc ON pc.partition_id = p.partition_id
         LEFT JOIN sys.columns c ON c.object_id = t.object_id AND c.column_id = pc.partition_column_id AND pc.is_dropped = 0 AND pc.is_uniqueifier = 0 AND pc.is_anti_matter = 0
+        -- the key's index: the primary key, or else a unique clustered index (index_id 1 is the clustered index)
+        OUTER APPLY (SELECT TOP (1) i.index_id FROM sys.indexes i
+                     WHERE i.object_id = t.object_id AND (i.is_primary_key = 1 OR (i.index_id = 1 AND i.is_unique = 1))
+                     ORDER BY i.is_primary_key DESC) ki
         OUTER APPLY (
             SELECT ic.key_ordinal FROM sys.index_columns ic
-            WHERE ic.object_id = t.object_id AND ic.column_id = c.column_id AND ic.key_ordinal > 0
-              AND ic.index_id = (SELECT TOP (1) i.index_id FROM sys.indexes i
-                                 WHERE i.object_id = t.object_id AND (i.is_primary_key = 1 OR (i.index_id = 1 AND i.is_unique = 1))
-                                 ORDER BY i.is_primary_key DESC)) k
+            WHERE ic.object_id = t.object_id AND ic.column_id = c.column_id AND ic.key_ordinal > 0 AND ic.index_id = ki.index_id) k
         WHERE t.is_ms_shipped = 0
           AND (@scope = 1 OR t.is_tracked_by_cdc = 1
                OR (@objects <> N'' AND @objects LIKE N'%,' + CONVERT(nvarchar(20), t.object_id) + N',%')
@@ -76,7 +77,7 @@ public static class SchemaLoader
         """;
 
     private sealed record Row(int ObjectId, string Schema, string Table, long RowsetId, DataCompression Compression, int IndexId, PhysicalColumn Physical, int ColumnId, string? Name,
-                              int CodePage, int KeyOrdinal, object? Default, bool Tracked);
+                              int CodePage, int KeyOrdinal, object? Default, bool Tracked, bool KeyIsClustered);
 
     private sealed record Catalog(Lsn AsOf, List<Row> Rows, List<string> Untracked, HashSet<long> NotCaptured, Dictionary<int, IReadOnlyList<Lsn>> CaptureStarts, List<SystemTable> SystemTables);
 
@@ -120,7 +121,7 @@ public static class SchemaLoader
         {
             var f = g.First();
             return (new TableLayout(databaseId, database, f.ObjectId, f.Schema, f.Table, f.RowsetId, f.Compression,
-                g.Select(r => CatalogHistory.ToColumn(r.Physical, r.Name ?? $"#col{r.Physical.RscolId}", r.ColumnId, r.CodePage, r.KeyOrdinal, r.Default)).ToArray()), f.Tracked);
+                g.Select(r => CatalogHistory.ToColumn(r.Physical, r.Name ?? $"#col{r.Physical.RscolId}", r.ColumnId, r.CodePage, r.KeyOrdinal, r.Default)).ToArray()) { KeyIsClustered = f.KeyIsClustered }, f.Tracked);
         }).ToList();
 
     private static CatalogSnapshot Snapshot(int databaseId, string database, Catalog catalog, Formats formats, Func<int, int> codePage) => new()
@@ -159,7 +160,7 @@ public static class SchemaLoader
                 (ushort)r.GetInt16(16) | r.GetInt16(19) << 16, (ushort)r.GetInt16(17) | r.GetInt16(20) << 16, (short)(r.GetByte(18) | r.GetByte(21) << 8));
             rows.Add(new Row(r.GetInt32(0), r.GetString(1), r.GetString(2), r.GetInt64(3), (DataCompression)r.GetByte(4), r.GetInt32(5), physical, r.GetInt32(7),
                 r.IsDBNull(8) ? null : r.GetString(8), r.IsDBNull(14) ? 0 : r.GetInt32(14), r.GetByte(24),
-                r.GetBoolean(25) && !r.IsDBNull(26) ? Default(r, 26, xtype, r.GetByte(13)) : null, scope == CaptureScope.AllUserTables || r.GetBoolean(27)));
+                r.GetBoolean(25) && !r.IsDBNull(26) ? Default(r, 26, xtype, r.GetByte(13)) : null, scope == CaptureScope.AllUserTables || r.GetBoolean(27), r.GetBoolean(28)));
         }
         await r.NextResultAsync(ct);
         var untracked = new List<string>();

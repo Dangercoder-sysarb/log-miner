@@ -180,7 +180,7 @@ internal sealed class CaptureHarness : IAsyncDisposable
             layout = new TableLayout(layout.DatabaseId, layout.Database, layout.ObjectId, layout.Schema, layout.Table, layout.PartitionId, layout.Compression,
                 layout.Columns.Select(c => c.Name == "id" ? c with { KeyOrdinal = 1 } : c).ToArray());
         }
-        var chunk = await new SqlSnapshotSource(TestServer.ConnectionString()).ReadChunkAsync(layout, null, 1_000_000, CancellationToken.None);
+        var chunk = await new SqlSnapshotSource(TestServer.ConnectionString()).ReadChunkAsync(layout, null, 1_000_000, lockTable: false, CancellationToken.None);
         foreach (var r in chunk.Rows)
         {
             var row = new Dictionary<string, string>();

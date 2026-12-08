@@ -16,8 +16,14 @@ public enum CaptureState { Idle, Running, Faulted }
 /// </summary>
 public sealed class CaptureTotals
 {
-    private long _events, _gaps, _heartbeats, _heartbeatFailures;
+    private long _events, _gaps, _heartbeats, _heartbeatFailures, _chunksReadAgain, _chunksReadLocked;
     public long EventsPublished => Interlocked.Read(ref _events);
+    /// <summary>Chunks of historical loads whose reading was discarded to read them again (<see cref="TableSnapshot.ReadAgain"/>).</summary>
+    public long ChunksReadAgain => Interlocked.Read(ref _chunksReadAgain);
+    /// <summary>Chunks of historical loads read under a shared lock on their table, after readings discarded in a row.</summary>
+    public long ChunksReadLocked => Interlocked.Read(ref _chunksReadLocked);
+    internal void ChunkReadAgain() => Interlocked.Increment(ref _chunksReadAgain);
+    internal void ChunkReadLocked() => Interlocked.Increment(ref _chunksReadLocked);
     /// <summary>Gaps recorded (each durably, before its stream went on).</summary>
     public long Gaps => Interlocked.Read(ref _gaps);
     public long HeartbeatsSent => Interlocked.Read(ref _heartbeats);
@@ -968,7 +974,7 @@ public sealed class DatabaseCapture
                     if (!_ready.Any(r => ReferenceEquals(r.Marker, s)))
                         _ready.Add(new Ready(default, default, [new ChangeEvent { Table = layout, Op = ChangeOp.LoadBegin, Lsn = _lastLsn, CommitLsn = _lastLsn, Sequence = 0, SnapshotId = s.SnapshotId, SnapshotRead = s.AttemptId, Incarnation = Incarnation }],
                             IsSnapshot: true, OnAcknowledged: () => s.Begun = true, Marker: s));
-            chunk = await snapshots.ReadChunkAsync(layout, s.NextAfterKey, s.ChunkSize, ct);
+            chunk = await snapshots.ReadChunkAsync(layout, s.NextAfterKey, s.ChunkSize, s.LockNextRead, ct);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
@@ -982,13 +988,21 @@ public sealed class DatabaseCapture
             return;
         }
         s.Start(chunk);
+        if (chunk.Locked) Totals?.ChunkReadLocked();
     }
 
     /// <summary>Emits the surviving rows of the pending chunk as snapshot reads (op "r").</summary>
     private int CompleteChunk()
     {
         var s = _snapshot!;
-        if (s.MustReadAgain) { s.Start(null); return 0; }
+        if (s.ReadAgainReason is { } why)
+        {
+            s.ReadAgain(why, DateTimeOffset.UtcNow);
+            ChunksReadAgain++;
+            Totals?.ChunkReadAgain();
+            NoteReadAgain(s, why);
+            return 0;
+        }
         var high = s.Pending!.High;
         var read = s.ReadId;
         var (rows, lastKey, isLast) = s.Complete();
@@ -1004,6 +1018,27 @@ public sealed class DatabaseCapture
             events.Add(new ChangeEvent { Table = s.Table, Op = ChangeOp.LoadEnd, Lsn = high, CommitLsn = high, Sequence = 0, SnapshotId = s.SnapshotId, SnapshotRead = s.AttemptId, Incarnation = Incarnation, LoadRows = s.RowsEmitted + count });
         lock (_gate) _ready.Add(new Ready(high, high, events, IsSnapshot: true, OnAcknowledged: () => AcknowledgeChunk(s, lastKey, isLast, count)));
         return events.Count;
+    }
+
+    /// <summary>Chunks of historical loads whose reading was discarded to read them again (<see cref="TableSnapshot.ReadAgain"/>).</summary>
+    public long ChunksReadAgain { get; private set; }
+    private long _readAgainNotedAt;
+    private int _readAgainUnnoted;
+
+    /// <summary>A chunk read again says so in the log, but not for every reading of a busy table: the first at once, then at most one line a minute per
+    /// database, with how many readings were discarded since (the counters count them all). Before, nothing said it: a table where such transactions
+    /// commit during every reading held its load, and every load queued behind it, with nothing to see but a request staying "running" (a review of
+    /// 40ff5e8).</summary>
+    private void NoteReadAgain(TableSnapshot s, string why)
+    {
+        var now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (_readAgainNotedAt != 0 && System.Diagnostics.Stopwatch.GetElapsedTime(_readAgainNotedAt, now) < TimeSpan.FromMinutes(1)) { _readAgainUnnoted++; return; }
+        var more = _readAgainUnnoted;
+        (_readAgainNotedAt, _readAgainUnnoted) = (now, 0);
+        _notices.Enqueue($"{Name}: historical load {s.SnapshotId}: a chunk of {s.Table.Schema}.{s.Table.Table} is read again, as {why}: {s.ReadsAgainInARow} reading(s) of it " +
+                         $"discarded in a row, {s.ReadsAgain} in this load, {more} more in this database since the last such line; " +
+                         (s.LockNextRead ? "the next reading takes a shared lock on the table, and its writers wait for that one chunk"
+                                         : $"after {s.MaxReadsAgain} in a row a reading takes a shared lock on the table"));
     }
 
     /// <summary>The sink acknowledged a chunk's rows: move the snapshot's resume key; a finished snapshot frees the slot for the next.</summary>

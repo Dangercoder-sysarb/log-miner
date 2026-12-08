@@ -42,7 +42,7 @@ public sealed class MetricsTests
     /// <summary>The SQL Server source's metrics of a run, by its own code: the engine's numbers.</summary>
     private static List<SourceMetric> SqlServerMetrics() =>
         SqlServerSource.EngineMetrics(new SqlServerSource.EngineNumbers(1, 1, 0, false, true, 42, 3, 9, TimeSpan.FromSeconds(12.5), T.AddHours(-1), TimeSpan.FromSeconds(4.5), NotCompared: 2,
-            InAvailabilityGroup: 1));
+            InAvailabilityGroup: 1, LoadChunksReadAgain: 6, LoadChunksReadLocked: 2));
 
     /// <summary>The SQL Server source's numbers of no run (its provider's): the log.</summary>
     private static List<SourceMetric> LogMetrics() => SqlServerSource.LogMetrics(Log());
@@ -136,6 +136,12 @@ public sealed class MetricsTests
         # HELP logminer_early_reads_total reads repeated because a pushed block was not on disk yet
         # TYPE logminer_early_reads_total counter
         logminer_early_reads_total 9
+        # HELP logminer_load_chunks_read_again_total chunks of historical loads read again: a transaction committed while the chunk was read brought a row onto a key and took one away, or changed a row whose key is not known
+        # TYPE logminer_load_chunks_read_again_total counter
+        logminer_load_chunks_read_again_total 6
+        # HELP logminer_load_chunks_read_locked_total chunks of historical loads read under a shared lock on their table after readings discarded in a row: the table's writers waited for that reading
+        # TYPE logminer_load_chunks_read_locked_total counter
+        logminer_load_chunks_read_locked_total 2
         # HELP logminer_release_lag_max_seconds the longest a saved position the miner made releasable has waited to be released (normally up to two release intervals)
         # TYPE logminer_release_lag_max_seconds gauge
         logminer_release_lag_max_seconds 12.5
@@ -353,7 +359,8 @@ public sealed class MetricsTests
             ("logminer_heartbeat_failures_total", "counter", "{heartbeat}"), ("logminer_heartbeat_last_success_timestamp_seconds", "gauge", "s"),
             ("logminer_heartbeat_stale_databases", "gauge", "{database}"), ("logminer_heartbeat_action_failures_total", "counter", "{run}"), ("logminer_sink_healthy", "gauge", null),
             ("logminer_sink_pending_messages", "gauge", "{message}"), ("logminer_doorbell_pushing", "gauge", null), ("logminer_doorbell_flushes_total", "counter", "{flush}"),
-            ("logminer_doorbell_found_by_audit_total", "counter", "{write}"), ("logminer_early_reads_total", "counter", "{read}"), ("logminer_log_replication_held_bytes", "gauge", "By"),
+            ("logminer_doorbell_found_by_audit_total", "counter", "{write}"), ("logminer_early_reads_total", "counter", "{read}"),
+            ("logminer_load_chunks_read_again_total", "counter", "{chunk}"), ("logminer_load_chunks_read_locked_total", "counter", "{chunk}"), ("logminer_log_replication_held_bytes", "gauge", "By"),
             ("logminer_log_replication_held_max_bytes", "gauge", "By"), ("logminer_log_wait_databases", "gauge", "{database}"), ("logminer_log_used_max_ratio", "gauge", "1"),
             ("logminer_log_backup_age_max_seconds", "gauge", "s"), ("logminer_log_held_over_limit_max_seconds", "gauge", "s"), ("logminer_log_held_over_limit_databases", "gauge", "{database}"),
             ("logminer_release_lag_max_seconds", "gauge", "s"),

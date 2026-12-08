@@ -36,9 +36,9 @@ public class HistoricalLoadKeyTests
     /// <summary>Lets something commit while the chunk is being read: after its rows, before its end.</summary>
     private sealed class DuringRead(ISnapshotSource inner, Func<SnapshotChunk, Task> during, Func<Task<Lsn>> end) : ISnapshotSource
     {
-        public async Task<SnapshotChunk> ReadChunkAsync(TableLayout table, object?[]? afterKey, int chunkSize, CancellationToken ct)
+        public async Task<SnapshotChunk> ReadChunkAsync(TableLayout table, object?[]? afterKey, int chunkSize, bool lockTable, CancellationToken ct)
         {
-            var chunk = await inner.ReadChunkAsync(table, afterKey, chunkSize, ct);
+            var chunk = await inner.ReadChunkAsync(table, afterKey, chunkSize, lockTable, ct);
             await during(chunk);
             return new SnapshotChunk { Table = chunk.Table, Low = chunk.Low, High = await end(), Rows = chunk.Rows, LastKey = chunk.LastKey };
         }
@@ -66,7 +66,7 @@ public class HistoricalLoadKeyTests
             for (var chunks = 0; ; chunks++)
             {
                 Assert.True(chunks <= 100 / chunk + 2, $"chunk {chunk}: the load does not end");
-                var c = await source.ReadChunkAsync(layout, after, chunk, CancellationToken.None);
+                var c = await source.ReadChunkAsync(layout, after, chunk, lockTable: false, CancellationToken.None);
                 foreach (var r in c.Rows) Assert.True(read.Add((int)r["n"]!), $"chunk {chunk}: row {r["n"]} came twice");
                 if (c.LastKey is null || c.Rows.Count < chunk) break;
                 after = c.LastKey;
@@ -114,10 +114,10 @@ public class HistoricalLoadKeyTests
         await h.PumpAllAsync();
         var source = new SqlSnapshotSource(TestServer.ConnectionString());
         var layout = h.Capture.Schema!.Tables.First(l => l.Table == "t");
-        Assert.Equal(4, (await source.ReadChunkAsync(layout, null, 10, CancellationToken.None)).Rows.Count);
+        Assert.Equal(4, (await source.ReadChunkAsync(layout, null, 10, lockTable: false, CancellationToken.None)).Rows.Count);
         await h.SqlAsync("CREATE FUNCTION dbo.f(@id int) RETURNS TABLE WITH SCHEMABINDING AS RETURN SELECT 1 AS ok WHERE @id < 3");
         await h.SqlAsync("CREATE SECURITY POLICY dbo.p ADD FILTER PREDICATE dbo.f(id) ON dbo.t");
-        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => source.ReadChunkAsync(layout, null, 10, CancellationToken.None));
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => source.ReadChunkAsync(layout, null, 10, lockTable: false, CancellationToken.None));
         Assert.Contains("row-level security", refused.Message, StringComparison.Ordinal);
     }
 }
