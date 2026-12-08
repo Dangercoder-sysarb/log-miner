@@ -316,9 +316,11 @@ stream, without locking the table, and publishes on the table's subject:
 
 ## Heartbeats
 
-Off by default. With `LogMiner:Heartbeat:IntervalSeconds` (Debezium's `heartbeat.interval.ms`) every captured database publishes a heartbeat at most
-that often, also when none of its tables changes. Its format, as `HeartbeatTests` pins it (this example is that test's, not a captured message; on a
-stream that allows roll-ups it carries `Nats-Rollup: sub` besides):
+Off by default. With `LogMiner:Heartbeat:IntervalSeconds` every captured database publishes a heartbeat at most that often, also when none of its
+tables changes. Debezium's nearest setting is `heartbeat.interval.ms`, but its heartbeats go to one topic per connector (by default), are made by a
+timer and are meant to move an offset; how they work and where these differ (per database, made after the acknowledgements, never through a spool with
+`AckOn=Spooled`): [design.md](design.md#debeziums-heartbeats-and-where-logminer-differs). The format of logminer's heartbeat, as `HeartbeatTests` pins it
+(this example is that test's, not a captured message; on a stream that allows roll-ups it carries `Nats-Rollup: sub` besides):
 
 ```
 Nats-Msg-Id: sql01:tenant_0042:942A93C48466:hb:1796552100250

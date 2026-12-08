@@ -826,7 +826,8 @@ name, `MultiSubnetFailover`): hence a warning, not an error. The warning relies 
 instance is not aware of the cluster, which manages it from outside; what `IsClustered` says there is not measured, and an FCI there may not be reported.
 
 ### Heartbeats
-Optional, off by default (`Heartbeat:IntervalSeconds`, as Debezium's `heartbeat.interval.ms`): a database's stream says how far it has read, also when
+Optional, off by default (`Heartbeat:IntervalSeconds`; Debezium's nearest is `heartbeat.interval.ms`, which works otherwise:
+[below](#debeziums-heartbeats-and-where-logminer-differs)): a database's stream says how far it has read, also when
 nothing of it changes, and a consumer or an alert can tell a quiet database from a stuck one. The claim of a heartbeat: *the log was read through LSN X by
 a read that began at T, and every change committed at or before X that is published at all was acknowledged by the destination before this message*.
 That is progress, not completeness: what is inside a recorded gap is not published. The format and how to use it: [nats.md](nats.md#heartbeats).
@@ -877,6 +878,59 @@ That is progress, not completeness: what is inside a recorded gap is not publish
   after any failure its connection, which is not pooled, is closed, which ends whatever a timeout left (*tested*: `HeartbeatActionQueryTests`). With a
   CDC-enabled table it makes quiet databases publish changes, which also keeps their bookmarks fresh (*Bounded*, above). It writes to every captured
   database.
+
+#### Debezium's heartbeats, and where logminer differs
+
+Read on 2026-12-08 in [debezium/debezium at 878eb3b](https://github.com/debezium/debezium/tree/878eb3b7e88e436f60c5a38d0e99daabaf914538) (main): the
+package `io.debezium.heartbeat`, which is in `debezium-connector-common` now, not in `debezium-core` (`Heartbeat`, `HeartbeatImpl`,
+`HeartbeatFactory`, `DatabaseHeartbeatFactory`, `DatabaseHeartbeatImpl`, `CompositeHeartbeat`); `EventDispatcher`, `SchemaFactory` and
+`AbstractTopicNamingStrategy`; the SQL Server connector's `SqlServerConnectorTask`, `SqlServerChangeEventSourceCoordinator` and
+`SqlServerStreamingChangeEventSource`; the PostgreSQL connector's `PostgresStreamingChangeEventSource`; and the sources of the two connectors'
+documentation (`documentation/modules/ROOT/pages/connectors/sqlserver.adoc` and `postgresql.adoc`: the heartbeat properties, PostgreSQL's *WAL disk
+space consumption*), not the rendered site. Nothing of it was run.
+
+* **One heartbeat topic per connector.** `heartbeat.interval.ms` (0: off, the default) sends to `<topic.heartbeat.prefix>.<topic.prefix>`, by default
+  `__debezium-heartbeat.<topic.prefix>`, or to `topic.heartbeat.name`, which several connectors may share. The record's key is a struct with `serverName`
+  (the `topic.prefix`), its value one with `ts_ms` (when it was made), in partition 0; besides, as every Kafka Connect source record, the source partition
+  and offset it was made with (a SQL Server database's, with several in one task), which go to Kafka Connect's offsets, not into the message. It names
+  no database and no position for a consumer.
+* **A timer, looked at from the connector's loop.** `emitWithDelay` makes one when the interval has passed since the last one, and none while there is
+  no offset yet; it is put into the queue of change events, behind those read before it. The SQL Server connector asks after a poll that found no
+  change, after a query of the change tables that returned nothing, and after every change event it dispatches; its documentation says heartbeats come
+  only with polls (`poll.interval.ms`). The PostgreSQL connector asks after a read of the replication stream that returned nothing and after every
+  transaction's commit message. The timer is one per task: the SQL Server coordinator polls the databases of a task (`database.names`) in turn with
+  one dispatcher, so after an interval the heartbeat goes to whichever database asks first, not to each (read from the code). A heartbeat is made when
+  the connector has *read* something, not when the destination acknowledged it.
+* **What it is for**, in their documentation: to move the offset. SQL Server: a database whose captured tables do not change for long has its offset
+  in Kafka committed rarely, and a restart sends many change events again. PostgreSQL: with changes only outside the captured tables no offset is
+  committed and the replication slot's confirmed LSN does not move, so WAL is kept; a heartbeat lets the connector send the newest LSN to the
+  database. How Kafka Connect commits those offsets: not read.
+* **The action query** (`heartbeat.action.query`) runs right after a heartbeat (`CompositeHeartbeat`), on a JDBC connection the connector gives it
+  (`DatabaseHeartbeatImpl`; the SQL Server connector a new one): a statement that writes to a heartbeat table, so that a low-traffic database has a
+  change of its own whose LSN the connector receives and acknowledges (PostgreSQL: a low-traffic database next to a busy one on the same server, whose
+  WAL the slot otherwise holds; the table must be in the publication). A failure is logged and given to the connector's handler; the SQL Server
+  connector's handler throws a `DebeziumException` ("Could not execute heartbeat action query"). What the task does then, and in which database the
+  statement runs when one task captures several: not read.
+
+Where logminer differs, on purpose:
+
+* **Per database, on the database's own subject.** Every heartbeat names its database, incarnation and position (`source.lsn`, `last_commit_lsn`,
+  `read_at`), so a consumer can tell a quiet database from a stuck one, and a dead man's switch is a subscription per database or per server
+  ([nats.md](nats.md#heartbeats)); `logminer_heartbeat_stale_databases` counts those that went silent. With 1,200 databases one heartbeat per
+  connector could not say which one stopped, and one timer per task would not reach each of them every interval.
+* **Made from the pump after acknowledgements, not from a timer after reads.** Debezium's heartbeat moves an offset; logminer's is a statement to
+  consumers: every change committed at or before its LSN that is published at all is in the stream before it. That can only be made after the
+  destination acknowledged those changes, at the end of a read that reached the end of the log, which is also what makes a stuck or faulted stream
+  fall silent by itself. Its acknowledgement moves no position (above): positions are saved from the acknowledgements of changes, and the log is
+  released from those.
+* **Never through a spool with `AckOn=Spooled`.** There an acknowledgement means "on this host's disk", and the claim would be false at the
+  destination; heartbeats are off, and a spool that holds such records refuses them until those are delivered. Debezium's heartbeat goes into the
+  queue with the change events and claims nothing about them.
+* **The action query** runs in every captured database once per interval (Debezium: one statement per heartbeat, on one connection), in the database's
+  context with its identity checked, with a timeout, and is never fatal: failures are counted (`logminer_heartbeat_action_failures_total`,
+  [LogMinerHeartbeatActionFailing](monitoring.md#logminerheartbeatactionfailing)) and logged, and it never leaves a transaction open. Its purpose is
+  the one Debezium's PostgreSQL documentation gives it, on SQL Server: a quiet database gets a captured change, so its position and its bookmark move
+  and the hold check can release its log (*Bounded*, above). It is not needed for a heartbeat: logminer sends those for quiet databases too.
 
 ## 4. Historical loads (snapshots)
 
