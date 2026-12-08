@@ -34,9 +34,12 @@ internal static class Scenario
     public sealed record Outcome(List<StreamMessage> Messages, DocsConsumer Consumer, Dictionary<string, List<string>> Diffs, List<string> Reused, Dictionary<string, List<string>> Gaps,
                                  List<(long Id, string Status, string? Error)> Loads)
     {
-        public bool Converged => Diffs.Values.All(d => d.Count == 0) && Reused.Count == 0;
+        /// <summary>Changes of dbo.t (a clustered key) in an order SQL Server does not log (<see cref="StreamChecks.ClusteredOrder"/>).</summary>
+        public List<string> Disorder { get; } = StreamChecks.ClusteredOrder(Messages);
+        public bool Converged => Diffs.Values.All(d => d.Count == 0) && Reused.Count == 0 && Disorder.Count == 0;
         public string Text => string.Join("\n", Diffs.Select(d => $"{d.Key}: consumer's copy differs in {d.Value.Count} places {string.Join("; ", d.Value.Take(4))}; gaps: {string.Join(" | ", Gaps[d.Key])}"))
-            + $"\nids or positions used for two changes: {Reused.Count} {string.Join("\n", Reused.Take(2))}; loads: {string.Join(", ", Loads.Select(l => $"{l.Id} {l.Status} {l.Error}"))}; passed over: {Consumer.PassedOver.Count}";
+            + $"\nids or positions used for two changes: {Reused.Count} {string.Join("\n", Reused.Take(2))}; loads: {string.Join(", ", Loads.Select(l => $"{l.Id} {l.Status} {l.Error}"))}; passed over: {Consumer.PassedOver.Count}"
+            + $"\nchanges of the clustered key out of SQL Server's order: {Disorder.Count} {string.Join("\n", Disorder.Take(2))}";
     }
 
     /// <summary>Until the service has saved positions past everything the databases committed and no load is waiting; then the consumer against the tables.</summary>

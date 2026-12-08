@@ -195,9 +195,11 @@ A transaction that is rolled back (or the part of one undone by a savepoint roll
 | `NULL` | `null` | |
 
 - **`{"unavailable": true}` means "not known", not "empty".** A value that is not in the log (see the table), or that would make a message larger
-  than the server accepts, comes like this, never in a key column. In a load the same columns have their values. A consumer keeps what it had
-  for that column of the row the change is of instead of overwriting it ([Writing a consumer](#writing-a-consumer) takes it from the row the change
-  takes away); a row inserted has it unavailable until a load.
+  than the server accepts, comes like this, never in a key column. In a load the same columns have their values, except one that would make the
+  load's message larger than the server accepts: that is unavailable there too, and a row of a load is upserted as it is (a value it lacks is not
+  known afterwards, not the copy's, which a gap may have left stale). A consumer keeps what it had for that column of the row the change is of
+  instead of overwriting it ([Writing a consumer](#writing-a-consumer) takes it from the row the change takes away); a row inserted has it
+  unavailable until a load.
 - `char`/`varchar` bytes that are not valid text in the column's code page come as `{"undecodable": "<base64>"}`. An `nvarchar` holding half a
   surrogate pair comes as a `\ud83d` escape, exactly as stored.
 
@@ -395,12 +397,15 @@ for each message, in stream order (one database's messages in order):
               aside = {}, written = {}, came = {}, mine = {}
           load = the table's open load, if it has one
           u, d: take away the row before; b = its key (a d: key; a u: the key columns' values in before)
-                if aside[b] holds a row that is before:  taken = remove the first such row from aside[b]
+                if (a d, or a u whose b is not key) and aside[b] holds a row that is before:
+                    taken = remove the first such row from aside[b]
                     if came[b] = 1 and b in mine and rows has b and written[b] is before:
                         remove b from load's touched keys and from mine      # which of the two left, the load says
                 elif written has b and written[b] is not before:  taken = none     # the copy never had it (below)
                 else: taken = remove rows[b]
-                      if written has b and there is a load: taken = none     # its values only: a row alike the copy lacks may have left
+                      if written has b:                                # the row this transaction wrote there leaves
+                          aside[b] = []                                # what is still set aside there is stale (below)
+                          if came[b] >= 1 and there is a load: taken = none   # its values only: a row alike the copy lacks may have left
           c, u: if a c, or a u whose b is not key:          # a row came onto key
                     if rows has key: append rows[key] to aside[key]          # it leaves later in this transaction
                     came[key] += 1
@@ -413,7 +418,7 @@ for each message, in stream order (one database's messages in order):
           # an r after its load's end (a chunk read again) is only an upsert
       l:  begin: if a load with this id is open: start it over (both sets empty again)
                  else open it: loaded keys = {}, touched keys = {}
-          end:   if no load with this id is open: ignore    # it began before you started reading
+          end:   if no load with this id is open: ignore    # it began before you started reading (a load you lost: below)
                  if size(loaded keys) >= load.rows:        # the load is whole
                      delete every key of the table that is in neither set
                  # else: rows of the load are missing; delete nothing
@@ -431,7 +436,12 @@ next change: compared with that, the recipe keeps a row the table no longer has 
 two alike rows that exchange their keys on a heap (found by a review; `DocsConsumerTests`).
 
 `aside`, `written`, `came` and `mine` are part of what was applied: store them with the position. A consumer that comes back between two changes of
-a transaction without them takes the second for the delete of the row the first one wrote. Applying a table's changes of one transaction as one unit
+a transaction without them takes the second for the delete of the row the first one wrote. So is every table's open load, its id, its loaded keys
+and its touched keys: a consumer that comes back during a load without it takes the load's end for that of one that began before it started
+reading, and ignores it, so the rows a gap deleted stay in the copy, and nothing says so (one that kept the load open but lost its sets deletes
+nothing either: its loaded keys are short). One that lost them anyway does not delete on that load's end: it has the table loaded again (README,
+*Historical loads*), and until that load has ended the copy may hold rows the table does not have (found by a review; not in the tests' consumer,
+which never comes back). Applying a table's changes of one transaction as one unit
 instead needs to know where they end: a consumer of the whole database collects `txn_size` changes with that `commit_lsn`, passing over a `seq` it
 already has (a repeat that came after the duplicate window); a consumer of one table's subject cannot know (`txn_size` counts every table's changes,
 and nothing marks a table's last), so it stores them.
@@ -475,12 +485,24 @@ reading the rows while they changed (`KeyChangeTests`): every way above was then
 insert whose key changed: its rows stay, as the load saw them changed). Before, with no second reading, the recipe lacked a row in each case
 above (*measured*: two alike rows exchanging keys, an alike shift, both alike `MERGE`s, on the heap and on the other table), and nothing said so. A load that begins after the change reads the rows anyway. `written` is for such a copy too: a row that a
 `u` moved onto a key the copy had nothing under is not taken away by the change of the row that was there unseen; and while a load runs, a row this
-transaction wrote that a change takes away again gives no value that is not in the log (it may stand for a row alike that the copy lacks: found by a
-model of the recipe). A copy that holds a row the table no longer has (a gap, while its load runs), when a transaction inserts a row alike on its key
+transaction wrote on a key a row came onto in it, that a change takes away again, gives no value that is not in the log (it may stand for a row
+alike that the copy lacks: found by a model of the recipe). Where no row came onto the key the row under it is the same row all along: a row updated
+twice in one transaction keeps its value (before, the rule took nothing there and the row's value became not known, on a clustered key too: found by
+a review). A copy that holds a row the table no longer has (a gap, while its load runs), when a transaction inserts a row alike on its key
 and deletes it again (or a clustered key changes there and back): the delete takes the stale row set aside, and the row inserted would stay as one
 the load saw changed. `came` and `mine` leave such a key to the load: the one row that came onto it in the transaction is `before` as well, and this
 transaction made the key touched, so the load keeps it only if it reads it (found by a review; read from the recipe and its tests,
 `DocsConsumerTests`, not measured on a server). Two rows that came onto the key, or a key an earlier transaction of the load touched, stay touched.
+When the row this transaction wrote on a key leaves it again, a row that another one arrived on there had to leave in that statement (the key is
+unique at a statement's end), so what is still set aside under it is a stale row of the copy: it goes, and a later arrival that leaves again does
+not take it (before, it did, the row that arrived stayed and the load's end kept a row the table does not have: found by a review). For the same
+reason a `u` that keeps its key is of the row under it, never of one set aside (before, an insert alike a stale row, then its update, took the stale
+row's value that is not in the log). What stays: a key that rows alike came onto more than once in a transaction, on a stale row of the copy, can keep
+a row the table does not have after the gap's load ("c 2y, d 2y, c 2y, d 2y" on a stale 2y: on a heap whose row 2 is the table's, two `MERGE`s that
+each insert a row alike the one they delete publish the same and keep it; the stream does not say whether the key is the clustered index). A model
+of the recipe (not in the repo) left such a row after a gap's load in 17 of 64,000 histories with up to four statements a transaction (32 before
+these two changes), none with up to two, none on a whole copy or in a first load; `DocsConsumerTests` pins the shortest. A second load of the table
+removes it.
 
 A heartbeat's claim holds for the history it was read in. When the whole server is put back to an earlier state and nothing captured was published
 after the backup (only other tables were written, and heartbeats went out), the database keeps its incarnation (nothing it published is reused by the

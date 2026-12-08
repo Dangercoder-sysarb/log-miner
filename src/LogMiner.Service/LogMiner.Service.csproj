@@ -21,8 +21,10 @@
   </ItemGroup>
   <ItemGroup>
     <!-- Idle thread-pool workers do not spin before they sleep. The service wakes every few milliseconds (dispatch 4 ms, hot polls 5 ms), and
-         .NET 11's workers spin longer than .NET 10's: measured on a lab (1,200 databases, 50 tx/s, docs/design.md section 7) logminer.exe took
-         22 % of a core on .NET 11 against 13 % on .NET 10, and 15 % on .NET 11 with this, the latency the same (commit to consumed p50 2.9 ms). -->
+         .NET 11's workers spin longer than .NET 10's: measured on a lab (1,200 databases, 50 tx/s; docs/design.md section 7, "Latency and CPU before
+         and after this round, and .NET 10 against .NET 11") logminer.exe took 22-25 % of a core on .NET 11 against 13-14 % on .NET 10, and 13.5-15 %
+         on .NET 11 with this, the latency the same (commit to consumed p50 2.9 ms). That is logminer.exe on Windows, 2 or 3 runs per build; the Linux
+         container the pod runs was not measured with and without it. -->
     <RuntimeHostConfigurationOption Include="System.Threading.ThreadPool.UnfairSemaphoreSpinLimit" Value="0" />
   </ItemGroup>
   <ItemGroup>

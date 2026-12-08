@@ -449,6 +449,10 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
         Dictionary<string, string> wrongBefore, StringBuilder log, List<string> failures)
     {
         var second = Enumerable.Range(0, all.Count).First(i => Json(all[i]) is var e && e.GetProperty("op").GetString() == "l" && e.GetProperty("load").GetProperty("id").GetString()!.StartsWith("second.", StringComparison.Ordinal));
+        // the clustered key's changes come in SQL Server's order (the check the backup tests' outcome makes, on the real stream of every case here)
+        var disorder = StreamChecks.ClusteredOrder(all.Select((m, i) => new StreamMessage((ulong)(i + 1), m.Destination, m.MessageId, m.Payload.ToArray())), "c");
+        log.AppendLine($"== dbo.c out of SQL Server's order: {disorder.Count}");
+        if (disorder.Count > 0) failures.Add($"dbo.c: {string.Join("; ", disorder.Take(3))}");
         foreach (var (what, count) in new[] { ("before the second loads", second), ("the whole stream", all.Count) })
         {
             var consumer = new DocsConsumer();
@@ -548,7 +552,9 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
                         if (Rows.TryGetValue(key, out var there) && Same(there, before)) Rows.Remove(key, out taken);
                         break;
                     default:
-                        if (_aside.TryGetValue(key, out var aside) && aside.FindIndex(r => Same(r, before)) is var i and >= 0)
+                        // the documented rule: a u that keeps its key is of the row under it, not of one set aside
+                        var keeps = rule == Rule.Documented && after is not null && Id(after) == key;
+                        if (!keeps && _aside.TryGetValue(key, out var aside) && aside.FindIndex(r => Same(r, before)) is var i and >= 0)
                         {
                             taken = aside[i];
                             aside.RemoveAt(i);
@@ -563,7 +569,11 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
                         else
                         {
                             Rows.Remove(key, out taken);
-                            if (rule == Rule.Documented && _load is not null && _written.ContainsKey(key)) taken = null; // a row alike the copy lacks may have left
+                            if (rule == Rule.Documented && _written.ContainsKey(key))
+                            {
+                                _aside.Remove(key); // the row this transaction wrote left: what is still set aside there is stale
+                                if (_load is not null && _came.GetValueOrDefault(key) > 0) taken = null; // a row alike the copy lacks may have left
+                            }
                         }
                         break;
                 }

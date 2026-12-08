@@ -179,13 +179,21 @@ Tables need a primary key or a unique clustered index. From code: `CaptureEngine
 
 ```powershell
 dotnet test tests/LogMiner.Core.Tests            # properties + stateful models (no server needed)
+dotnet test tests/LogMiner.Verify.Tests          # logminer-verify (no server needed)
+$env:LOGMINER_IT_CS = "Data Source=127.0.0.1,14333;User ID=sa;Password=...;TrustServerCertificate=true;Encrypt=false"   # a throwaway lab instance
 $env:LOGMINER_SOAK = 10                          # ten times as many random histories against the real engine
-dotnet test tests/LogMiner.IntegrationTests      # needs the local SQL Server with the LogMinerTdeCert certificate, and nats-server (LOGMINER_NATS_SERVER)
+dotnet test tests/LogMiner.IntegrationTests      # needs LOGMINER_IT_CS: a lab SQL Server with the LogMinerTdeCert certificate; and nats-server (LOGMINER_NATS_SERVER)
                                                  # and for the Postgres sink LOGMINER_PG_CS (and LOGMINER_PG_RESTART, a command that restarts it;
                                                  # LOGMINER_PG_STANDBY_CS, _NAME, _STOP and _START for a real streaming standby of it)
+$env:LOGMINER_LAB_CS = "Data Source=127.0.0.1,14333;..."   # the lab tool: also a throwaway instance (it creates and fills tenant_NNNN databases)
 dotnet run --project tools/LogMiner.Lab -c Release -- e2e --dbs 1200 --tps 200 --seconds 40   # latency benchmark (NATS on :4222)
 ```
 
-The backup and restore scenarios restore, freeze and fill databases: they refuse to run unless `LOGMINER_IT_CS` points to a throwaway lab instance.
+**Never point `LOGMINER_IT_CS` or `LOGMINER_LAB_CS` at a server with databases anybody needs, the local instance included.** The integration tests
+create, back up, fill and drop databases there (`lm_it_*`), release their log with `sp_repldone`, and some restore, freeze or roll the instance back;
+the lab tool works on `tenant_NNNN` databases of whatever instance it is given. Every test that needs SQL Server, and the lab tool, refuses to run
+without its variable (since c8093b6; before, they fell back to the local instance, and a run from a plain shell went there). A lab container is
+what they are for: SQL Server 2022 with a server certificate `LogMinerTdeCert` (the tests encrypt their databases with it) and `max text repl size` -1.
+The backup and restore scenarios restore, freeze and fill databases on that instance.
 The whole-server restores also roll that instance's docker container back (`LOGMINER_IT_CONTAINER`, and `LOGMINER_IT_DOCKER` when docker is not
 on the path); leave them out with `--filter "Category!=Docker"`.

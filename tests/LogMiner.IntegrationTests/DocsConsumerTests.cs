@@ -10,11 +10,12 @@ namespace LogMiner.IntegrationTests;
 /// gave a row another row's value that is not in the log, kept a row the table does not have, or lost one, and the cases a model of the recipe and of
 /// the miner's loads found (scratch, not in the repo). The table is (id, v, doc), doc a value that is not in the log: {"unavailable": true} in every
 /// change, its value in a load. A story: transactions parted by " / "; "c2x" inserts row 2 with v x, "d2x" deletes it, "u1x>2x" changes row 1 into
-/// row 2; "[" begins a load, "r2x:D2" is a row of it with doc D2, "]" ends it (its rows: the r since "["). The copy: "1x:D1 2y:~" (~: not known).
+/// row 2; "[" begins a load, "r2x:D2" is a row of it with doc D2 ("r2x:~": unavailable), "]" ends it (its rows: the r since "["). The copy:
+/// "1x:D1 2y:~" (~: not known).
 /// </summary>
 public sealed class DocsConsumerTests
 {
-    private static string Play(string story, DocsConsumer? consumer = null, Func<char, string>? value = null)
+    private static string Play(string story, DocsConsumer? consumer = null, Func<char, string>? value = null, List<StreamMessage>? messages = null)
     {
         value ??= v => v.ToString();
         consumer ??= new DocsConsumer();
@@ -22,7 +23,12 @@ public sealed class DocsConsumerTests
         string V(char v) => JsonSerializer.Serialize(value(v));
         string Image(char id, char v, string? doc) => $"{{\"id\":{id},\"v\":{V(v)},\"doc\":{(doc is null ? "{\"unavailable\":true}" : JsonSerializer.Serialize(doc))}}}";
         string Source(string more) => $"\"source\":{{\"server\":\"s\",\"db\":\"d\",\"incarnation\":\"i1\",\"schema\":\"dbo\",\"table\":\"t\",{more}}}";
-        void Add(string json) => consumer.Apply(new StreamMessage(++seqNo, "cdc.s.d.dbo.t", null, Encoding.UTF8.GetBytes(json)));
+        void Add(string json)
+        {
+            var m = new StreamMessage(++seqNo, "cdc.s.d.dbo.t", null, Encoding.UTF8.GetBytes(json));
+            messages?.Add(m);
+            consumer.Apply(m);
+        }
         foreach (var transaction in story.Split(" / "))
         {
             var lsn = $"0000002A:{++block:X8}:0001";
@@ -40,7 +46,7 @@ public sealed class DocsConsumerTests
                         break;
                     case 'r':
                         rows++;
-                        Add($"{{\"op\":\"r\",\"key\":{{\"id\":{c[1]}}},\"before\":null,\"after\":{Image(c[1], c[2], c[4..])},{Source($"\"snapshot\":\"L{load}\"")}}}");
+                        Add($"{{\"op\":\"r\",\"key\":{{\"id\":{c[1]}}},\"before\":null,\"after\":{Image(c[1], c[2], c[4..] == "~" ? null : c[4..])},{Source($"\"snapshot\":\"L{load}\"")}}}");
                         break;
                     default:
                     {
@@ -122,6 +128,75 @@ public sealed class DocsConsumerTests
     [InlineData("[ r2y:D2 / u2y>4y u4y>1y u4y>2y ]", "1y:~ 2y:~")]
     [InlineData("[ r1x:D1 ] / u1x>2x u2x>1x", "1x:D1")]                  // changed and changed back, with no load: the row keeps its value
     public void While_a_load_runs_a_row_this_transaction_wrote_gives_no_value_not_in_the_log(string story, string copy) => Assert.Equal(copy, Play(story));
+
+    /// <summary>
+    /// Only where a row came onto the key in the transaction: two updates of one row that keep its key, while its table has a load open, are the same row
+    /// all along, and the second keeps the value the copy had (a review of this round: it took nothing, and the row's value became not known, on a
+    /// clustered key too; the recipe on next, and in two transactions, kept it).
+    /// </summary>
+    [Theory]
+    [InlineData("[ r5a:D5 ] / [ r5a:D5 / u5a>5b u5b>5c", "5c:D5")]       // the load is still open: was 5c:~
+    [InlineData("[ r5a:D5 ] / [ r5a:D5 / u5a>5b u5b>5c ]", "5c:D5")]     // and when it has ended
+    [InlineData("[ r5a:D5 ] / u5a>5b u5b>5c", "5c:D5")]                  // no load
+    [InlineData("[ r5a:D5 ] / [ r5a:D5 / u5a>5b / u5b>5c", "5c:D5")]     // two transactions
+    [InlineData("[ r2y:D2 / u2y>4y u4y>1y u4y>2y ]", "1y:~ 2y:~")]       // a row came onto key 4: as above
+    public void While_a_load_runs_a_row_updated_twice_on_its_key_keeps_its_value_not_in_the_log(string story, string copy) => Assert.Equal(copy, Play(story));
+
+    /// <summary>
+    /// A row a gap left in the copy (its delete was lost), its load running: a row the transaction wrote on its key leaves again, so a row there before
+    /// that one came must have left in that statement, and the stale row set aside under the key is not there; a later arrival on the key that leaves
+    /// again took the stale row from what was set aside, the row the transaction wrote stayed, touched, and the load's end kept a row the table does not
+    /// have. And a u that keeps its key is of the row under it, not of one set aside: an insert alike the stale row, then its update, took the stale
+    /// row's value that is not in the log (a review of this round; before, a wrong value, not "not known").
+    /// </summary>
+    [Theory]
+    [InlineData("[ r1x:OLD r9z:D9 ] / [ c1a d1a c1x d1x r9z:D9 ]", "9z:D9")]                          // was 1x:~ 9z:D9
+    [InlineData("[ r1x:OLD r5x:D5 r9z:D9 ] / [ d2a c1a d1a c2a d5x c1x d1x c5x r9z:D9 ]", "2a:~ 5x:~ 9z:D9")] // was 1x:~ 2a:~ 5x:~ 9z:D9
+    [InlineData("[ r7x:OLD r9z:D9 ] / [ c7x u7x>7y r9z:D9 ]", "7y:~ 9z:D9")]                          // was 7y:OLD 9z:D9
+    [InlineData("[ r7x:OLD r9z:D9 ] / [ c7x / u7x>7y r9z:D9 ]", "7y:~ 9z:D9")]                        // in two transactions it was so
+    public void A_stale_row_set_aside_leaves_with_the_row_the_transaction_wrote_on_its_key(string story, string copy) => Assert.Equal(copy, Play(story));
+
+    /// <summary>
+    /// Not told (nats.md, "Before the copy is whole"): the same where the rows are alike. The stale row matches the first delete, so the key is left to
+    /// the load; the second row inserted is set aside by the third, matches the second delete, and the key stays touched: the load's end keeps a row 2
+    /// the table does not have. On a copy whose row 2 is the table's, on a heap, two MERGEs that each insert a row alike the one they delete publish the
+    /// same and keep row 2, and nothing in the stream says whether the key is the clustered index. Pinned so that a fix shows here. A model of the
+    /// recipe (scratch) left a row the table does not have after a gap's load in 17 of 64,000 histories with up to four statements a transaction, 16 of
+    /// them with rows alike (32 before this change, 29 alike); none with up to two statements, none on a whole copy or in a first load.
+    /// </summary>
+    [Fact]
+    public void A_stale_row_alike_rows_inserted_and_deleted_twice_on_its_key_leave_behind_is_not_told() =>
+        Assert.Equal("2y:~ 9z:D9", Play("[ r2y:OLD r9z:D9 ] / [ c2y d2y c2y d2y r9z:D9 ]"));
+
+    /// <summary>
+    /// A row of a load is upserted as it is: a value the load could not carry ({"unavailable": true}, past the stream's message size) is not known
+    /// afterwards, as nats.md says for "r: upsert after". The consumer kept the copy's value, which may be one a gap left stale (a review of this round:
+    /// more lenient than the page it stands for).
+    /// </summary>
+    /// <summary>
+    /// The backup tests' table has a clustered key: SQL Server logs a change of it as a delete before the insert, and the consumer, which takes an insert
+    /// before the delete of the row on its key for a heap's MERGE, ends with the table's rows on a stream whose miner published them the other way
+    /// round (a review). <see cref="StreamChecks.ClusteredOrder"/> tells it; the backup tests' outcome counts it.
+    /// </summary>
+    [Theory]
+    [InlineData("[ r5a:D5 ] / c5b d5a", "5b:~", 1)]           // the delete behind the insert of its transaction
+    [InlineData("[ r5a:D5 ] / d5a c5b", "5b:~", 0)]           // as SQL Server logs it
+    [InlineData("[ r5a:D5 ] / c7b d7b c7c", "5a:D5 7c:~", 0)] // an insert deleted again, inserted again
+    [InlineData("[ r5a:D5 ] / c7b u7b>7c d7c", "5a:D5", 0)]
+    [InlineData("[ r5a:D5 ] / c7b u7c>7d", "5a:D5 7d:~", 1)]  // an update of another row than the one the transaction wrote there
+    [InlineData("[ r5a:D5 ] / c7b c7c", "5a:D5 7c:~", 1)]     // two rows on a key
+    [InlineData("[ r5a:D5 ] / c7b / c7c", "5a:D5 7c:~", 0)]   // in two transactions: what the copy holds is not this check's
+    public void A_delete_published_behind_the_insert_of_its_transaction_on_a_clustered_key_is_told(string story, string copy, int told)
+    {
+        var messages = new List<StreamMessage>();
+        Assert.Equal(copy, Play(story, messages: messages));
+        Assert.Equal(told, StreamChecks.ClusteredOrder(messages).Count);
+    }
+
+    [Theory]
+    [InlineData("[ r5a:OLD ] / [ r5a:~ ]", "5a:~")]
+    [InlineData("[ r5a:OLD ] / [ r5a:D5 ]", "5a:D5")]
+    public void A_row_of_a_load_is_upserted_as_it_is(string story, string copy) => Assert.Equal(copy, Play(story));
 
     /// <summary>
     /// A consumer whose store does not keep a value as it came (a datetime2 with seven digits kept with six, as a Postgres timestamp does) compares like

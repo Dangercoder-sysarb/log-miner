@@ -548,7 +548,10 @@ internal sealed class DocsConsumer(Func<string, string>? store = null)
                     var before = Row(e.GetProperty("before"));
                     var kept = Stored(before);
                     if (op == "u") from = KeyOf(e.GetProperty("key"), e.GetProperty("before"));
-                    if (t.Aside.TryGetValue(from, out var aside) && aside.FindIndex(r => Same(r, kept)) is var i and >= 0)
+                    // a u that keeps its key is of the row under it: a row set aside there is one another arrived on, which left in that statement (or
+                    // a stale one), and taking it gave an insert alike a stale row that row's value not in the log (a review)
+                    var keeps = op == "u" && from == key;
+                    if (!keeps && t.Aside.TryGetValue(from, out var aside) && aside.FindIndex(r => Same(r, kept)) is var i and >= 0)
                     {
                         taken = aside[i];
                         aside.RemoveAt(i);
@@ -565,8 +568,16 @@ internal sealed class DocsConsumer(Func<string, string>? store = null)
                     else
                     {
                         rows.Remove(from, out taken);
-                        // a row this transaction wrote, while a load runs: a row alike that the copy lacks may be the one that left, so not its values
-                        if (open && t.Written.ContainsKey(from)) taken = null;
+                        if (t.Written.ContainsKey(from))
+                        {
+                            // the row this transaction wrote leaves: a row another one arrived on here before it left in that statement, so one still set
+                            // aside is a stale row of the copy, and a later arrival that leaves again must not take it (a review: the row that arrived
+                            // stayed, touched, and the load's end kept a row the table does not have)
+                            t.Aside.Remove(from);
+                            // while a load runs, where a row came onto the key: a row alike that the copy lacks may be the one that left, so not its values.
+                            // Where none came the row under the key is the same row all along (a review: two updates of a row lost its value)
+                            if (open && t.Came.GetValueOrDefault(from) > 0) taken = null;
+                        }
                     }
                 }
                 if (op != "d")
@@ -586,8 +597,10 @@ internal sealed class DocsConsumer(Func<string, string>? store = null)
             }
             case "r":
             {
+                // upsert after, as it is: a value the load could not carry (past the stream's message size) is not known, not the copy's (a review: the
+                // copy's, which a gap may have left stale, survived the load)
                 var key = e.GetProperty("key").GetRawText();
-                Put(rows, key, e.GetProperty("after"), rows.GetValueOrDefault(key));
+                Put(rows, key, e.GetProperty("after"), null);
                 if (_loads.TryGetValue((db, table), out var load) && load.Id == source.GetProperty("snapshot").GetString()) load.Loaded.Add(key);
                 break;
             }
@@ -710,6 +723,46 @@ internal static class StreamChecks
             if (byPosition.TryGetValue(position, out var at) && at.Content != content)
                 problems.Add($"position {position} at stream sequences {at.Seq} and {m.Seq} for different changes:\n  {at.Content}\n  {content}");
             else byPosition.TryAdd(position, (m.Seq, content));
+        }
+        return problems;
+    }
+
+    /// <summary>
+    /// For a table whose key is the clustered index (dbo.t of the backup tests): in a transaction no row comes onto a key that holds one, and a change
+    /// of a row on a key the transaction wrote is of the row it wrote. SQL Server logs a clustered key's change as a delete before the insert, so a
+    /// miner that published a delete behind the insert of its transaction ("c 5b, d 5a") is wrong; the docs' consumer takes such a pair for a heap's
+    /// MERGE and ends with the table's rows, so its comparison did not see it (a review), nor does logminer-verify, which cannot tell the table's kind.
+    /// Repeats (a position seen in the transaction) are passed over.
+    /// </summary>
+    public static List<string> ClusteredOrder(IEnumerable<StreamMessage> messages, string table = "t")
+    {
+        var problems = new List<string>();
+        string? transaction = null;
+        var written = new Dictionary<string, string?>(StringComparer.Ordinal); // key: the after image the transaction wrote there, null where it deleted
+        var seen = new HashSet<int>();
+        foreach (var m in messages)
+        {
+            var e = m.Json();
+            var op = e.GetProperty("op").GetString();
+            if (op is not ("c" or "u" or "d")) continue;
+            var s = e.GetProperty("source");
+            if (s.GetProperty("table").GetString() != table) continue;
+            var id = $"{s.GetProperty("server").GetString()}/{s.GetProperty("db").GetString()}/{s.GetProperty("incarnation").GetString()}/{s.GetProperty("commit_lsn").GetString()}";
+            if (id != transaction) (transaction, written, seen) = (id, new Dictionary<string, string?>(StringComparer.Ordinal), []);
+            if (!seen.Add(s.GetProperty("seq").GetInt32())) continue;
+            var key = e.GetProperty("key").GetRawText();
+            if (op != "c")
+            {
+                var before = e.GetProperty("before");
+                var from = op == "d" ? key : "{" + string.Join(",", e.GetProperty("key").EnumerateObject().Select(k => $"\"{k.Name}\":{before.GetProperty(k.Name).GetRawText()}")) + "}";
+                if (written.TryGetValue(from, out var there) && there != before.GetRawText())
+                    problems.Add($"{id} seq {s.GetProperty("seq").GetInt32()}: {op} of {before.GetRawText()} on a key the transaction left {there ?? "empty"} (stream sequence {m.Seq})");
+                written[from] = null;
+            }
+            if (op == "d") continue;
+            if (op == "c" && written.TryGetValue(key, out var held) && held is not null)
+                problems.Add($"{id} seq {s.GetProperty("seq").GetInt32()}: an insert onto a key that holds {held} in the transaction (stream sequence {m.Seq})");
+            written[key] = e.GetProperty("after").GetRawText();
         }
         return problems;
     }

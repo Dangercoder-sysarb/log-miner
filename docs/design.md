@@ -1510,7 +1510,10 @@ open through WSL2's forwarding. These numbers compare builds with each other; th
 - .NET 11 did not change the latency; it costs about 9 points of a core more at this load, and it is the runtime, not the code: adcfe9e's own
   binaries on the .NET 11 runtime cost the same. Idle thread-pool workers spin longer before they sleep on .NET 11, and the service wakes every
   few milliseconds (dispatch 4 ms, hot polls 5 ms); with the spin limit at 0 the cost is back at .NET 10's, the latency the same. The service
-  now sets `System.Threading.ThreadPool.UnfairSemaphoreSpinLimit` to 0 in its runtime configuration (LogMiner.Service.csproj).
+  now sets `System.Threading.ThreadPool.UnfairSemaphoreSpinLimit` to 0 in its runtime configuration (LogMiner.Service.csproj; it lands in
+  `logminer.runtimeconfig.json`, which the image's `dotnet logminer.dll` reads). Measured with logminer.exe on Windows only, two or three runs a
+  build, the same build 22-31 % of a core from one session to the next: the Linux container the pod runs was not measured with and without the
+  setting, nor bursts or tails (a review asked for one such pair; not done in this round).
 - The p99 on this lab is Linux's repeated early reads (seconds), the same path in every build, and noisy run to run (one build's three runs
   spread 3.3 s); it says nothing about Windows, where section 7's p99 was 7-9 ms.
 
