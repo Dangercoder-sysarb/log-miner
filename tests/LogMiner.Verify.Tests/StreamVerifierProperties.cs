@@ -74,8 +74,11 @@ public class StreamVerifierProperties
             // stream began there, and a verifier without the exception passed this property)
             if (tc.Draw(Generators.Booleans(), "the head is cut inside a transaction"))
             {
+                // before one of its changes after the first: a marker a restart put between them taken for the stream's first message would make the
+                // transaction count as whole (a limit written down in design.md)
                 var (start, count) = sim.TransactionOfSeveral();
-                if (count >= 2) { from = start + 1 + tape.Next(count - 1); Cover("stream-head-inside-a-transaction"); }
+                var inside = Enumerable.Range(start + 1, Math.Max(0, count - 1)).Where(i => sim.Out[i].IsChange && sim.Out[i].CommitLsn == sim.Out[start].CommitLsn).ToList();
+                if (inside.Count > 0) { from = inside[tape.Next(inside.Count)]; Cover("stream-head-inside-a-transaction"); }
             }
         }
         sim.Run();
