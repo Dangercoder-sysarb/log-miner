@@ -15,6 +15,10 @@ public sealed class VerifierOptions
     public int ReplayWindow { get; init; } = 100_000;
     /// <summary>Compare the number of rows a load announces at its end with the rows that arrived.</summary>
     public bool CheckLoadRows { get; init; } = true;
+    /// <summary>Keys the stream emptied that are remembered per table until a load of it ends, so that a change lost on one before a row comes there
+    /// shows (37 bytes each, measured with int keys). A table that empties more is not fully checked from there until a load of it ends, and says so in a
+    /// note and in its verdict. 0: none are remembered.</summary>
+    public int EmptiedKeys { get; init; } = 1_000_000;
 }
 
 /// <summary>
@@ -25,9 +29,11 @@ public sealed class VerifierOptions
 /// <para><b>Load.</b> A historical load publishes the table's rows at their place in the stream, between a begin and an end marker. Every row
 /// of it must be the row the stream has built; at the end, what the state has and the load neither read nor saw changed is not in the table;
 /// and once a state is complete (a load has ended), a row the load reads and the state lacks was never inserted in the stream. So a load
-/// compares the whole table with the stream without anybody reading the table a second time. One thing the stream cannot say: when, before a
-/// state is complete, two rows with the same values exchange their keys (or one moves there and on), whether a row stays on the key the first
-/// one came to. That row is kept as one that may not be there, until a load reads its key, a change names it, or a load ends without either.</para>
+/// compares the whole table with the stream without anybody reading the table a second time. Before that, a key the stream emptied is known to
+/// be empty as well, until a row comes there (up to <see cref="VerifierOptions.EmptiedKeys"/> per table: past it the table is not fully checked
+/// until a load ends, and says so). One thing the stream cannot say: when, before a state is complete, two rows with the same values exchange
+/// their keys (or one moves there and on), whether a row stays on the key the first one came to. That row is kept as one that may not be there,
+/// until a load reads its key, a change names it, or a load ends without either.</para>
 /// <para>After a difference the state takes what the stream says now, so one loss is reported once. Columns only one side has (DDL) are not
 /// compared; a value that is unavailable on either side matches; a value whose JSON kind changed counts as retyped. Changes at or below the
 /// database's high-water mark of (commit_lsn, seq) are repeats and passed over; rows of a load never touch that mark. Not thread-safe: the
@@ -51,6 +57,8 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
 
     /// <summary>Called for every difference as it is found.</summary>
     public Action<Difference>? OnDifference { get; set; }
+    /// <summary>Called for every note as it is made (a database's incarnation changed, a table is no longer fully checked).</summary>
+    public Action<string>? OnNote { get; set; }
 
     public long Messages => _messages;
     /// <summary>Differences so far, in all tables.</summary>
@@ -103,7 +111,7 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
 
         if (e.Op == (byte)'l')
         {
-            if (e.Phase == Phase.End && db.Pending.Count > 0) Settle(db);
+            if (e.Phase == Phase.End && db.Pending.Count > 0) Settle(db, sequence);
             db.Head = DbState.HeadPassed;
             Marker(table, doc, in e, sequence, time);
             return;
@@ -111,17 +119,19 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
         if (e.Op == (byte)'r')
         {
             // rows of a load come between transactions. They have no commit: they are neither compared with the high-water mark nor move it
-            if (db.Pending.Count > 0) Settle(db);
+            if (db.Pending.Count > 0) Settle(db, sequence);
             db.Head = DbState.HeadPassed;
             LoadRow(table, doc, in e, sequence);
             return;
         }
         if (!e.CommitLsn.Present || !Envelope.TryLsn(e.CommitLsn.Of(doc), out var hi, out var slot) || e.Seq < 0) throw new JsonException("a change without commit_lsn and seq");
         if (db.HasPosition && (hi, slot, e.Seq).CompareTo((db.Hi, db.Slot, db.Seq)) <= 0) { table.Replays++; return; }
-        if (db.Pending.Count > 0 && (hi != db.PendingHi || slot != db.PendingSlot)) Settle(db);
+        var another = hi != db.PendingHi || slot != db.PendingSlot;
+        if (db.Pending.Count > 0 && another) Settle(db, sequence);
         // the first transaction of a database the stream holds may have lost its beginning, when nothing of the database came before it
         if (db.Head == DbState.HeadNotYet) db.Head = DbState.HeadInside;
-        else if (db.Head == DbState.HeadInside && (hi != db.PendingHi || slot != db.PendingSlot)) db.Head = DbState.HeadPassed;
+        else if (db.Head == DbState.HeadInside && another) db.Head = DbState.HeadPassed;
+        if (another) db.PendingHead = db.Head == DbState.HeadInside;
         (db.PendingHi, db.PendingSlot) = (hi, slot);
         Change(table, doc, in e, sequence);
         (db.HasPosition, db.Hi, db.Slot, db.Seq) = (true, hi, slot, e.Seq);
@@ -154,12 +164,12 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
     /// <summary>A restore, or a database of the name created anew: positions start over and the rows are others. Nothing known holds.</summary>
     private void NewIncarnation(DbState db, ReadOnlySpan<byte> incarnation, ulong sequence)
     {
-        _notes.Add(string.Create(CultureInfo.InvariantCulture, $"{db.Server}/{db.Name}: incarnation changed from {Canon.Name(db.Incarnation)} to {Canon.Name(incarnation)} at stream sequence {sequence}: the state of its {db.Tables.Count} table(s) was reset; each needs a new historical load to be verified"));
-        foreach (var t in db.Tables) t.Reset("the database's incarnation changed");
+        Note(string.Create(CultureInfo.InvariantCulture, $"{db.Server}/{db.Name}: incarnation changed from {Canon.Name(db.Incarnation)} to {Canon.Name(incarnation)} at stream sequence {sequence}: the state of its {db.Tables.Count} table(s) was reset; each needs a new historical load to be verified"));
+        foreach (var t in db.Tables) t.Reset("the database's incarnation changed", sequence);
         db.Pending.Clear();
         db.Incarnation = incarnation.ToArray();
         db.HasPosition = false;
-        db.Head = DbState.HeadPassed; // the stream went on: the new incarnation's first transaction is whole
+        (db.Head, db.PendingHead) = (DbState.HeadPassed, false); // the stream went on: the new incarnation's first transaction is whole
     }
 
     // ---- changes -------------------------------------------------------------------------------------------------------------------
@@ -225,8 +235,10 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
                     // The key is empty, and nothing unseen may be there until the transaction ends: the row the stream had left (while the state is
                     // not complete: an entry per such key until then), the row inserted left as itself, or the row that came left as itself, so the
                     // one that may not be there was not (it would have had to leave when this one came). A row the stream had that the one that came
-                    // displaced still has to leave
-                    if (displaced is null ? !t.Complete : displaced.MayBeThere) Spend(t, kb);
+                    // displaced still has to leave. Where the row inserted left as itself, a row unseen alike may have left instead (a MERGE on a heap
+                    // that deletes a row alike the one it inserts on its key): after the transaction the key is not known to be empty
+                    if (displaced is { Was: Waiting.Unseen, Inserted: true }) Spend(t, kb, Displaced.SpentByInserted);
+                    else if (displaced is null ? !t.Complete : displaced.MayBeThere) Spend(t, kb);
                 }
             }
             else if (displaced is { Known: true } or { MayBeThere: true })
@@ -241,10 +253,10 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
                 Spend(t, kb);
                 wasDisplaced = true;
             }
-            else if (t.Complete || (displaced is { Was: Waiting.Spent } && t.Db.Head != DbState.HeadInside))
+            else if (t.Complete || (displaced is { Was: Waiting.Spent } && t.Db.Head != DbState.HeadInside) || IsEmptied(t, kb, hb))
             {
                 // no row the stream has, in a complete state; or the transaction emptied the key (every row that could be there left it, and none
-                // came since), so no row unseen can be there either: the arrival of this one is missing
+                // came since), or one before it did, so no row unseen can be there either: the arrival of this one is missing
                 _differing.Clear();
                 Report(t, DifferenceKind.RowNotThere, kb, 0, default, null, doc, in e, sequence, op == (byte)'d' ? "a delete of a row the stream does not have: its insert is missing" : "an update of a row the stream does not have: its insert is missing");
             }
@@ -259,11 +271,13 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
         else if (op == (byte)'d') t.Rows.Remove(kb, hb);
 
         if (after is null) return;
+        // a row comes onto a key the stream emptied: it is not empty any more, and nothing unseen was there
+        var wasEmptied = t.Emptied is not null && t.Emptied.Remove(ka, ha);
         if (op == (byte)'c' || moved || wasDisplaced)
         {
             var address = t.Rows.Find(ka, ha);
             if (address >= 0) Displace(t, ka, address, doc, in e, sequence);
-            else if (!t.Complete)
+            else if (!t.Complete && !wasEmptied)
             {
                 // a row moves onto, or is inserted on, a key the stream said nothing about yet: there may be a row, whose own change follows in
                 // this transaction (a MERGE on a heap logs the insert of a row before the delete of the row that had its key: KeyChangeTests). Not
@@ -291,17 +305,47 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
         if (!t.Db.Pending.Contains(t)) t.Db.Pending.Add(t);
     }
 
-    /// <summary>The transaction is over: rows that were displaced and never left were deleted without the stream saying so.</summary>
-    private void Settle(DbState db)
+    /// <summary>The transaction is over (<paramref name="sequence"/>: the message that shows it): rows that were displaced and never left were deleted
+    /// without the stream saying so, and a key it emptied stays empty until a row comes there.</summary>
+    private void Settle(DbState db, ulong sequence)
     {
         foreach (var t in db.Pending)
         {
             if (t.Displaced is null) continue;
             foreach (var d in t.Displaced)
+            {
                 if (d.Value.Known) Count(t, DifferenceKind.RowAlreadyThere, d.Key, d.Value.Position, d.Value.Sequence);
+                // the stream said who was on the key and no row is there: in a state that is not complete it is still known to be empty, unless the
+                // transaction's beginning may not be in the stream (a row may have come there in the part that is gone), or the row that left may
+                // have been one unseen alike the row inserted there (SpentByInserted)
+                else if (ReferenceEquals(d.Value, Displaced.Spent) && !t.Complete && !db.PendingHead && t.Rows.Find(d.Key, RowStore.Hash(d.Key)) < 0) Emptied(t, d.Key, sequence);
+            }
             t.Displaced = null;
         }
         db.Pending.Clear();
+    }
+
+    private static bool IsEmptied(TableState t, ReadOnlySpan<byte> key, ulong hash) => t.Emptied is not null && t.Emptied.Find(key, hash) >= 0;
+
+    /// <summary>Remembers a key the stream emptied while the table's state is not complete. Past <see cref="VerifierOptions.EmptiedKeys"/> it remembers
+    /// none for the table until a load of it ends, and says so: a change lost on such a key before a row comes there may not show (it is taken for one
+    /// nothing is known about, where a row unseen may be).</summary>
+    private void Emptied(TableState t, ReadOnlySpan<byte> key, ulong sequence)
+    {
+        if (t.Forgetting) return;
+        var hash = RowStore.Hash(key);
+        var store = t.Emptied ??= new RowStore();
+        if (store.Find(key, hash) >= 0) return;
+        if (store.Count < _options.EmptiedKeys) { store.Put(key, hash, 0, 0, default); return; }
+        t.Emptied = null;
+        (t.Unchecked ??= []).Add(new Unchecked(sequence));
+        Note(string.Create(CultureInfo.InvariantCulture, $"{t.Name}: NOT FULLY CHECKED from stream sequence {sequence}: the stream emptied more than {_options.EmptiedKeys} of its keys before a load of it ended, the most that are remembered (--emptied-keys); until a load of it ends, a change lost on such a key before a row comes there may not show"));
+    }
+
+    private void Note(string note)
+    {
+        _notes.Add(note);
+        OnNote?.Invoke(note);
     }
 
     private void Count(TableState t, DifferenceKind kind, ReadOnlySpan<byte> key, string position, ulong sequence)
@@ -311,9 +355,9 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
     }
 
     /// <summary>The stream has said who was on the key in this transaction: nothing more may be there unseen until it ends.</summary>
-    private static void Spend(TableState t, ReadOnlySpan<byte> key)
+    private static void Spend(TableState t, ReadOnlySpan<byte> key, Displaced? how = null)
     {
-        (t.Displaced ??= new Dictionary<byte[], Displaced>(Bytes.Comparer)).GetAlternateLookup<ReadOnlySpan<byte>>()[key] = Displaced.Spent;
+        (t.Displaced ??= new Dictionary<byte[], Displaced>(Bytes.Comparer)).GetAlternateLookup<ReadOnlySpan<byte>>()[key] = how ?? Displaced.Spent;
         if (!t.Db.Pending.Contains(t)) t.Db.Pending.Add(t);
     }
 
@@ -344,8 +388,9 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
             if (Differing(t, t.Rows.Shape(address), t.Rows.Cells(address), _b, count: true) > 0)
                 Report(t, DifferenceKind.LoadRowDiffers, key, t.Rows.Shape(address), t.Rows.Cells(address), _b, doc, in e, sequence, "the table's row is not the row the stream had: a change to this row is missing");
         }
-        else if (t.Complete)
+        else if (t.Complete || (t.Emptied is not null && t.Emptied.Remove(key, hash)))
         {
+            // a complete state lacks it, or the stream emptied the key and no row came there since
             _differing.Clear();
             Report(t, DifferenceKind.LoadRowNotInStream, key, 0, default, null, doc, in e, sequence, "the table has a row the stream does not have: its insert is missing");
         }
@@ -396,6 +441,9 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
         t.Rows.Trim();
         var at = string.Create(CultureInfo.InvariantCulture, $"stream sequence {sequence}{(time == default ? "" : $" ({time.UtcDateTime:yyyy-MM-dd HH:mm:ss}Z)")}, load {Canon.Name(id.Of(doc))}");
         if (!t.Complete) (t.Complete, t.Baseline) = (true, "first complete load at " + at);
+        // every key the state lacks is empty now: what was remembered of emptied ones is not needed, and the table is fully checked again
+        t.Emptied = null;
+        if (t.Forgetting) t.Unchecked![^1].To = at;
         if (load.CompleteAtBegin) (t.Compared, t.ComparedNow, t.LastCompared) = (t.Compared + 1, t.ComparedNow + 1, at);
     }
 
@@ -422,7 +470,7 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
         if (n == 0) return false;
         if (!same || n != t.KeyColumns!.Length)
         {
-            if (t.KeyColumns is not null) t.Reset("its key columns changed");
+            if (t.KeyColumns is not null) t.Reset("its key columns changed", _lastSequence);
             t.KeyColumns = _keyColumns.AsSpan(0, n).ToArray();
         }
         length = Shorten(ref _ka, length);
@@ -531,22 +579,28 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
         UnreadableExamples = [.. _unreadableExamples], UnknownOperations = _unknown, Heartbeats = _heartbeats, Notes = [.. _notes], Tables = [.. _order.Select(TableReport)],
     };
 
-    private static TableReport TableReport(TableState t)
+    private TableReport TableReport(TableState t)
     {
         var differences = t.ByKind.Sum();
         var keyless = t.KeyColumns is null && t.WithoutKey > 0;
-        var (verdict, reason) = differences > 0 ? (Verdict.Different, $"{differences} difference(s) between the stream and the table; after each the state took what the stream says")
+        // a part of the stream where a change lost on a key the stream emptied may not have shown: never verified, whatever loads said since
+        var notFully = t.Unchecked is null ? null : string.Create(CultureInfo.InvariantCulture,
+            $"not fully checked {string.Join(" and ", t.Unchecked.Select(u => $"from stream sequence {u.From} {(u.To is null ? "on (no load of it has ended since)" : "to " + u.To)}"))}: the stream emptied more than {_options.EmptiedKeys} of its keys before a load of it ended, the most that are remembered, and a change lost on such a key before a row came there may not have shown; run with a larger --emptied-keys to check it fully");
+        var (verdict, reason) = differences > 0 ? (Verdict.Different, $"{differences} difference(s) between the stream and the table; after each the state took what the stream says{(notFully is null ? "" : "; and it was " + notFully)}")
             : keyless ? (Verdict.CannotBeVerified, $"its {t.WithoutKey} event(s) have no key: rows cannot be told apart")
+            : notFully is not null ? (Verdict.CannotBeVerified, notFully)
             : t.ComparedNow > 0 ? (Verdict.Verified, $"{t.ComparedNow} historical load(s) compared row by row with the state the stream had built, the last at {t.LastCompared}; every change is chained to it")
             : t.Complete ? (Verdict.NotVerifiedYet, "one complete load is the baseline; the next load will be compared with it (changes since are checked against it)")
             : t.Loads is { Count: > 0 } ? (Verdict.NotVerifiedYet, "a historical load has begun and not ended")
             : t.Resets > 0 ? (Verdict.NotVerifiedYet, $"its state was reset ({t.ResetReason}) and no complete load came since")
+            : t.EndsWithoutBegin > 0 ? (Verdict.NotVerifiedYet, $"{t.EndsWithoutBegin} load(s) of it ended whose begin is not in the stream (begun before its first message, or the begin was lost): not compared; only changes to rows seen before are checked")
             : (Verdict.NotVerifiedYet, "the stream does not reach back to a complete historical load of this table: only changes to rows seen before are checked");
         return new TableReport
         {
             Server = t.Db.Server, Database = t.Db.Name, Schema = t.Schema, Table = t.Table, Incarnation = t.Db.Incarnation is null ? "" : Canon.Name(t.Db.Incarnation),
-            Verdict = verdict, Reason = reason, Baseline = t.Baseline, RowsInState = t.Rows.Count, StateBytes = t.Rows.Bytes, Events = t.Events, Changes = t.Changes,
-            LoadRows = t.LoadRows, Loads = t.LoadsEnded, LoadsCompared = t.Compared, LoadsStartedOver = t.LoadsStartedOver, ReplaysSkipped = t.Replays, Retyped = t.Retyped,
+            Verdict = verdict, Reason = reason, Baseline = t.Baseline, RowsInState = t.Rows.Count, StateBytes = t.Rows.Bytes + (t.Emptied?.Bytes ?? 0), EmptiedKeys = t.Emptied?.Count ?? 0,
+            NotFullyChecked = notFully, Events = t.Events, Changes = t.Changes,
+            LoadRows = t.LoadRows, Loads = t.LoadsEnded, LoadsCompared = t.Compared, LoadsStartedOver = t.LoadsStartedOver, LoadsWithoutBegin = t.EndsWithoutBegin, ReplaysSkipped = t.Replays, Retyped = t.Retyped,
             WithoutKey = t.WithoutKey, NotCheckable = t.NotCheckable, Undecided = t.Displaced?.Count(d => d.Value.Known) ?? 0, Resets = t.Resets, Differences = differences,
             ByKind = Enum.GetValues<DifferenceKind>().ToDictionary(k => k, k => t.ByKind[(int)k]), Examples = [.. t.Examples],
         };
@@ -771,6 +825,10 @@ internal sealed record Displaced(Waiting Was, int Shape, byte[] Cells, string Po
     /// <summary>One for every spent key: it carries nothing of its own (an entry per key a row left, in a transaction of a table that is not complete,
     /// is what a large delete holds until it ends).</summary>
     public static readonly Displaced Spent = new(Waiting.Spent, -1, [], "", 0);
+    /// <summary>Spent as <see cref="Spent"/>, by a row inserted onto a key nothing was known about that left with its values: taken for the row inserted
+    /// until the transaction ends, though a row unseen alike may have left instead (a MERGE on a heap that deletes a row alike the one it inserts on its
+    /// key, measured in KeyChangeTests: the table keeps the row inserted). So after the transaction the key is not known to be empty.</summary>
+    public static readonly Displaced SpentByInserted = new(Waiting.Spent, -1, [], "", 0) { Inserted = true };
     public bool Known => Was == Waiting.Known;
     /// <summary>A row that may have been on the key, and may leave yet: if it does not, nothing was deleted.</summary>
     public bool MayBeThere => Was is Waiting.Unseen or Waiting.Maybe;
@@ -807,6 +865,9 @@ internal sealed class DbState(string server, string name)
     /// came in the part that is gone.</summary>
     public byte Head;
     public const byte HeadNotYet = 0, HeadInside = 1, HeadPassed = 2;
+    /// <summary>The transaction at (<see cref="PendingHi"/>, <see cref="PendingSlot"/>) began as <see cref="HeadInside"/>: what it empties is not known to
+    /// be empty after it either (a begin marker inside it does not change that).</summary>
+    public bool PendingHead;
     private HashSet<ulong>? _ids;
     private Queue<ulong>? _order;
 
@@ -851,6 +912,13 @@ internal sealed class TableState(DbState db, byte[] id, string schema, string ta
     public bool Complete;
     public Dictionary<byte[], Load>? Loads;
     public Dictionary<byte[], Displaced>? Displaced;
+    /// <summary>Keys the stream emptied while the state is not complete: no row is on them (the stream said who was, and that one left), so a change of
+    /// a row there is one whose arrival is missing, as in a complete state. A row that comes takes its key out; the end of a load drops them all.</summary>
+    public RowStore? Emptied;
+    /// <summary>Where the table was not fully checked: it emptied more keys than are remembered, from a message until a load ended (or its state was
+    /// reset). Kept after that, as differences are: a change lost there may never show.</summary>
+    public List<Unchecked>? Unchecked;
+    public bool Forgetting => Unchecked is { Count: > 0 } u && u[^1].To is null;
     public string? Baseline, LastCompared, ResetReason;
     public long Events, Changes, LoadRows, Replays, Retyped, WithoutKey, NotCheckable, LoadsEnded, LoadsStartedOver, Compared, ComparedNow, EndsWithoutBegin, Resets;
 
@@ -900,11 +968,20 @@ internal sealed class TableState(DbState db, byte[] id, string schema, string ta
 
     public string[] KeyNames() => KeyColumns is null ? [] : _keyNames is { } names && names.Length == KeyColumns.Length ? names : _keyNames = [.. KeyColumns.Select(c => Canon.Name(ColumnNames[c]))];
 
-    /// <summary>Nothing known holds any more. Differences found stay found.</summary>
-    public void Reset(string why)
+    /// <summary>Nothing known holds any more. Differences found stay found, and so does where the table was not fully checked.</summary>
+    public void Reset(string why, ulong sequence)
     {
         Rows.Clear();
-        (Loads, Displaced, Complete, Baseline, ComparedNow, ResetReason, _keyNames) = (null, null, false, null, 0, why, null);
+        if (Forgetting) Unchecked![^1].To = string.Create(CultureInfo.InvariantCulture, $"stream sequence {sequence}, where its state was reset");
+        (Loads, Displaced, Emptied, Complete, Baseline, ComparedNow, ResetReason, _keyNames) = (null, null, null, false, null, 0, why, null);
         Resets++;
     }
+}
+
+/// <summary>A part of the stream where a table was not fully checked: from the message that ended the transaction whose emptied key was one too many,
+/// to where a load of it ended (null while none has).</summary>
+internal sealed class Unchecked(ulong from)
+{
+    public readonly ulong From = from;
+    public string? To;
 }

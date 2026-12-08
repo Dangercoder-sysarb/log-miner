@@ -97,11 +97,15 @@ public sealed class StreamVerificationTests(ITestOutputHelper output) : IDisposa
         return list;
     }
 
-    private static VerificationReport Verify(IReadOnlyList<Message> messages, int without = -1)
+    private static VerificationReport Verify(IReadOnlyList<Message> messages, int without = -1, Action<VerificationReport>? watch = null)
     {
         var v = new StreamVerifier();
         for (var i = 0; i < messages.Count; i++)
-            if (i != without) v.Add(messages[i].Subject, messages[i].Data, messages[i].Id, messages[i].Seq);
+        {
+            if (i == without) continue;
+            v.Add(messages[i].Subject, messages[i].Data, messages[i].Id, messages[i].Seq);
+            watch?.Invoke(v.Report());
+        }
         return v.Report();
     }
 
@@ -178,9 +182,13 @@ public sealed class StreamVerificationTests(ITestOutputHelper output) : IDisposa
             await engine.DisposeAsync(); await store.DisposeAsync(); await sink.DisposeAsync();
 
             var messages = await MessagesAsync(url);
-            var report = Verify(messages);
+            // keys the stream emptied before a table's first load ended, which the verifier remembers until it ends: how many at once
+            var emptied = 0L;
+            var report = Verify(messages, watch: r => emptied = Math.Max(emptied, r.Tables.Sum(t => t.EmptiedKeys)));
             output.WriteLine(report.ToText());
+            output.WriteLine(string.Create(CultureInfo.InvariantCulture, $"keys remembered as emptied before a first load ended, at most at once: {emptied}"));
             Assert.True(report.Clean, report.ToText());
+            Assert.True(report.Tables.All(t => t.NotFullyChecked is null), report.ToText());
             Assert.Equal(3, report.Count(Verdict.Verified));
             Assert.Equal(3, report.Tables.Count);
 

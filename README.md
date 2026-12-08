@@ -139,7 +139,8 @@ dotnet run --project src/LogMiner.Verify -c Release -- --stream LOGMINER --url n
 ```
 
 It reads the stream only (no SQL Server, no acknowledgements) and checks every change against the row before it, and every load against what the
-stream has built. `--follow` keeps watching, `--strict` also fails for tables that no load was compared with yet.
+stream has built. `--follow` keeps watching, `--strict` also fails for tables that no load was compared with yet (or that it could not check
+fully: more keys emptied before a table's first load ended than `--emptied-keys`, which it says).
 
 ## Heartbeats
 

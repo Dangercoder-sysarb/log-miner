@@ -412,16 +412,23 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
     /// <paramref name="dropEach"/>, also the stream without each of those changes, one at a time: every one is noticed.</summary>
     private static void Verifier(IReadOnlyList<SinkMessage> all, StringBuilder log, List<string> failures, List<JsonElement>? dropEach)
     {
-        static VerificationReport Run(IReadOnlyList<SinkMessage> all, int without)
+        static VerificationReport Run(IReadOnlyList<SinkMessage> all, int without, Action<VerificationReport>? watch = null)
         {
             var v = new StreamVerifier();
             for (var i = 0; i < all.Count; i++)
-                if (i != without) v.Add(all[i].Destination, all[i].Payload.Span, all[i].MessageId, (ulong)(i + 1));
+            {
+                if (i == without) continue;
+                v.Add(all[i].Destination, all[i].Payload.Span, all[i].MessageId, (ulong)(i + 1));
+                watch?.Invoke(v.Report());
+            }
             return v.Report();
         }
-        var report = Run(all, -1);
-        log.AppendLine("== logminer-verify").Append(report.ToText());
+        // keys the stream emptied before a table's first load ended, which the verifier remembers until it ends: how many the cases make at once
+        var emptied = 0L;
+        var report = Run(all, -1, r => emptied = Math.Max(emptied, r.Tables.Sum(t => t.EmptiedKeys)));
+        log.AppendLine("== logminer-verify").Append(report.ToText()).AppendLine(CultureInfo.InvariantCulture, $"keys remembered as emptied before a first load ended, at most at once: {emptied}");
         if (!report.Clean) failures.Add("logminer-verify: differences in the stream as published:\n" + report.ToText());
+        if (report.Tables.FirstOrDefault(t => t.NotFullyChecked is not null) is { } partly) failures.Add($"logminer-verify: {partly.Name} not fully checked: {partly.NotFullyChecked}");
         if (report.Count(Verdict.Verified) != Tables.Length) failures.Add($"logminer-verify: {report.Count(Verdict.Verified)} of {Tables.Length} tables verified");
         if (dropEach is null) return;
         var ids = dropEach.Where(e => e.GetProperty("op").GetString() is "c" or "d" || e.GetProperty("before").GetRawText() != e.GetProperty("after").GetRawText())

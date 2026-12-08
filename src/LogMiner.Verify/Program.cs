@@ -18,7 +18,7 @@ internal static class Program
 {
     private const string Usage = """
         logminer-verify --stream <name> [--url nats://127.0.0.1:4222] [--subject cdc.>] [--creds <file>] [--follow] [--json] [--strict]
-                        [--examples 5] [--replay-window 100000] [--ignore-load-rows]
+                        [--examples 5] [--replay-window 100000] [--emptied-keys 1000000] [--ignore-load-rows]
 
           Reads the stream from its first message and compares it with its tables: every change against the row the stream had (chain), and
           every historical load, row by row, against the state the stream has built.
@@ -27,9 +27,12 @@ internal static class Program
           take precedence. In a pod: kubectl exec <pod> -- dotnet /app/verify/logminer-verify.dll
           --follow            keep running; report differences as they come; Ctrl+C prints the report and exits with 0
           --json              the report as JSON on standard output
-          --strict            exit code 3 when there is no difference but a table is not verified (no complete load to compare with)
+          --strict            exit code 3 when there is no difference but a table is not verified (no complete load to compare with, no
+                              key, or not fully checked)
           --examples          examples kept per table and kind of difference
           --replay-window     message ids of load rows remembered per database to pass over repeats (0: none)
+          --emptied-keys      keys the stream emptied before a load of a table ended that are remembered per table (37 bytes each); a
+                              table that empties more is not fully checked until a load of it ends, and is never reported as verified
           --ignore-load-rows  do not compare the number of rows a load announces with the rows that arrived
           exit code: 0 no difference, 1 differences, 2 usage or connection
         """;
@@ -41,7 +44,7 @@ internal static class Program
         var given = new Dictionary<string, string>(StringComparer.Ordinal);
         NatsConnectionOptions connection;
         bool follow = false, json = false, strict = false, loadRows = true;
-        int examples = 5, window = 100_000;
+        int examples = 5, window = 100_000, emptied = new VerifierOptions().EmptiedKeys;
         try
         {
             for (var i = 0; i < args.Length; i++)
@@ -59,6 +62,7 @@ internal static class Program
                     case "--ignore-load-rows": loadRows = false; break;
                     case "--examples": examples = int.Parse(Value(), CultureInfo.InvariantCulture); break;
                     case "--replay-window": window = int.Parse(Value(), CultureInfo.InvariantCulture); break;
+                    case "--emptied-keys": emptied = int.Parse(Value(), CultureInfo.InvariantCulture) is >= 0 and var n ? n : throw new ArgumentException("--emptied-keys is 0 or more"); break;
                     case "--help" or "-h" or "-?": Console.Out.WriteLine(Usage); return 0;
                     default: throw new ArgumentException($"unknown argument {args[i]}");
                 }
@@ -80,9 +84,10 @@ internal static class Program
 
         using var stop = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
-        var verifier = new StreamVerifier(new VerifierOptions { Examples = examples, ReplayWindow = window, CheckLoadRows = loadRows });
-        // while following, a difference is said when it is found; the report comes at the end
+        var verifier = new StreamVerifier(new VerifierOptions { Examples = examples, ReplayWindow = window, CheckLoadRows = loadRows, EmptiedKeys = emptied });
+        // while following, a difference is said when it is found; the report comes at the end. A note (a table no longer fully checked) is said at once
         if (follow) verifier.OnDifference = d => Console.Error.WriteLine($"DIFFERENT {d}");
+        verifier.OnNote = n => Console.Error.WriteLine(n);
         var notes = new List<string>();
         var facts = new StreamFacts();
         try

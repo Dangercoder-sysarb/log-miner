@@ -158,15 +158,19 @@ public class StreamVerifierProperties
     /// <item>in a table without a complete load, a change of a row whose key another row moved onto or was inserted on earlier in the same
     /// transaction (a MERGE on a heap logs such an insert first), until the stream has said who was on that key: the row that was there may be
     /// one the stream never showed;</item>
-    /// <item>in a table without a complete load, a change lost on a key the stream emptied in an earlier transaction, before a row is inserted or
-    /// moved there: that key is taken for one nothing is known about;</item>
+    /// <item>a change lost on a key the stream emptied before a table's first load ended, in a table that emptied more such keys than the verifier
+    /// remembers (<see cref="VerifierOptions.EmptiedKeys"/>; never reached here): the table is then reported as not fully checked, never verified;</item>
+    /// <item>in a table without a complete load, a change lost in a later transaction on a key where a row inserted while nothing was known about the
+    /// key left with its own values: a row unseen alike may have left instead (a MERGE on a heap that inserts first), so that key is not known to be
+    /// empty;</item>
     /// <item>changes of a row the stream had said nothing about yet in a table without a complete load: "only once the key's state is known";</item>
     /// <item>in a table without a complete load, a row moves onto a key nothing was known about and a row alike leaves it in the same transaction
     /// (two rows that exchange their keys, or one that moves there and on): whether a row stays there is not known until a load reads the key,
     /// a change names it or a load ends without either, so a lost delete or insert of that one row in between shows only if a value differs;</item>
     /// <item>a value altered into the value the table has, or in an image nothing is compared with (a row of a load for a key that is new);</item>
     /// <item>a value altered to another JSON kind: that is a retyped column by the rules, so the damage never does that;</item>
-    /// <item>markers: a lost begin or end loses a comparison, not an event; rows of a load exchanged with rows of other keys;</item>
+    /// <item>markers: a lost begin or end loses a comparison, not an event (an end without its begin compares nothing, and the report counts it);
+    /// rows of a load exchanged with rows of other keys;</item>
     /// <item>messages of different databases, tables or rows exchanged: every order of those is a correct stream. (Two changes of one database
     /// exchanged are a lost change: the first is then below the high-water mark.)</item>
     /// <item>tables without a key.</item>
@@ -202,6 +206,7 @@ public class StreamVerifierProperties
         Feed(v, stream, 0, stream.Count);
         Cover(sim);
         Cover(oracle.Seen is null ? "harmless" : oracle.ByChain ? "seen-by-chain" : "seen-by-load");
+        if (oracle.Seen?.Contains("the stream emptied", StringComparison.Ordinal) == true) Cover("seen-on-a-key-emptied-before"); // in a transaction before, the replica not complete
         Cover((oracle.Seen is null ? "harmless: " : "seen: ") + damage);
         if (oracle.Seen is null) Cover($"harmless ({why}): {damage}");
         // One more thing that cannot be seen, by the rules about columns: a row of a load that was read before a column was dropped and is
@@ -243,7 +248,7 @@ public class StreamVerifierProperties
             "load-begins", "load-row", "load-ends", "chunk-row-dropped", "load-starts-over", "chunk-published-again", "restart-during-load", "replay", "restart-inside-transaction",
             "load-message-redelivered", "column-added", "column-dropped", "column-retyped", "column-retyped-back", "incarnation", "incarnation-noted",
             "stream-without-its-head", "table-with-replays", "retyped-value-seen", "table-with-load-started-over",
-            "seen-by-chain", "seen-by-load", "harmless", "loaded-first",
+            "seen-by-chain", "seen-by-load", "harmless", "loaded-first", "seen-on-a-key-emptied-before",
             "seen: dropped-c", "seen: dropped-u", "seen: dropped-d", "seen: dropped-r", "seen: altered-c", "seen: altered-u", "seen: altered-d", "seen: altered-r", "seen: swapped",
         ];
         var report = string.Join(" | ", Coverage.OrderBy(k => k.Key, StringComparer.Ordinal).Select(k => $"{k.Key}={k.Value}"));
