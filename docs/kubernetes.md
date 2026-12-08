@@ -47,7 +47,7 @@ over several active pods would take: [design.md](design.md#one-active-pod-and-a-
    # then add to infra/k8s/base/deployment.yaml, under the pod's spec:   imagePullSecrets: [ { name: ghcr } ]
    ```
 
-Without GitHub Actions, build and push it yourself (223 MB, not root, read-only root file system):
+Without GitHub Actions, build and push it yourself (235 MB, about 70 MB compressed, not root, read-only root file system):
 
 ```bash
 docker build -t registry.example.com/logminer:1.0 .

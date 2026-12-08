@@ -1463,6 +1463,18 @@ run 5 had found and was shrinking (a case of it takes minutes): the wrong order 
   this blob on d4e500f store what a crashed process had handed over after the next one began to take over, too (three rows of
   `00000001:00000002:000A`, the newer change of the open case's pair): the same kind of thing, with the destination up and the process crashed
   rather than ended; that the open case is this is not shown.
+* Closed: a row missing from the docs' replica after Settle (fix5's final Core run, behind a spool whose `AckOn` is switched, kept a day as a
+  skipped fact; and a four-step one with `AckOn=Delivered` that the final run found: chunk readings that fail twice, a release by someone else, a
+  crash, a load) was the model's. Settle ended once the stream had caught up while a load waited for the retry of a failed chunk reading, and checked
+  the replica without the load; it now waits while a load is active or queued (the blob failed 2 of 2 replays before, and did not reproduce in 3
+  after). In the service the load goes on, a little later: a database whose load waits for a retry is read again only when something wakes it (log
+  writes, a heartbeat that is due, the sweep: `SweepInterval`, 30 s by default, spread over the databases), so on a quiet database a failed chunk
+  reading is tried again up to a sweep after its own pause (`DatabaseCapture`'s `snapshotWork`: latency, not a loss; read from the code).
+* The final run on e20763a had Core red in 4 of 6 runs, every one the model's: the fixed spool case above; Hegel's TooSlow check on the main property
+  (9 inputs in 30.6 s on an idle machine, no blob); and the coverage test missing a rare scenario in a run of 160 cases (`load-ended-after-reading-again`
+  0, 8, 9, 17, 10, 18 times in the six runs; `lost-receipt(spool)` 46, 12, 12, 0, 16, 27). The property now runs its 80 cases with that health check
+  off, as the coverage test did, and the coverage test goes on with another 160 cases while a scenario is missing, up to 480; every scenario must still
+  be reached.
 * A run that ends with more log than its stream reads in 10 s (Settle's limit: four rows a pump behind a spool that acknowledges on delivery, the
   capture still reading and idle between pumps) is taken for 24 changes never delivered; and a final load that has 11 loads queued before it is
   taken for one that did not finish in 30 s. The first is the model's limit of time, not a loss (the pumps were still reading when it ran out); the
@@ -1520,7 +1532,7 @@ issuing the insert to the consumer receiving the event from JetStream.
   the restart every database reloads its layouts: the first ones are current within a second or two, the last after ~18 s.
 
 ### Off the database host (a container, Kubernetes)
-The service is managed code and runs as a Linux container as it is (`Dockerfile`, 223 MB, no shell, not root, read-only root file system; `infra/k8s`). Position,
+The service is managed code and runs as a Linux container as it is (`Dockerfile`, 235 MB as `docker images` shows it on .NET 11, about 70 MB compressed, no shell, not root, read-only root file system; `infra/k8s`). Position,
 gaps, requests and the lease are in SQL Server, so a pod has no volume. It is configured by environment variables alone; how to deploy it, every setting:
 [kubernetes.md](kubernetes.md). *Measured* on one machine (the Windows instance, 1,200 databases, 200 tx/s, one run each
 after 60 s; run to run, p99 varies between 7 and 14 ms):

@@ -199,3 +199,7 @@ what they are for: SQL Server 2022 with a server certificate `LogMinerTdeCert` (
 The backup and restore scenarios restore, freeze and fill databases on that instance.
 The whole-server restores also roll that instance's docker container back (`LOGMINER_IT_CONTAINER`, and `LOGMINER_IT_DOCKER` when docker is not
 on the path); leave them out with `--filter "Category!=Docker"`.
+A lab container in WSL2 reached from Windows at `127.0.0.1` goes through WSL's port forwarding, which answered no more than about 123 to 133
+connections at once on the machine these tests ran on (measured; from inside WSL 250 at once were answered). `GapTests`'
+`A_transaction_that_is_gone_from_the_block_of_the_position_is_reported` opens up to 200 and then fails at the pre-login: point `LOGMINER_IT_CS` at the
+WSL machine's own address through a plain TCP relay there, or run that test from inside WSL.
