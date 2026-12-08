@@ -988,9 +988,9 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
         var uncompared = notCompared.Where(n => positions.ContainsKey(n.Database) && !rewritten.Contains(n.Database)).ToList();
         foreach (var name in receiptsUnchecked) _notCompared[name] = 0;
         foreach (var (name, _) in uncompared) _notCompared[name] = 0;
-        // Once per run and database, the first few by name and the rest counted, each reason on its own: first those whose receipt the destination could not
-        // check, as a loss of the destination's is not noticed for them; then those it said nothing comparable of (after a while without changes every database
-        // of a stream with a MaxAge is among these). Found by a review: the first were named only while fewer than five of the others were not compared in the
+        // Once per run and database, the first few by name and the rest counted, in two lists: first those whose receipt the destination could not check, as a
+        // loss of the destination's is not noticed for them; then those it said nothing comparable of, whatever the reason (after a while without changes every
+        // database of a stream with a MaxAge is among these: a database with a rarer reason past the first five is only counted, the health line says so). Found by a review: the first were named only while fewer than five of the others were not compared in the
         // same take-over, and one in both lists only with the other reason.
         var fresh = receiptsUnchecked.Where(n => _receiptNotCheckedTold.TryAdd(n, 0)).ToList();
         foreach (var name in fresh.Take(5))
