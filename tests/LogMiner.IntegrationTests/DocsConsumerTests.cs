@@ -94,6 +94,18 @@ public sealed class DocsConsumerTests
     public void A_row_inserted_and_deleted_on_the_key_of_a_stale_row_while_its_load_runs_is_left_to_the_load(string story, string copy) => Assert.Equal(copy, Play(story));
 
     /// <summary>
+    /// On a copy that lacks the rows (the stream began after they were there, no load yet), a change does not take away a row this transaction wrote
+    /// under its before's key that is not its before: the row it is of was there unseen (`written`). Without that, an exchange, or a MERGE that moves a
+    /// row onto, or inserts one on, the key of a row it deletes, lost the row that came. (With a load the chunk is read again there, which hides this.)
+    /// </summary>
+    [Theory]
+    [InlineData("u1a>2a u2b>1b", "1b:~ 2a:~")]
+    [InlineData("u1a>2a d2b", "2a:~")]
+    [InlineData("c2m d2b", "2m:~")]
+    public void On_a_copy_that_lacks_the_rows_a_change_does_not_take_away_a_row_this_transaction_wrote_that_is_not_its_before(string story, string copy) =>
+        Assert.Equal(copy, Play(story));
+
+    /// <summary>
     /// Every row a row arrives on is set aside, not only the first: a stale row set aside did not make room for a row of the transaction that a second
     /// arrival found there, and the delete of that one took the row just written (found by the model, on a gap's load).
     /// </summary>

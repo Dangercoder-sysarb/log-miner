@@ -957,7 +957,10 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
   A row inserted onto a key nothing was known about may have a row there unseen whose own change follows in the transaction (a `MERGE` on a heap
   logs that insert first: 138aaa9), but a row alike that leaves is the one inserted, not one that may not be there: a `MERGE` that deletes a row
   alike the one it inserts on its key is reported as a missing insert at the next load, or at once (a `BeforeImage` or a `RowNotThere`) when the
-  transaction changes the row it inserted again (false differences, chosen over the loss that keeping the row hid; not measured). And once the
+  transaction changes the row it inserted again (false differences, chosen over the loss that keeping the row hid). *Measured* once, in
+  `KeyChangeTests` with the first load reading while that `MERGE` committed on rows the stream never saw, before a load read such a chunk again: a
+  false `LoadRowNotInStream` for the row at the next load, on the heap and on the other table; with the chunk read again the first load reads the
+  row while the state is not complete, and nothing is reported. And once the
   stream has said who was on such a key in a transaction (the row unseen left, also before any row came; the row that came left as itself; or the
   row the stream had there left), nothing unseen is supposed there again in it, and while no row is on it the key is empty: a before image of a row
   there is a `RowNotThere`, as in a complete state. That costs an entry per key a row left until the transaction ends, only while the state is not

@@ -467,8 +467,8 @@ again when a transaction committed while it was read brought a row onto a key an
 chunk's rows or the transaction shows a key that is not the clustered index (a `u` that moves a row, a second row arriving on a key before one left
 it): the chunk's rows then come after those changes, and the load's end leaves the copy with the table's rows. *Measured* with the first load
 reading the rows while they changed (`KeyChangeTests`): every way above was then right except `u: upsert after` (changed and changed back, the
-insert whose key changed: its rows stay, as the load saw them changed). Before (no second reading, found by a review) the recipe lacked a row of
-every case above, and nothing said so. A load that begins after the change reads the rows anyway. `written` is for such a copy too: a row that a
+insert whose key changed: its rows stay, as the load saw them changed). Before, with no second reading, the recipe lacked a row in each case
+above (*measured*: two alike rows exchanging keys, an alike shift, both alike `MERGE`s, on the heap and on the other table), and nothing said so. A load that begins after the change reads the rows anyway. `written` is for such a copy too: a row that a
 `u` moved onto a key the copy had nothing under is not taken away by the change of the row that was there unseen; and while a load runs, a row this
 transaction wrote that a change takes away again gives no value that is not in the log (it may stand for a row alike that the copy lacks: found by a
 model of the recipe). A copy that holds a row the table no longer has (a gap, while its load runs), when a transaction inserts a row alike on its key
