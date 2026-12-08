@@ -1,5 +1,6 @@
 # Unit tests of prometheus-rules.yaml: promtool test rules prometheus-rules.test.yaml (promtool 3.16.0). Two instances of one SQL Server instance in a
-# namespace (scraped: job and instance are the target's), as docs/monitoring.md describes them.
+# namespace (scraped: job and instance are the target's), as docs/monitoring.md describes them. Every alert has a case that fires and one just short of
+# it (at its threshold, or a minute before its for: has passed), with the labels and text it fires with; a healthy pair fires none of them.
 rule_files: [ prometheus-rules.yaml ]
 evaluation_interval: 1m
 
@@ -362,3 +363,339 @@ tests:
             exp_annotations:
               summary: "logminer logminer-sql01: the log is not sampled (the statement fails or does not come back), so no alert on the log can fire"
               runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerlognotsampled
+
+  # a healthy pair: one captures, one waits, the log is sampled by both and held by REPLICATION as usual (the bookmark), log backups every 15 minutes,
+  # heartbeats sent and none failing. No alert at all
+  - interval: 1m
+    input_series:
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="a"}', values: '1x80' }
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="b"}', values: '0x80' }
+      - { series: 'logminer_standby{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0x80' }
+      - { series: 'logminer_standby{namespace="logminer-sql01", job="logminer", instance="b"}', values: '1x80' }
+      - { series: 'logminer_runs_failed_total{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0x80' }
+      - { series: 'logminer_runs_failed_total{namespace="logminer-sql01", job="logminer", instance="b"}', values: '0x80' }
+      - { series: 'logminer_gaps_total{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0x80' }
+      - { series: 'logminer_gaps_total{namespace="logminer-sql01", job="logminer", instance="b"}', values: '0x80' }
+      - { series: 'logminer_databases_faulted{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0x80' }
+      - { series: 'logminer_databases_not_opened{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0x80' }
+      - { series: 'logminer_foreign_releases{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0x80' }
+      - { series: 'logminer_release_blocked{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0x80' }
+      - { series: 'logminer_release_lag_max_seconds{namespace="logminer-sql01", job="logminer", instance="a"}', values: '12x80' }
+      - { series: 'logminer_sink_healthy{namespace="logminer-sql01", job="logminer", instance="a"}', values: '1x80' }
+      - { series: 'logminer_publish_lag_max_seconds{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0.004x80' }
+      - { series: 'logminer_stream_wait_max_seconds{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0x80' }
+      - { series: 'logminer_doorbell_pushing{namespace="logminer-sql01", job="logminer", instance="a"}', values: '1x80' }
+      - { series: 'logminer_heartbeats_total{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0+1200x80' }
+      - { series: 'logminer_heartbeat_failures_total{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0x80' }
+      - { series: 'logminer_heartbeat_stale_databases{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0x80' }
+      - { series: 'logminer_heartbeat_action_failures_total{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0x80' }
+      - { series: 'logminer_log_wait_databases{namespace="logminer-sql01", job="logminer", instance="a", reason="replication"}', values: '1200x80' }
+      - { series: 'logminer_log_wait_databases{namespace="logminer-sql01", job="logminer", instance="b", reason="replication"}', values: '1200x80' }
+      - { series: 'logminer_log_replication_held_max_bytes{namespace="logminer-sql01", job="logminer", instance="a"}', values: '20971520x80' }
+      - { series: 'logminer_log_replication_held_max_bytes{namespace="logminer-sql01", job="logminer", instance="b"}', values: '20971520x80' }
+      - { series: 'logminer_log_used_max_ratio{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0.4x80' }
+      - { series: 'logminer_log_used_max_ratio{namespace="logminer-sql01", job="logminer", instance="b"}', values: '0.4x80' }
+      - { series: 'logminer_log_backup_age_max_seconds{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0+60x14 0+60x14 0+60x14 0+60x14 0+60x14 0+60x5' }
+      - { series: 'logminer_log_backup_age_max_seconds{namespace="logminer-sql01", job="logminer", instance="b"}', values: '0+60x14 0+60x14 0+60x14 0+60x14 0+60x14 0+60x5' }
+      - { series: 'logminer_log_held_over_limit_databases{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0x80' }
+      - { series: 'logminer_log_held_over_limit_databases{namespace="logminer-sql01", job="logminer", instance="b"}', values: '0x80' }
+    alert_rule_test:
+      - { eval_time: 70m, alertname: LogMinerMetricsAbsent, exp_alerts: [] }
+      - { eval_time: 70m, alertname: LogMinerNoActiveInstance, exp_alerts: [] }
+      - { eval_time: 70m, alertname: LogMinerNoStandby, exp_alerts: [] }
+      - { eval_time: 70m, alertname: LogMinerRunsRestarting, exp_alerts: [] }
+      - { eval_time: 70m, alertname: LogMinerGapRecorded, exp_alerts: [] }
+      - { eval_time: 70m, alertname: LogMinerForeignRelease, exp_alerts: [] }
+      - { eval_time: 70m, alertname: LogMinerReleaseBlocked, exp_alerts: [] }
+      - { eval_time: 70m, alertname: LogMinerReleaseLag, exp_alerts: [] }
+      - { eval_time: 70m, alertname: LogMinerDatabasesFaulted, exp_alerts: [] }
+      - { eval_time: 70m, alertname: LogMinerDatabasesNotOpened, exp_alerts: [] }
+      - { eval_time: 70m, alertname: LogMinerSinkUnhealthy, exp_alerts: [] }
+      - { eval_time: 70m, alertname: LogMinerPublishLag, exp_alerts: [] }
+      - { eval_time: 70m, alertname: LogMinerStreamStalled, exp_alerts: [] }
+      - { eval_time: 70m, alertname: LogMinerDoorbellPolling, exp_alerts: [] }
+      - { eval_time: 70m, alertname: LogMinerHeartbeatFailures, exp_alerts: [] }
+      - { eval_time: 70m, alertname: LogMinerHeartbeatsStale, exp_alerts: [] }
+      - { eval_time: 70m, alertname: LogMinerHeartbeatActionFailing, exp_alerts: [] }
+      - { eval_time: 70m, alertname: LogMinerLogHeldTooLong, exp_alerts: [] }
+      - { eval_time: 70m, alertname: LogMinerLogHeldTooLarge, exp_alerts: [] }
+      - { eval_time: 70m, alertname: LogMinerLogNearlyFull, exp_alerts: [] }
+      - { eval_time: 70m, alertname: LogMinerLogBackupsNotRunning, exp_alerts: [] }
+      - { eval_time: 70m, alertname: LogMinerLogNotSampled, exp_alerts: [] }
+
+  # runs that end with an error, more than 3 in 30 minutes: four instances, each after 40 quiet minutes. 3 runs do not fire, whether the counter was
+  # at 0 before (increase() reads 3) or above it (a process with failed runs earlier: increase() extrapolates to the window's edge and reads 3.1);
+  # 4 runs fire in both cases, from the minute of the fourth. 30 minutes after the first of them, three are left in the window: resolved
+  - interval: 1m
+    input_series:
+      - { series: 'logminer_runs_failed_total{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0x40 1 2 3x40' }
+      - { series: 'logminer_runs_failed_total{namespace="logminer-sql02", job="logminer", instance="c"}', values: '5x40 6 7 8x40' }
+      - { series: 'logminer_runs_failed_total{namespace="logminer-sql03", job="logminer", instance="e"}', values: '0x40 1 2 3 4x40' }
+      - { series: 'logminer_runs_failed_total{namespace="logminer-sql04", job="logminer", instance="g"}', values: '5x40 6 7 8 9x40' }
+    alert_rule_test:
+      - eval_time: 43m
+        alertname: LogMinerRunsRestarting
+        exp_alerts: []
+      - eval_time: 44m
+        alertname: LogMinerRunsRestarting
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: logminer-sql03, job: logminer, instance: e }
+            exp_annotations:
+              summary: "logminer logminer-sql03 (e): 4 runs ended with an error in 30 minutes"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerrunsrestarting
+          - exp_labels: { severity: warning, namespace: logminer-sql04, job: logminer, instance: g }
+            exp_annotations:
+              summary: "logminer logminer-sql04 (g): 4 runs ended with an error in 30 minutes"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerrunsrestarting
+      - eval_time: 60m
+        alertname: LogMinerRunsRestarting
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: logminer-sql03, job: logminer, instance: e }
+            exp_annotations:
+              summary: "logminer logminer-sql03 (e): 4 runs ended with an error in 30 minutes"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerrunsrestarting
+          - exp_labels: { severity: warning, namespace: logminer-sql04, job: logminer, instance: g }
+            exp_annotations:
+              summary: "logminer logminer-sql04 (g): 4 runs ended with an error in 30 minutes"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerrunsrestarting
+      - eval_time: 70m
+        alertname: LogMinerRunsRestarting
+        exp_alerts: []
+
+  # somebody else releases a captured database's log, for 2 minutes; the standby's leftover value (over OTLP, for 5 minutes) does not count
+  - interval: 1m
+    input_series:
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="a"}', values: '1x20' }
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="b"}', values: '0x20' }
+      - { series: 'logminer_foreign_releases{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0x5 1x15' }
+      - { series: 'logminer_foreign_releases{namespace="logminer-sql01", job="logminer", instance="b"}', values: '3x20' }
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: LogMinerForeignRelease
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: LogMinerForeignRelease
+        exp_alerts:
+          - exp_labels: { severity: critical, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "logminer logminer-sql01: somebody else releases the log of 1 database(s)"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerforeignrelease
+
+  # release withheld (the destination does not have what it acknowledged) for 5 minutes; the standby's leftover value does not count
+  - interval: 1m
+    input_series:
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="a"}', values: '1x20' }
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="b"}', values: '0x20' }
+      - { series: 'logminer_release_blocked{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0x5 1x15' }
+      - { series: 'logminer_release_blocked{namespace="logminer-sql01", job="logminer", instance="b"}', values: '1x20' }
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LogMinerReleaseBlocked
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: LogMinerReleaseBlocked
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: LogMinerReleaseBlocked
+        exp_alerts:
+          - exp_labels: { severity: critical, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "logminer logminer-sql01: the log of some databases is not released, the destination does not have what it acknowledged"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerreleaseblocked
+
+  # two databases' streams faulted for 10 minutes; the standby's leftover value does not count (it would say 4)
+  - interval: 1m
+    input_series:
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="a"}', values: '1x25' }
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="b"}', values: '0x25' }
+      - { series: 'logminer_databases_faulted{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0x5 2x20' }
+      - { series: 'logminer_databases_faulted{namespace="logminer-sql01", job="logminer", instance="b"}', values: '4x25' }
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: LogMinerDatabasesFaulted
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: LogMinerDatabasesFaulted
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "logminer logminer-sql01: the stream of 2 database(s) has failed for 10 minutes"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerdatabasesfaulted
+
+  # an included database that cannot be opened, for 30 minutes, across a takeover at minute 21 (the other instance cannot open it either): the alert is
+  # the SQL Server instance's, so the 30 minutes do not start over with the new active instance. What the standby still shows of a run before minute 0
+  # (over OTLP, for 5 minutes) does not start them earlier
+  - interval: 1m
+    input_series:
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="a"}', values: '1x20 0x20' }
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="b"}', values: '0x20 1x20' }
+      - { series: 'logminer_databases_not_opened{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0x5 1x14 stale' }
+      - { series: 'logminer_databases_not_opened{namespace="logminer-sql01", job="logminer", instance="b"}', values: '1x5 _x15 1x19' }
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: LogMinerDatabasesNotOpened
+        exp_alerts: []
+      - eval_time: 36m
+        alertname: LogMinerDatabasesNotOpened
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "logminer logminer-sql01: 1 included database(s) cannot be opened or taken over and are not captured"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerdatabasesnotopened
+
+  # changes reach the destination 60 s after their commit (the threshold: no alert), then more, for 10 minutes; the standby's leftover value does not count
+  - interval: 1m
+    input_series:
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="a"}', values: '1x31' }
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="b"}', values: '0x31' }
+      - { series: 'logminer_publish_lag_max_seconds{namespace="logminer-sql01", job="logminer", instance="a"}', values: '60x10 61+1x20' }
+      - { series: 'logminer_publish_lag_max_seconds{namespace="logminer-sql01", job="logminer", instance="b"}', values: '5000x31' }
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LogMinerPublishLag
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: LogMinerPublishLag
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: LogMinerPublishLag
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "logminer logminer-sql01: changes reach the destination 1m 11s after their commit"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerpublishlag
+
+  # SQL Server stops pushing log flushes, for 15 minutes; the standby's leftover 1 does not hide it. An instance that polls on purpose (Signal:Push=false)
+  # has no doorbell gauge and no alert
+  - interval: 1m
+    input_series:
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="a"}', values: '1x35' }
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="b"}', values: '0x35' }
+      - { series: 'logminer_doorbell_pushing{namespace="logminer-sql01", job="logminer", instance="a"}', values: '1x5 0x30' }
+      - { series: 'logminer_doorbell_pushing{namespace="logminer-sql01", job="logminer", instance="b"}', values: '1x35' }
+      - { series: 'logminer_active{namespace="logminer-sql02", job="logminer", instance="c"}', values: '1x35' }
+      - { series: 'logminer_active{namespace="logminer-sql02", job="logminer", instance="d"}', values: '0x35' }
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LogMinerDoorbellPolling
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: LogMinerDoorbellPolling
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "logminer logminer-sql01: SQL Server does not push log flushes, the miner polls (higher latency and CPU)"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerdoorbellpolling
+
+  # heartbeats fail every minute from minute 11 (5 databases a minute): an alert after 15 minutes. One heartbeat that failed once (sql02) does not
+  # fire: the 10 minutes' window holds it for less than the 15 minutes of the rule. The standby's counter stays where its last run left it
+  - interval: 1m
+    input_series:
+      - { series: 'logminer_heartbeat_failures_total{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0x10 5+5x30' }
+      - { series: 'logminer_heartbeat_failures_total{namespace="logminer-sql01", job="logminer", instance="b"}', values: '3x41' }
+      - { series: 'logminer_heartbeat_failures_total{namespace="logminer-sql02", job="logminer", instance="c"}', values: '0x10 1x30' }
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: LogMinerHeartbeatFailures
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: LogMinerHeartbeatFailures
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: logminer-sql01, job: logminer, instance: a }
+            exp_annotations:
+              summary: "logminer logminer-sql01: heartbeats keep failing (50 in 10 minutes)"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerheartbeatfailures
+
+  # two databases without a heartbeat for three intervals, for 5 minutes; the standby's leftover value does not count (it would say 7)
+  - interval: 1m
+    input_series:
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="a"}', values: '1x25' }
+      - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="b"}', values: '0x25' }
+      - { series: 'logminer_heartbeat_stale_databases{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0x5 2x20' }
+      - { series: 'logminer_heartbeat_stale_databases{namespace="logminer-sql01", job="logminer", instance="b"}', values: '7x25' }
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LogMinerHeartbeatsStale
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: LogMinerHeartbeatsStale
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "logminer logminer-sql01: 2 database(s) sent no heartbeat for three intervals"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerheartbeatsstale
+
+  # the action query fails in one database at every interval (60 s) from minute 11: an alert after 15 minutes. One failure (sql02) does not fire
+  - interval: 1m
+    input_series:
+      - { series: 'logminer_heartbeat_action_failures_total{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0x10 1+1x30' }
+      - { series: 'logminer_heartbeat_action_failures_total{namespace="logminer-sql02", job="logminer", instance="c"}', values: '0x10 1x30' }
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: LogMinerHeartbeatActionFailing
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: LogMinerHeartbeatActionFailing
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: logminer-sql01, job: logminer, instance: a }
+            exp_annotations:
+              summary: "logminer logminer-sql01: the heartbeat action query keeps failing"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerheartbeatactionfailing
+
+  # the log: both instances sample it (a moment apart, so their numbers differ), and the alert takes the larger. 4 GiB held by REPLICATION is the
+  # threshold (no alert), 5 GiB for 15 minutes is an alert; a log at 90 % of its files likewise, 95 % for 15 minutes an alert
+  - interval: 1m
+    input_series:
+      - { series: 'logminer_log_replication_held_max_bytes{namespace="logminer-sql01", job="logminer", instance="a"}', values: '4294967296x10 5368709120x30' }
+      - { series: 'logminer_log_replication_held_max_bytes{namespace="logminer-sql01", job="logminer", instance="b"}', values: '4294967296x40' }
+      - { series: 'logminer_log_used_max_ratio{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0.9x10 0.95x30' }
+      - { series: 'logminer_log_used_max_ratio{namespace="logminer-sql01", job="logminer", instance="b"}', values: '0.9x40' }
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LogMinerLogHeldTooLarge
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: LogMinerLogHeldTooLarge
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: LogMinerLogHeldTooLarge
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "logminer logminer-sql01: a database's log holds 5GiB by REPLICATION"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerlogheldtoolarge
+      - eval_time: 10m
+        alertname: LogMinerLogNearlyFull
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: LogMinerLogNearlyFull
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: LogMinerLogNearlyFull
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "logminer logminer-sql01: a database's log is 95% full"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerlognearlyfull
+
+  # log backups stop: the oldest last log backup ages by a minute a minute, from 5 hours. Over 6 hours from minute 61 (6 hours is the threshold), an
+  # alert 30 minutes later. An instance without a FULL-recovery database that had a backup reports no age and has no alert
+  - interval: 1m
+    input_series:
+      - { series: 'logminer_log_backup_age_max_seconds{namespace="logminer-sql01", job="logminer", instance="a"}', values: '18000+60x100' }
+      - { series: 'logminer_log_backup_age_max_seconds{namespace="logminer-sql01", job="logminer", instance="b"}', values: '17990+60x100' }
+      - { series: 'logminer_log_used_max_ratio{namespace="logminer-sql02", job="logminer", instance="c"}', values: '0.5x100' }
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: LogMinerLogBackupsNotRunning
+        exp_alerts: []
+      - eval_time: 90m
+        alertname: LogMinerLogBackupsNotRunning
+        exp_alerts: []
+      - eval_time: 91m
+        alertname: LogMinerLogBackupsNotRunning
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "logminer logminer-sql01: a FULL-recovery database had no log backup for 6h 31m 0s"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerlogbackupsnotrunning
