@@ -960,6 +960,57 @@ public class StreamVerifierTests
     }
 
     /// <summary>
+    /// The same, with a load's begin marker inside that first transaction: a capture that stopped while publishing it starts again, publishes the begin of
+    /// a load that was running (a load starts over), and the transaction again, whose first part is passed over as a repeat. The marker says nothing of
+    /// the transaction's beginning, so what follows of it is still in a transaction that may lack it (a review: it ended the exception, and a correct
+    /// stream gave a RowNotThere). "B" is the marker, between the changes of one transaction; a row of a load ("r") is taken the same way.
+    /// </summary>
+    [Theory]
+    [InlineData("u2b>3b B u2a>5a", false)]
+    [InlineData("u2b>3b B d2a", false)]
+    [InlineData("u2b>3b B u1a>2a u2b>3b u2a>5a", false)]          // the transaction again from its beginning: repeats, then what is new
+    [InlineData("u2b>3b r7x u2a>5a", false)]
+    [InlineData("u2b>3b B / u2a>5a", false)]                      // a transaction after it: that key is not remembered as emptied either
+    [InlineData("c9z / u2b>3b B u2a>5a", true)]                   // a marker inside a later transaction: the key it emptied holds no row
+    [InlineData("B / u2b>3b u2a>5a", true)]                       // the marker first: the transaction after it is whole
+    public void A_load_marker_inside_the_first_transaction_does_not_end_what_its_beginning_may_lack(string story, bool reported)
+    {
+        var db = new SimDb { Server = "srv", Name = "db" };
+        var t = new SimTable { Db = db, Schema = "dbo", Name = "t", Cols = [new SimCol("id", ColType.Int), new SimCol("v", ColType.Text)], KeyCols = ["id"], KeyKind = 0 };
+        db.Tables.Add(t);
+        var (oracle, verifier, block, n) = (new Oracle(), new StreamVerifier(), 0x10, 0);
+        static List<(string, string)> Key(char id) => [("id", new string(id, 1))];
+        static List<(string, string)> Image(char id, char v) => [("id", new string(id, 1)), ("v", $"\"{v}\"")];
+        void Add(Ev e)
+        {
+            e.Id ??= $"m{n}";
+            oracle.Add(e);
+            verifier.Add(e.Subject, e.Payload, e.Id, (ulong)++n);
+        }
+        foreach (var transaction in story.Split(" / "))
+        {
+            var lsn = $"0000002A:{++block:X8}:0001";
+            var seq = 3;
+            foreach (var c in transaction.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (c == "B") { Add(new Ev { Table = t, Incarnation = "i1", Op = 'l', Snapshot = "L1", Phase = "begin" }); continue; }
+                if (c[0] == 'r') { Add(new Ev { Table = t, Incarnation = "i1", Op = 'r', Key = Key(c[1]), After = Image(c[1], c[2]), Snapshot = "L1" }); continue; }
+                // the shift's changes have their places in it, also when they come again (u1a>2a is the part the stream's head lost); others follow
+                var at = c switch { "u1a>2a" => 0, "u2b>3b" => 1, "u2a>5a" or "d2a" => 2, _ => seq++ };
+                var e = new Ev { Table = t, Incarnation = "i1", Op = c[0], Lsn = lsn, CommitLsn = lsn, Seq = at };
+                if (c[0] == 'c') (e.Key, e.After) = (Key(c[1]), Image(c[1], c[2]));
+                else if (c[0] == 'd') (e.Key, e.Before) = (Key(c[1]), Image(c[1], c[2]));
+                else (e.Key, e.Before, e.After) = (Key(c[4]), Image(c[1], c[2]), Image(c[4], c[5]));
+                e.Id = $"{e.CommitLsn}:{e.Seq}";
+                Add(e);
+            }
+        }
+        var report = verifier.Report();
+        Assert.True((verifier.Differences > 0) == reported && (oracle.Seen is not null) == reported, $"the oracle sees: {oracle.Seen ?? "nothing"}\n{report.ToText()}");
+        if (reported) Assert.True(report.Tables.Single().ByKind[DifferenceKind.RowNotThere] == 1, report.ToText());
+    }
+
+    /// <summary>
     /// The cost of taking a row inserted onto a key nothing was known about, that leaves with its own values, for the one inserted
     /// (<see cref="Once_the_stream_has_said_who_was_on_a_key_nothing_unseen_is_supposed_there_again"/>): a MERGE on a heap that inserts row 2 and deletes
     /// a row 2 alike that the stream never showed, the insert logged first, publishes c 2x, d 2x, the same as a row inserted and deleted again. The row
@@ -1341,6 +1392,41 @@ public class StreamVerifierTests
         File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "perf.txt"), line);
         Assert.True(held < 200L * Rows, line);
         Assert.True(report.StateBytes < 200L * Rows, line);
+    }
+
+    /// <summary>
+    /// A table after its first load (its state complete), every row moved to the next key in one transaction (UPDATE t SET id = id + 1 on a heap: each
+    /// row arrives on the key of the next, which leaves after it). A key a row left was remembered as spent until the transaction ended, also in a
+    /// complete state, where that changes nothing (every key without a row is empty there, and nothing unseen is supposed): 71 bytes per row moved (a
+    /// review, 68 MB for a million). Now not in a complete state. Numbers go to perf-shift.txt beside the tests.
+    /// </summary>
+    [Fact]
+    public void Rows_moved_in_one_transaction_hold_nothing_per_row_in_a_complete_state()
+    {
+        const int Rows = 200_000;
+        static string Source(string rest) => $"\"source\":{{\"server\":\"srv\",\"db\":\"db\",\"incarnation\":\"i1\",\"schema\":\"dbo\",\"table\":\"h\",\"lsn\":\"0000002A:00000001:0001\"{rest}}}";
+        static string Row(int id) => $"{{\"id\":{id},\"v\":0}}";
+        var load = new List<byte[]> { Encoding.UTF8.GetBytes($"{{\"op\":\"l\",\"key\":null,\"before\":null,\"after\":null,\"load\":{{\"id\":\"L1\",\"phase\":\"begin\"}},{Source(",\"snapshot\":\"L1\"")}}}") };
+        for (var i = 1; i <= Rows; i++) load.Add(Encoding.UTF8.GetBytes($"{{\"op\":\"r\",\"key\":{{\"id\":{i}}},\"before\":null,\"after\":{Row(i)},{Source(",\"snapshot\":\"L1\"")}}}"));
+        load.Add(Encoding.UTF8.GetBytes($"{{\"op\":\"l\",\"key\":null,\"before\":null,\"after\":null,\"load\":{{\"id\":\"L1\",\"phase\":\"end\",\"rows\":{Rows}}},{Source(",\"snapshot\":\"L1\"")}}}"));
+        var shift = new List<byte[]>();
+        for (var i = 1; i <= Rows; i++)
+            shift.Add(Encoding.UTF8.GetBytes($"{{\"op\":\"u\",\"key\":{{\"id\":{i + 1}}},\"before\":{Row(i)},\"after\":{Row(i + 1)},{Source($",\"commit_lsn\":\"0000002A:00000010:0001\",\"seq\":{i - 1}")}}}"));
+        var next = Encoding.UTF8.GetBytes($"{{\"op\":\"c\",\"key\":{{\"id\":0}},\"before\":null,\"after\":{Row(0)},{Source(",\"commit_lsn\":\"0000002A:00000011:0001\",\"seq\":0")}}}");
+        var v = new StreamVerifier();
+        foreach (var m in load) v.Add("cdc.srv.db.dbo.h", m);
+        var before = GC.GetTotalMemory(forceFullCollection: true);
+        foreach (var m in shift) v.Add("cdc.srv.db.dbo.h", m);
+        var during = GC.GetTotalMemory(forceFullCollection: true) - before; // the transaction is not over: no message of another has come
+        v.Add("cdc.srv.db.dbo.h", next);
+        var after = GC.GetTotalMemory(forceFullCollection: true) - before;
+        var report = v.Report();
+        GC.KeepAlive(v);
+        GC.KeepAlive(shift);
+        var line = string.Create(CultureInfo.InvariantCulture, $"{Rows} rows moved in one transaction of a complete state: {during / (double)Rows:F1} bytes per row held until it ended, {after / (double)Rows:F1} after");
+        File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "perf-shift.txt"), line);
+        Assert.True((report.Differences, report.Tables.Single().RowsInState) == (0L, Rows + 1L), report.ToText());
+        Assert.True(during < 8L * Rows, line);
     }
 
     /// <summary>A million rows the stream never showed deleted while the table's first load runs, in transactions of a thousand: the keys it remembers

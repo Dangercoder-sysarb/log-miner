@@ -112,7 +112,9 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
         if (e.Op == (byte)'l')
         {
             if (e.Phase == Phase.End && db.Pending.Count > 0) Settle(db, sequence);
-            db.Head = DbState.HeadPassed;
+            // before any transaction of the database the first one after this is whole; inside the first one this says nothing of its beginning: a capture
+            // that starts again publishes the begin of a running load, then the transaction again (a review: a RowNotThere on a correct stream)
+            if (db.Head == DbState.HeadNotYet) db.Head = DbState.HeadPassed;
             Marker(table, doc, in e, sequence, time);
             return;
         }
@@ -120,7 +122,7 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
         {
             // rows of a load come between transactions. They have no commit: they are neither compared with the high-water mark nor move it
             if (db.Pending.Count > 0) Settle(db, sequence);
-            db.Head = DbState.HeadPassed;
+            if (db.Head == DbState.HeadNotYet) db.Head = DbState.HeadPassed;
             LoadRow(table, doc, in e, sequence);
             return;
         }
@@ -354,9 +356,16 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
         Publish(t, new Difference(t.Name, kind, Canon.KeyText(key, t.KeyNames()), [], position, sequence, "an insert or a key change onto a key that is there: the delete of the row that was there is missing"));
     }
 
-    /// <summary>The stream has said who was on the key in this transaction: nothing more may be there unseen until it ends.</summary>
+    /// <summary>The stream has said who was on the key in this transaction: nothing more may be there unseen until it ends. In a complete state that is
+    /// what no entry says (every key without a row is empty, and nothing unseen is supposed), so the entry goes: a spent one per key a row left, kept until
+    /// the transaction ended, held 71 bytes per row a transaction moved there too (a review: 68 MB for a million).</summary>
     private static void Spend(TableState t, ReadOnlySpan<byte> key, Displaced? how = null)
     {
+        if (t.Complete)
+        {
+            t.Displaced?.GetAlternateLookup<ReadOnlySpan<byte>>().Remove(key);
+            return;
+        }
         (t.Displaced ??= new Dictionary<byte[], Displaced>(Bytes.Comparer)).GetAlternateLookup<ReadOnlySpan<byte>>()[key] = how ?? Displaced.Spent;
         if (!t.Db.Pending.Contains(t)) t.Db.Pending.Add(t);
     }

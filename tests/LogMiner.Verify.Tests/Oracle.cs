@@ -131,7 +131,9 @@ internal sealed class Oracle
             db.Spent.Clear();
             db.Unsure.Clear();
         }
-        if (e.Op is 'l' or 'r') db.Head = 2;
+        // a load's message before any transaction of the database: the first transaction after it is whole. Inside the first transaction it says nothing of
+        // that transaction's beginning (a capture that starts again publishes a load's begin, then the transaction again: a review)
+        if (e.Op is 'l' or 'r' && db.Head == 0) db.Head = 2;
         if (e.Op == 'l')
         {
             if (e.Phase == "begin") t.Loads.Add(e.Snapshot!);

@@ -1052,9 +1052,13 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
   stream has said who was on such a key in a transaction (the row unseen left, also before any row came; the row that came left as itself; or the
   row the stream had there left), nothing unseen is supposed there again in it, and while no row is on it the key is empty: a before image of a row
   there is a `RowNotThere`, as in a complete state. That costs an entry per key a row left until the transaction ends, only while the state is not
-  complete (71 bytes per key, *measured*: a delete of a million rows the stream never showed holds 68 MB until its transaction ends). Not in the
-  first transaction of a database in the stream when nothing of the database came before it: its beginning may be gone (the stream's head cut
-  inside it), and a row may have come onto such a key in the part that is gone. (The first two were found with the merge of 138aaa9 into the
+  complete (71 bytes per key, *measured*: a delete of a million rows the stream never showed holds 68 MB until its transaction ends; before, a
+  complete state held them too, where they change nothing: a review, `Rows_moved_in_one_transaction_hold_nothing_per_row_in_a_complete_state`, 77
+  bytes per row moved before, none now). Not in the first transaction of a database in the stream when nothing of the database came before it: its
+  beginning may be gone (the stream's head cut inside it), and a row may have come onto such a key in the part that is gone. A load's marker (or
+  row) inside that transaction does not end that: a capture that starts again publishes the begin of a running load, then the transaction again
+  (before, the marker ended it, and a correct stream gave a `RowNotThere`: a review;
+  `A_load_marker_inside_the_first_transaction_does_not_end_what_its_beginning_may_lack`, the property's oracle the same). (The first two were found with the merge of 138aaa9 into the
   corrections above, the second for a move too: a before image of no row that can be there passed, or showed only at the next load as another
   kind, and a lost insert on a key that can hold no row passed without a word. A review of heapkey found the same where the row unseen left before
   a row came, and that a before image on a key the transaction had emptied passed, or with the first load running was settled by the next load's
