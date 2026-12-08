@@ -702,12 +702,14 @@ restore), which the load the gap requests deletes (the engine alone, without loa
   that stays quiet this lasts until its next captured change, not for a moment (read from the code; found with the model's
   random rules in a run of 800 cases: a change acknowledged by a `Spooled` run and saved, the switch, the destination restored from a backup without it
   before anything new was acknowledged: never delivered, no gap, on the code before as well; the model now loses behind a spool only once a position
-  saved on delivery is stored). Also when the destination is restored while a `Spooled` run still forwards to it, with a receipt an earlier
-  `Delivered` run saved: the next start finds that receipt lost, but what the `Spooled` run forwarded after the restore is stored behind the
-  destination's new end, and its newest change then says that it holds everything up to the position (*tested* with a variant of the pipeline model's
-  fixed case, not kept: the restored destination up again while the `Spooled` run still ran, then a start with `Delivered`; 15 of 15 runs, with the log
-  backed up 2 changes never delivered and no gap, without it the changes sent again stored after newer ones). The fixed case keeps the destination down
-  until that run has ended: what it left is then still in the spool, which the hold at start is for.
+  saved on delivery is stored). In the pipeline model also when the restored destination is up again while the `Spooled` run still forwards to it
+  (a variant of its fixed case, not kept; 15 of 15 runs, with the log backed up 2 changes never delivered and no gap, without it the changes sent again
+  stored after newer ones): the next start finds the receipt an earlier `Delivered` run saved lost, but what the `Spooled` run forwarded after the
+  restore is the destination's newest change, behind its new end. With JetStream that run's sink checks every new connection against the newest message
+  it found there (the receipt it checked at its start, or what it had acknowledged since; a run does not take over a database with a position before
+  the destination answers), so it fails at the reconnect and forwards nothing behind the restored end; the model's destination makes no such check
+  (read from the code, not measured). The fixed case keeps the destination down until that run has ended: what it left is then still in the spool,
+  which the hold at start is for.
 * A snapshot put back with the memory of the machine (a VM snapshot with memory): SQL Server does not start again, so a run that outlives it is not
   ended by that; its next read is refused while the log ends before its position (`50004`, the run ends and the next one compares), which the miner
   normally tries within milliseconds, but a run that reads again only after the applications wrote past its position reads on. Not modelled.
