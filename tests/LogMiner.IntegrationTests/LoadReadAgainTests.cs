@@ -71,14 +71,20 @@ public sealed class LoadReadAgainTests(ITestOutputHelper output)
             await Task.Delay(300);
             var layout = capture.Schema!.Tables.First(l => l.Table == "h");
 
-            // readings that do not lock the table: such transactions commit through them, so they are read again, and after three in a row locked
-            var first = new TableSnapshot(layout, "first", 5000) { RetryDelay = TimeSpan.FromMilliseconds(10) };
-            capture.RequestSnapshot(first);
-            while (!first.Done && sw.Elapsed < TimeSpan.FromSeconds(120)) await PumpAsync();
-            log.AppendLine($"first load: done {first.Done}, failed {first.Failed} ({first.Error}), chunks {first.Chunks}, read again {first.ReadsAgain} ({first.LastReadAgain}), locked {first.LockedReads}, writers' commits {commits.Sum()}");
-            Assert.True(first.Done && !first.Failed, $"the first load did not end: {first.Error}");
-            Assert.True(first.ReadsAgain >= 1, "the premise: the writers committed such a transaction while a chunk was read (it was never read again)");
-            Assert.True(first.ReadsAgain < first.MaxReadsAgain || first.LockedReads >= 1, $"{first.ReadsAgain} readings discarded and none under the lock");
+            // readings that do not lock the table: such transactions commit through them, so they are read again, and after three in a row locked. Most
+            // readings are hit, not all: loads of the one chunk until one was read again (the premise), at most 20
+            var unlocked = new List<TableSnapshot>();
+            for (var n = 0; n < 20 && !unlocked.Any(l => l.ReadsAgain > 0); n++)
+            {
+                var load = new TableSnapshot(layout, $"first{n}", 5000) { RetryDelay = TimeSpan.FromMilliseconds(10) };
+                unlocked.Add(load);
+                capture.RequestSnapshot(load);
+                while (!load.Done && sw.Elapsed < TimeSpan.FromSeconds(120)) await PumpAsync();
+                log.AppendLine($"unlocked load {n}: done {load.Done}, failed {load.Failed} ({load.Error}), chunks {load.Chunks}, read again {load.ReadsAgain} ({load.LastReadAgain}), locked {load.LockedReads}, writers' commits {commits.Sum()}");
+                Assert.True(load.Done && !load.Failed, $"the load did not end: {load.Error}");
+                Assert.True(load.ReadsAgain < load.MaxReadsAgain || load.LockedReads >= 1, $"{load.ReadsAgain} readings discarded and none under the lock");
+            }
+            Assert.True(unlocked.Any(l => l.ReadsAgain > 0), "the premise: the writers committed such a transaction while a chunk was read (in 20 loads none was read again)");
 
             // every reading under the table's lock: none is read again, while the writers go on committing (they wait for each reading)
             var during = commits.Sum();
@@ -92,7 +98,7 @@ public sealed class LoadReadAgainTests(ITestOutputHelper output)
             Assert.Equal(locked.Chunks, locked.LockedReads);
             Assert.True(locked.Chunks >= 10, $"{locked.Chunks} chunks"); // unlocked, the writers commit through most readings (above): ten without one would be chance
             Assert.True(after - during > 0, "the writers committed nothing while the locked load ran: the premise");
-            Assert.Equal(first.ReadsAgain, capture.ChunksReadAgain);
+            Assert.Equal(unlocked.Sum(l => l.ReadsAgain), capture.ChunksReadAgain);
 
             await stop.CancelAsync();
             await Task.WhenAll(writers);
@@ -213,6 +219,76 @@ public sealed class LoadReadAgainTests(ITestOutputHelper output)
             output.WriteLine(log.ToString());
             await TestServer.DropDatabaseAsync(db);
         }
+    }
+
+    /// <summary>
+    /// A reading under the table's lock that cannot have it: a writer's open transaction holds a row of the table. The request waits 1 s and the reading
+    /// fails with a lock timeout (1222), as any failing reading does, and leaves no lock behind (XACT_ABORT rolls its transaction back; a pooled connection
+    /// is reset only when it is taken again): the writer goes on, and no other session holds a lock on the table. A reading cancelled while it waits the
+    /// same. Once the writer commits, the locked reading has the chunk and lets go of the table.
+    /// </summary>
+    [Fact]
+    public async Task A_reading_under_the_table_s_lock_that_cannot_have_it_fails_and_leaves_no_lock_behind()
+    {
+        var db = await TestServer.CreateDatabaseAsync("CREATE TABLE dbo.w (id int NOT NULL, v int NOT NULL, CONSTRAINT pk_w PRIMARY KEY NONCLUSTERED (id));", "w");
+        var log = new System.Text.StringBuilder();
+        try
+        {
+            await TestServer.ExecAsync("INSERT dbo.w (id, v) VALUES (1, 0), (2, 0), (3, 0);", db);
+            var (dbId, incarnation) = await TestServer.IdentityAsync(db);
+            TableLayout layout;
+            await using (var conn = new SqlConnection(TestServer.ConnectionString()))
+            {
+                await conn.OpenAsync();
+                var schema = await SchemaLoader.LoadAsync(conn, new DatabaseRef(dbId, db, incarnation), CaptureScope.CdcTrackedTables, null, new HashSet<long>(), CancellationToken.None);
+                layout = schema.Tables.First(l => l.Table == "w");
+            }
+            var source = new SqlSnapshotSource(TestServer.ConnectionString());
+            await using var writer = new SqlConnection(TestServer.ConnectionString(db));
+            await writer.OpenAsync();
+            await using var hold = writer.BeginTransaction();
+            async Task WriteAsync(string sql) { await using var cmd = new SqlCommand(sql, writer, hold) { CommandTimeout = 5 }; await cmd.ExecuteNonQueryAsync(); }
+            await WriteAsync("UPDATE dbo.w SET v = 1 WHERE id = 2;");
+            var writerSession = Convert.ToInt32(await new SqlCommand("SELECT @@SPID;", writer, hold).ExecuteScalarAsync(), System.Globalization.CultureInfo.InvariantCulture);
+
+            var sw = Stopwatch.StartNew();
+            var timedOut = await Assert.ThrowsAsync<SqlException>(() => source.ReadChunkAsync(layout, null, 100, lockTable: true, CancellationToken.None));
+            log.AppendLine($"the locked reading failed after {sw.ElapsedMilliseconds} ms: {timedOut.Number} {timedOut.Message}");
+            Assert.Equal(1222, timedOut.Number);
+            Assert.InRange(sw.Elapsed, TimeSpan.FromMilliseconds(900), TimeSpan.FromSeconds(10));
+            await WriteAsync("UPDATE dbo.w SET v = 1 WHERE id = 3;"); // the writer goes on
+            Assert.Equal(0, await LocksAsync(db, "dbo.w", except: writerSession));
+
+            using (var cancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(300)))
+            {
+                var cancelled = await Assert.ThrowsAnyAsync<Exception>(() => source.ReadChunkAsync(layout, null, 100, lockTable: true, cancel.Token));
+                log.AppendLine($"the locked reading cancelled while it waited: {cancelled.GetType().Name}");
+            }
+            await WriteAsync("UPDATE dbo.w SET v = 2 WHERE id = 1;");
+            Assert.Equal(0, await LocksAsync(db, "dbo.w", except: writerSession));
+
+            await hold.CommitAsync();
+            var chunk = await source.ReadChunkAsync(layout, null, 100, lockTable: true, CancellationToken.None);
+            Assert.True(chunk.Locked);
+            Assert.Equal(3, chunk.Rows.Count);
+            Assert.Equal(0, await LocksAsync(db, "dbo.w", except: -1));
+        }
+        finally
+        {
+            output.WriteLine(log.ToString());
+            await TestServer.DropDatabaseAsync(db);
+        }
+    }
+
+    /// <summary>Locks on the table held or asked for by sessions other than <paramref name="except"/>.</summary>
+    private static async Task<int> LocksAsync(string db, string table, int except)
+    {
+        await using var conn = new SqlConnection(TestServer.ConnectionString(db));
+        await conn.OpenAsync();
+        await using var cmd = new SqlCommand("SELECT COUNT(*) FROM sys.dm_tran_locks WHERE resource_database_id = DB_ID() AND resource_type = 'OBJECT' AND resource_associated_entity_id = OBJECT_ID(@t) AND request_session_id <> @except AND request_session_id <> @@SPID;", conn);
+        cmd.Parameters.AddWithValue("@t", table);
+        cmd.Parameters.AddWithValue("@except", except);
+        return (int)(await cmd.ExecuteScalarAsync())!;
     }
 
     /// <summary>Where rows are: (page, slot) by id, of the rows the test places (all: every row).</summary>
