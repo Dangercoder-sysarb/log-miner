@@ -622,7 +622,8 @@ a rename; one or two samples that miss are no break; a new process counts what i
 rules, among them a crash loop, one instance gone among several, the log held across a rollout, the log not sampled, a stalled stream, an old gap after
 a hole in the samples; every one of the 22 alerts fires in a case of its own with its labels and text, and does not one minute earlier or at its
 threshold; a standby's leftover value does not count; a database not opened across a takeover does not start the 30 minutes over; a heartbeat or an
-action query that failed once does not fire; a healthy pair fires none; 48 mutants of the rules, one at a time, each failed the tests), `ReleaseLagTests` (the release lag, three mutants caught; what waits for the next captured change is not counted).
+action query that failed once does not fire; a gap recorded by a process older than an hour fires by the increase alone; a healthy pair fires none;
+68 mutants of the rules, one at a time, each failed the tests), `ReleaseLagTests` (the release lag, three mutants caught; what waits for the next captured change is not counted).
 
 *Not measured or not done*: an OpenTelemetry Collector and its Prometheus exporters (only Prometheus' own OTLP receiver), export over gRPC (only
 http/protobuf was sent end to end), the components on a real cluster with the Prometheus Operator (kustomize 5.8.3 builds them), the alerts in

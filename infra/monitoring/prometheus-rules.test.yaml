@@ -15,6 +15,13 @@ tests:
       - { series: 'logminer_active{namespace="logminer-sql02", job="logminer", instance="c"}', values: '1x10' }
       - { series: 'logminer_standby{namespace="logminer-sql02", job="logminer", instance="d"}', values: '1x10' }
     alert_rule_test:
+      - eval_time: 3m
+        alertname: LogMinerNoActiveInstance
+        exp_alerts:
+          - exp_labels: { severity: critical, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "logminer logminer-sql01: no instance captures"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminernoactiveinstance
       - eval_time: 2m
         alertname: LogMinerNoActiveInstance
         exp_alerts: []
@@ -36,6 +43,13 @@ tests:
       - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="a"}', values: '1x10 0x20' }
       - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="b"}', values: '0x30' }
     alert_rule_test:
+      - eval_time: 14m
+        alertname: LogMinerNoActiveInstance
+        exp_alerts:
+          - exp_labels: { severity: critical, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "logminer logminer-sql01: no instance captures"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminernoactiveinstance
       - eval_time: 13m
         alertname: LogMinerNoActiveInstance
         exp_alerts: []
@@ -79,6 +93,16 @@ tests:
       - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="a"}', values: '1x30' }
       - { series: 'logminer_standby{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0x30' }
     alert_rule_test:
+      - eval_time: 14m
+        alertname: LogMinerNoStandby
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: LogMinerNoStandby
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "logminer logminer-sql01: no instance waits to take over"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminernostandby
       - eval_time: 10m
         alertname: LogMinerNoStandby
         exp_alerts: []
@@ -94,6 +118,16 @@ tests:
   - interval: 1m
     input_series: []
     alert_rule_test:
+      - eval_time: 4m
+        alertname: LogMinerMetricsAbsent
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: LogMinerMetricsAbsent
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: "No logminer reports metrics: nothing captures, and nothing would say how much log SQL Server holds"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminermetricsabsent
       - eval_time: 6m
         alertname: LogMinerMetricsAbsent
         exp_alerts:
@@ -111,6 +145,16 @@ tests:
       - { series: 'logminer_active{namespace="logminer-sql02", job="logminer", instance="c"}', values: '1x60' }
       - { series: 'logminer_active{namespace="logminer-sql02", job="logminer", instance="d"}', values: '0x60' }
     alert_rule_test:
+      - eval_time: 19m
+        alertname: LogMinerMetricsAbsent
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: LogMinerMetricsAbsent
+        exp_alerts:
+          - exp_labels: { severity: critical, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "No logminer in logminer-sql01 reports metrics: nothing captures, and nothing would say how much log SQL Server holds"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminermetricsabsent
       - eval_time: 14m
         alertname: LogMinerMetricsAbsent
         exp_alerts: []
@@ -136,6 +180,16 @@ tests:
       - { series: 'logminer_gaps_total{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0x5 1x80' }
       - { series: 'logminer_gaps_total{namespace="logminer-sql02", job="logminer", instance="c"}', values: '_x40 1x45' }
     alert_rule_test:
+      - eval_time: 5m
+        alertname: LogMinerGapRecorded
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: LogMinerGapRecorded
+        exp_alerts:
+          - exp_labels: { severity: critical, namespace: logminer-sql01, job: logminer, instance: a }
+            exp_annotations:
+              summary: "logminer logminer-sql01: a gap was recorded, changes may be missing (logminer.dbo.gaps)"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminergaprecorded
       - eval_time: 10m
         alertname: LogMinerGapRecorded
         exp_alerts:
@@ -185,6 +239,16 @@ tests:
       - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="b"}', values: '0x10' }
       - { series: 'logminer_sink_healthy{namespace="logminer-sql01", job="logminer", instance="b"}', values: '0x10' }
     alert_rule_test:
+      - eval_time: 6m
+        alertname: LogMinerSinkUnhealthy
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: LogMinerSinkUnhealthy
+        exp_alerts:
+          - exp_labels: { severity: critical, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "logminer logminer-sql01: the destination is not connected"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminersinkunhealthy
       - eval_time: 4m
         alertname: LogMinerSinkUnhealthy
         exp_alerts: []
@@ -208,6 +272,26 @@ tests:
       - { series: 'logminer_release_lag_max_seconds{namespace="logminer-sql01", job="logminer", instance="a"}', values: '20x5 300+60x25' }
       - { series: 'logminer_release_lag_max_seconds{namespace="logminer-sql01", job="logminer", instance="b"}', values: '5000x30' }
     alert_rule_test:
+      - eval_time: 54m
+        alertname: LogMinerLogHeldTooLong
+        exp_alerts: []
+      - eval_time: 55m
+        alertname: LogMinerLogHeldTooLong
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "logminer logminer-sql01: at every sample of the last hour, 1 or more database(s) held more than MaxHeldLogMb of log by REPLICATION"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerlogheldtoolong
+      - eval_time: 21m
+        alertname: LogMinerReleaseLag
+        exp_alerts: []
+      - eval_time: 22m
+        alertname: LogMinerReleaseLag
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "logminer logminer-sql01: acknowledged log has waited 21m 0s to be released"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerreleaselag
       - eval_time: 50m
         alertname: LogMinerLogHeldTooLong
         exp_alerts: []
@@ -330,6 +414,16 @@ tests:
       - { series: 'logminer_active{namespace="logminer-sql01", job="logminer", instance="b"}', values: '0x30' }
       - { series: 'logminer_stream_wait_max_seconds{namespace="logminer-sql01", job="logminer", instance="b"}', values: '5000x30' }
     alert_rule_test:
+      - eval_time: 16m
+        alertname: LogMinerStreamStalled
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: LogMinerStreamStalled
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "logminer logminer-sql01: a database's read and publish has not come back for 11m 0s (the destination or the server does not answer)"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerstreamstalled
       - eval_time: 12m
         alertname: LogMinerStreamStalled
         exp_alerts: []
@@ -350,6 +444,16 @@ tests:
       - { series: 'logminer_log_wait_databases{namespace="logminer-sql01", job="logminer", instance="a", reason="replication"}', values: '1x5 stale' }
       - { series: 'logminer_log_wait_databases{namespace="logminer-sql01", job="logminer", instance="b", reason="replication"}', values: '1x5 stale' }
     alert_rule_test:
+      - eval_time: 15m
+        alertname: LogMinerLogNotSampled
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: LogMinerLogNotSampled
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: logminer-sql01 }
+            exp_annotations:
+              summary: "logminer logminer-sql01: the log is not sampled (the statement fails or does not come back), so no alert on the log can fire"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerlognotsampled
       - eval_time: 5m
         alertname: LogMinerLogNotSampled
         exp_alerts: []
@@ -699,3 +803,40 @@ tests:
             exp_annotations:
               summary: "logminer logminer-sql01: a FULL-recovery database had no log backup for 6h 31m 0s"
               runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminerlogbackupsnotrunning
+
+  # a gap recorded by a process that has run for longer than an hour (its counter has samples an hour back, so only the increase can say it): from the
+  # minute of the gap, an hour long; a second gap later (1 -> 2) likewise. The groups above have only counters younger than an hour
+  - interval: 1m
+    input_series:
+      - { series: 'logminer_gaps_total{namespace="logminer-sql01", job="logminer", instance="a"}', values: '0x90 1x89 2x30' }
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: LogMinerGapRecorded
+        exp_alerts: []
+      - eval_time: 91m
+        alertname: LogMinerGapRecorded
+        exp_alerts:
+          - exp_labels: { severity: critical, namespace: logminer-sql01, job: logminer, instance: a }
+            exp_annotations:
+              summary: "logminer logminer-sql01: a gap was recorded, changes may be missing (logminer.dbo.gaps)"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminergaprecorded
+      - eval_time: 149m
+        alertname: LogMinerGapRecorded
+        exp_alerts:
+          - exp_labels: { severity: critical, namespace: logminer-sql01, job: logminer, instance: a }
+            exp_annotations:
+              summary: "logminer logminer-sql01: a gap was recorded, changes may be missing (logminer.dbo.gaps)"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminergaprecorded
+      - eval_time: 150m
+        alertname: LogMinerGapRecorded
+        exp_alerts: []
+      - eval_time: 180m
+        alertname: LogMinerGapRecorded
+        exp_alerts: []
+      - eval_time: 181m
+        alertname: LogMinerGapRecorded
+        exp_alerts:
+          - exp_labels: { severity: critical, namespace: logminer-sql01, job: logminer, instance: a }
+            exp_annotations:
+              summary: "logminer logminer-sql01: a gap was recorded, changes may be missing (logminer.dbo.gaps)"
+              runbook_url: https://github.com/Dangercoder/log-miner/blob/master/docs/monitoring.md#logminergaprecorded

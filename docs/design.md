@@ -883,17 +883,18 @@ That is progress, not completeness: what is inside a recorded gap is not publish
 
 Read on 2026-12-08 in [debezium/debezium at 878eb3b](https://github.com/debezium/debezium/tree/878eb3b7e88e436f60c5a38d0e99daabaf914538) (main): the
 package `io.debezium.heartbeat`, which is in `debezium-connector-common` now, not in `debezium-core` (`Heartbeat`, `HeartbeatImpl`,
-`HeartbeatFactory`, `DatabaseHeartbeatFactory`, `DatabaseHeartbeatImpl`, `CompositeHeartbeat`); `EventDispatcher`, `SchemaFactory` and
-`AbstractTopicNamingStrategy`; the SQL Server connector's `SqlServerConnectorTask`, `SqlServerChangeEventSourceCoordinator` and
-`SqlServerStreamingChangeEventSource`; the PostgreSQL connector's `PostgresStreamingChangeEventSource`; and the sources of the two connectors'
-documentation (`documentation/modules/ROOT/pages/connectors/sqlserver.adoc` and `postgresql.adoc`: the heartbeat properties, PostgreSQL's *WAL disk
-space consumption*), not the rendered site. Nothing of it was run.
+`HeartbeatFactory`, `DatabaseHeartbeatFactory`, `DatabaseHeartbeatImpl`, `CompositeHeartbeat`); `EventDispatcher`, `SchemaFactory`,
+`AbstractTopicNamingStrategy` and `CommonConnectorConfig`; the SQL Server connector's `SqlServerConnectorTask`,
+`SqlServerChangeEventSourceCoordinator`, `SqlServerStreamingChangeEventSource` and `SqlServerPartition`; the PostgreSQL connector's
+`PostgresStreamingChangeEventSource`; and the sources of the two connectors' documentation
+(`documentation/modules/ROOT/pages/connectors/sqlserver.adoc` and `postgresql.adoc`: the heartbeat properties, PostgreSQL's *WAL disk space
+consumption*), not the rendered site. Nothing of it was run.
 
 * **One heartbeat topic per connector.** `heartbeat.interval.ms` (0: off, the default) sends to `<topic.heartbeat.prefix>.<topic.prefix>`, by default
-  `__debezium-heartbeat.<topic.prefix>`, or to `topic.heartbeat.name`, which several connectors may share. The record's key is a struct with `serverName`
-  (the `topic.prefix`), its value one with `ts_ms` (when it was made), in partition 0; besides, as every Kafka Connect source record, the source partition
-  and offset it was made with (a SQL Server database's, with several in one task), which go to Kafka Connect's offsets, not into the message. It names
-  no database and no position for a consumer.
+  `__debezium-heartbeat.<topic.prefix>`, or to `topic.heartbeat.name`, which several connectors may share. The record's key is a struct with
+  `serverName` (the `topic.prefix`), its value one with `ts_ms` (when it was made), in partition 0; besides, as every Kafka Connect source record, the
+  source partition and offset it was made with (a SQL Server database's: `{server, database}`), which go to Kafka Connect's offsets, not into the
+  message. It names no database and no position for a consumer.
 * **A timer, looked at from the connector's loop.** `emitWithDelay` makes one when the interval has passed since the last one, and none while there is
   no offset yet; it is put into the queue of change events, behind those read before it. The SQL Server connector asks after a poll that found no
   change, after a query of the change tables that returned nothing, and after every change event it dispatches; its documentation says heartbeats come
@@ -908,9 +909,9 @@ space consumption*), not the rendered site. Nothing of it was run.
 * **The action query** (`heartbeat.action.query`) runs right after a heartbeat (`CompositeHeartbeat`), on a JDBC connection the connector gives it
   (`DatabaseHeartbeatImpl`; the SQL Server connector a new one): a statement that writes to a heartbeat table, so that a low-traffic database has a
   change of its own whose LSN the connector receives and acknowledges (PostgreSQL: a low-traffic database next to a busy one on the same server, whose
-  WAL the slot otherwise holds; the table must be in the publication). A failure is logged and given to the connector's handler; the SQL Server
-  connector's handler throws a `DebeziumException` ("Could not execute heartbeat action query"). What the task does then, and in which database the
-  statement runs when one task captures several: not read.
+  WAL the slot otherwise holds; the table must be in the publication). A failure goes to the connector's handler and is then logged; the SQL Server
+  connector's handler throws a `DebeziumException` ("Could not execute heartbeat action query"), before the log line. What the task does then, and in
+  which database the statement runs when one task captures several: not read.
 
 Where logminer differs, on purpose:
 
@@ -1112,7 +1113,7 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
 | `MonitoringTests` (integration) | the real service: log held by REPLICATION shows in size and age on the active instance and on a standby whose active instance is stuck (the lease held), and goes once the standby takes over and releases; a log backup resets the backup age; a gap the engine records itself (a database reverted to a snapshot) is counted in `/metrics` and the health line (it was not: failing test, then the fix); the standby names the held database in its own log; with push off by setting there is no doorbell gauge; **a position beyond the end of the log (a server that went back, the position kept elsewhere): the reconciliation's Broken gap is counted in `/metrics` and the health line, and the new generation goes on** (written with the merge); **a database that went quiet after a catch-up saved in one checkpoint: its log released without a new transaction** (it was held until the next captured change) |
 | `LogHoldsTests` (integration) | the log's one statement with a database snapshot present (it threw for every database before), no backup age for a database that never had a backup, kept through a rename; one or two samples that miss are no break; a new process counts what is held from its first sample |
 | `AvailabilityGroupTests` (integration; partly no server) | the check at the start of every run and every few minutes: each line once per process (every run of a process has the same check), the gauge of the last check; a check that throws, faults, does not answer within its timeout (also when it does not stop when told) or is cut short by the process stopping; a logger that throws; **a run asks again with the databases of the moment (one that came online, one that joined a group), and not after it ended; a check of a run that fails is tried again after the retry and said once until one answers** (found by a review); on the lab, a server without availability groups says nothing and counts 0, a run whose check the server refuses, or which does not come back, starts without waiting for it and publishes before and after, **an included database that is OFFLINE when the run begins is checked and counted, and a second run's gauge is its own (not known while its check does not answer)**; **one without CDC, also OFFLINE and in a group, is neither reported nor counted** (a review); with its harness, **a destination that removes messages by itself is an error at the run's start and in every health line, and one that keeps messages by its limits says nothing** (a review) |
-| `MonitoringRulesTests` (no server) | the alert rules: the `PrometheusRule` has the rules file's groups word for word, every metric a rule names is reported, and with `LOGMINER_PROMTOOL` promtool checks the rules, runs their unit tests (`prometheus-rules.test.yaml`: every one of the 22 alerts fires in a case of its own with its labels and text and not a minute earlier or at its threshold, a healthy pair fires none; among them a crash loop, one instance gone among several, the log held across a rollout, the log not sampled, a stalled stream, an old gap after a hole in the samples, a database not opened across a takeover; 48 mutants of the rules each failed them; they found `LogMinerRunsRestarting` firing on 3 runs, monitoring.md) and lints `/metrics` |
+| `MonitoringRulesTests` (no server) | the alert rules: the `PrometheusRule` has the rules file's groups word for word, every metric a rule names is reported, and with `LOGMINER_PROMTOOL` promtool checks the rules, runs their unit tests (`prometheus-rules.test.yaml`: every one of the 22 alerts fires in a case of its own with its labels and text and not a minute earlier or at its threshold, a healthy pair fires none; among them a crash loop, one instance gone among several, the log held across a rollout, the log not sampled, a stalled stream, an old gap after a hole in the samples, a database not opened across a takeover, a gap recorded by a process older than an hour; 68 mutants of the rules each failed them; they found `LogMinerRunsRestarting` firing on 3 runs, monitoring.md) and lints `/metrics` |
 | `ReleaseLagTests` | the release lag: from when the oldest releasable position became so until it is released, never shorter, also when more waits than is remembered; what the miner has not made releasable (the bookmark) is not counted |
 | `AvailabilityCheckTests` | what SQL Server's answer about availability groups and failover clustering means: an error per captured database or state database in a group (both counted, the state database once), a warning for a failover cluster instance, an information line when groups are enabled and nothing of logminer's is in one, each once per process; a check that could not be made is a warning and no gauge (section 3, *Availability groups and failover cluster instances*) |
 | `PluginTests` (integration, no server) | a source and a sink of their own project, built against `LogMiner.Abstractions` alone, in the service's host: the standby does not touch the destination, order per stream, heartbeats not counted, a failed run started again, a source's exit code ending the process, probes, `/metrics` and the health line |
@@ -1355,10 +1356,11 @@ began during it was not, at the very start of a stream.
 
 ## 7. Measured end-to-end (lab host, 1,200 databases, 200 transactions/s spread over all of them)
 
-The numbers of this section up to the end of *Off the database host* were measured on or before 2026-11-25, on .NET 10 (the tree targeted
-`net10.0`, built with SDK 10.0.101; its container image was on `runtime:10.0`), before the move to .NET 11 (2026-12-06). They were
-not measured again on .NET 11 on the Windows instance; what was measured on .NET 11, on the lab, is in
-[the last subsection](#latency-and-cpu-before-and-after-this-round-and-net-10-against-net-11-2026-12-08).
+The numbers of this section up to the end of *Off the database host* were written down between 2026-11-24 and 2026-11-26 (`git blame`), on .NET 10:
+the tree targeted `net10.0` (SDK 10.0.101, the container image on `runtime:10.0`) until the move to .NET 11 on 2026-12-06. The latency and CPU
+tables are of the Windows instance on this host, the lab host of the heading (SQL Server on Windows, 1,200 databases); the failover and the repeated
+reads are the lab container's (SQL Server on Linux). None of them was measured again on .NET 11 on the Windows instance; what was measured on .NET 11,
+on the lab, is [below](#latency-and-cpu-before-and-after-this-round-and-net-10-against-net-11-2026-12-08).
 
 Again on 2026-11-25, with everything since (held reads, names and layouts as of the change, receipts, safe positions), log release on, 60 s after the start
 (`--warm-s 60`: the first 45-60 s with 1,200 databases are start-up), 12,001 of 12,001 events and 0 duplicates in every run, versions in turn:
