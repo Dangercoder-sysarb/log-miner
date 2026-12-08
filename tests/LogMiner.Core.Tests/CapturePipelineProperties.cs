@@ -2917,7 +2917,9 @@ public class CapturePipelineProperties
             _db.DuringCatalogRead = null;
             _remote.Heal();
             var sw = Stopwatch.StartNew();
-            while (sw.Elapsed < TimeSpan.FromSeconds(10))
+            // 30 s: a slow history (a row or two a read, one event a batch, behind a spool that acknowledges on delivery) took 12.4 and 12.6 s to
+            // deliver all it had in two examples of a Core run of 2026-12-08, and the 10 s this was before took them for changes never delivered
+            while (sw.Elapsed < TimeSpan.FromSeconds(30))
             {
                 var holding = _capture.HoldingForBaseline; // a pump that holds for the start point does nothing yet: not the end of the work
                 var more = PumpOnce();

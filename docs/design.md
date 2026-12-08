@@ -1478,7 +1478,9 @@ run 5 had found and was shrinking (a case of it takes minutes): the wrong order 
 * A run that ends with more log than its stream reads in 10 s (Settle's limit: four rows a pump behind a spool that acknowledges on delivery, the
   capture still reading and idle between pumps) is taken for 24 changes never delivered; and a final load that has 11 loads queued before it is
   taken for one that did not finish in 30 s. The first is the model's limit of time, not a loss (the pumps were still reading when it ran out); the
-  second was not looked into further. Both were found by hunting under load.
+  second was not looked into further. Both were found by hunting under load. Met again in a Core run of 2026-12-08 (the main property and the
+  coverage test, 8 and 12 changes never delivered, the capture idle, no load, the spool delivered): given 90 s, the two examples delivered everything
+  in 12.4 and 12.6 s, so Settle's limit is now 30 s (both pass, 2 of 2 replays each).
 Also open: the model's completeness still excuses what was truncated before the first position was saved (`GoneBeforeStart`), although the engine
 now records a gap there (the fixed cases assert that gap; the random rules do not); and a start point whose LSN has slot 0 (not seen: `DBCC OPENTRAN`
 named slot 1 in every measurement) takes the start point itself, which no test reaches.
