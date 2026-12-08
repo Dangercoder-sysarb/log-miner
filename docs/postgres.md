@@ -151,12 +151,12 @@ once it has read the configuration again, after the postmaster has (PostgreSQL 1
 commits of that moment do not wait, although `pg_reload_conf()` has returned, a new session already shows the name and `pg_stat_replication` shows
 the standby as `sync`, and the sink acknowledges them as any `COMMIT` that returned without a warning (*measured* on Postgres 17.12, the lab's:
 under CPU load, 21 of 800 commits sent right after `pg_reload_conf()` did not wait, and 1 of 600 sent once a new session showed the name, where the
-checkpointer took it up 58 ms after the reload; without load, 2 of 1,950 and 0 of 1,600; with the checkpointer stopped, every one; while a
-`CHECKPOINT` ran, every one until it ended, 0.4 s later, *tested*:
+checkpointer took it up 58 ms after the reload; without load, 2 of 1,350 and 0 of 1,000; with the checkpointer stopped, every one; while a
+`CHECKPOINT` ran, every one until it ended, after 0.2 to 1.2 s, *tested*:
 `Until_Postgres_takes_up_a_standby_named_a_moment_ago_a_commit_does_not_wait_for_it`). What was acknowledged in that moment is on the standby only
 if it streamed there, as with an asynchronous standby, and a failover that lost it is noticed through the receipts
-([next section](#when-postgres-goes-back)). From one standby's name to another's there is no such moment: the flag stays set, and a commit waits
-until the new one counts as synchronous (*measured*, with the checkpointer stopped across the switch).
+([next section](#when-postgres-goes-back)). From one standby's name to another's there is no such moment: the flag stays set (*measured*: with the
+checkpointer stopped across the switch, a commit waited for the new standby while it was paused, and it let one go once it ran again).
 
 With `synchronous_commit = off`, Postgres acknowledges a commit before it is on disk and loses the last of them in a crash; with `fsync = off`, a
 crash can lose anything. Either makes an acknowledgement a promise Postgres may forget, so the sink refuses it, at the start and in every

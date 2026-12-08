@@ -256,7 +256,9 @@ public sealed class PostgresSinkCustodyTests(ITestOutputHelper output) : IAsyncL
         if (await SkipStandbyAsync()) return;
         var sink = await StartedAsync();
         await SendAsync(sink, Msg("before"));
-        // about 100 MB of pages written since the last checkpoint: a CHECKPOINT that takes a while (measured: 0.4 s on the lab)
+        // about 100 MB of pages written since the last checkpoint: a CHECKPOINT that takes a while (measured: 0.2 to 1.2 s on the lab). A checkpoint
+        // first, so that no timed one, started in between, writes them before (one asked for while another runs waits for the next to start)
+        await ExecAsync("CHECKPOINT");
         await ExecAsync($"CREATE TABLE {_schema}.ballast (id int, pad text); INSERT INTO {_schema}.ballast SELECT g, repeat('x', 200) FROM generate_series(1, 400000) g");
         await using var session = await OpenAsync();
         await using var command = new NpgsqlCommand("CHECKPOINT", session) { CommandTimeout = 0 };
@@ -312,7 +314,8 @@ public sealed class PostgresSinkCustodyTests(ITestOutputHelper output) : IAsyncL
         {
             // a name no standby has first, until a commit waits, then the standby's: a commit reads whether to wait from a flag that the checkpointer sets
             // when the setting goes from empty to a name (StandbyAwayAsync), so the commits right after a switch straight from empty could skip the wait,
-            // unseen; from one name to another the flag stays set, and until the standby counts as synchronous a commit waits (measured)
+            // unseen; from one name to another the flag stays set (measured: with the checkpointer stopped across the switch, a commit still waited for
+            // the standby)
             output.WriteLine(await StandbyAwayAsync(true));
             await ExecAsync($"ALTER SYSTEM SET synchronous_standby_names = '{standby.Name}'");
             await ExecAsync("SELECT pg_reload_conf()");
