@@ -104,8 +104,10 @@ public class RowDecoderProperties
             case SqlType.Float: { var v = tc.Draw(Generators.Doubles().AllowNan(false).AllowInfinity(false), label); var b = new byte[8]; BinaryPrimitives.WriteDoubleLittleEndian(b, v); return (v, b); }
             case SqlType.Decimal:
             {
+                // at most the precision's digits: up to 18 that is 10^p - 1, and from 19 on every long fits (long.MaxValue is below 10^19). Precision 18
+                // once took the whole long too: 10^18 and more were drawn for a decimal(18,s), which no server stores and the decoder rightly refuses.
                 var maxDigits = Math.Min((int)c.Precision, 28);
-                var mantissa = tc.Draw(Generators.Longs().Min(0).Max(maxDigits >= 18 ? long.MaxValue : (long)Math.Pow(10, maxDigits) - 1), label);
+                var mantissa = tc.Draw(Generators.Longs().Min(0).Max(maxDigits > 18 ? long.MaxValue : TenTo(maxDigits) - 1), label);
                 var negative = mantissa != 0 && tc.Draw(Generators.Booleans(), label + ".neg");
                 var b = new byte[ValueDecoder.DecimalLength(c.Precision)];
                 b[0] = negative ? (byte)0 : (byte)1;
@@ -190,6 +192,13 @@ public class RowDecoderProperties
     }
 
     private static byte[] U24(int v) => [(byte)v, (byte)(v >> 8), (byte)(v >> 16)];
+
+    private static long TenTo(int digits)
+    {
+        var p = 1L;
+        for (var i = 0; i < digits; i++) p = checked(p * 10);
+        return p;
+    }
 
     /// <summary>Encodes a row containing the first <paramref name="present"/> columns of <paramref name="layout"/>.</summary>
     private static byte[] Encode(TableLayout layout, int present, object?[] values, byte[]?[] stored, bool trimTrailingNullVars)
@@ -297,6 +306,7 @@ public class RowDecoderProperties
             (SqlType.SmallDateTime, 0, 0, [0xA0, 0x05, 0x00, 0x00]),                     // 1440 minutes
             (SqlType.Decimal, 2, 5, [0x02, 0x01, 0x00, 0x00, 0x00]),                     // sign
             (SqlType.Decimal, 2, 5, [0x01, 0xA0, 0x86, 0x01, 0x00]),                     // 100,000 in 5 digits
+            (SqlType.Decimal, 0, 18, [0x01, 0x00, 0x00, 0x64, 0xA7, 0xB3, 0xB6, 0xE0, 0x0D]), // 10^18 in 18 digits (a long has more)
             (SqlType.DateTimeOffset, 0, 0, [0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x49, 0x03]), // +14:01
             (SqlType.DateTimeOffset, 0, 0, [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC4, 0xFF]), // an hour before 0001-01-01
         }), "bad");
