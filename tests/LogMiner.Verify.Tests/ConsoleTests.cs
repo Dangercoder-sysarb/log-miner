@@ -245,6 +245,45 @@ public sealed class ConsoleTests : IDisposable
         File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "perf-console.txt"), FormattableString.Invariant($"{3 * Rows + 4} messages from a local nats-server in {seconds:F1} s, start of the process included: {(3 * Rows + 4) / seconds:F0} messages/s"));
     }
 
+    /// <summary>A table that empties more keys before its first load ends than --emptied-keys allows is not fully checked: the program says so on standard
+    /// error when it happens, the report has it as "cannot be verified" from where to where (also after the loads that followed), --strict exits with
+    /// 3, and with the default limit the same stream is verified.</summary>
+    [Fact]
+    public async Task A_table_not_fully_checked_is_said_so_and_is_never_verified()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        static string Source(string rest) => $"\"source\":{{\"server\":\"srv\",\"db\":\"db\",\"incarnation\":\"06E4\",\"schema\":\"dbo\",\"table\":\"orders\",\"lsn\":\"0000002A:00000001:0001\"{rest}}}";
+        static string Marker(string load, string phase, string rows = "") => $"{{\"op\":\"l\",\"key\":null,\"before\":null,\"after\":null,\"load\":{{\"id\":\"{load}\",\"phase\":\"{phase}\"{rows}}},{Source($",\"snapshot\":\"{load}\"")}}}";
+        static string Change(string op, int id, int block) => $"{{\"op\":\"{op}\",\"key\":{{\"id\":{id}}},\"before\":{(op == "d" ? $"{{\"id\":{id},\"v\":1}}" : "null")},\"after\":{(op == "c" ? $"{{\"id\":{id},\"v\":1}}" : "null")},{Source($",\"commit_lsn\":\"0000002A:{block:X8}:0001\",\"seq\":0")}}}";
+        static string Row(string load) => $"{{\"op\":\"r\",\"key\":{{\"id\":9}},\"before\":null,\"after\":{{\"id\":9,\"v\":1}},{Source($",\"snapshot\":\"{load}\"")}}}";
+        await using (var nats = new NatsConnection(new NatsOpts { Url = Url }))
+        {
+            var js = new NatsJSContext(nats);
+            await js.CreateStreamAsync(new StreamConfig("CDC", ["cdc.>"]));
+            // while the first load runs, three rows the stream never showed are deleted (one transaction each); then two loads
+            string[] messages = [Marker("L1", "begin"), Change("d", 1, 16), Change("d", 2, 17), Change("d", 3, 18), Change("c", 9, 19), Marker("L1", "end", ",\"rows\":0"),
+                Marker("L2", "begin"), Row("L2"), Marker("L2", "end", ",\"rows\":1"), Marker("L3", "begin"), Row("L3"), Marker("L3", "end", ",\"rows\":1")];
+            foreach (var m in messages) (await js.PublishAsync("cdc.srv.db.dbo.orders", Encoding.UTF8.GetBytes(m))).EnsureSuccess();
+        }
+        var limited = await RunAsync("--url", Url, "--stream", "CDC", "--emptied-keys", "2");
+        Assert.True(limited.ExitCode == 0, limited.Output + limited.Error);
+        Assert.Contains("srv/db/dbo.orders: NOT FULLY CHECKED from stream sequence 5:", limited.Error, StringComparison.Ordinal);
+        Assert.Contains("srv/db/dbo.orders: cannot be verified - not fully checked from stream sequence 5 to stream sequence 6 (", limited.Output, StringComparison.Ordinal);
+        Assert.Contains("RESULT: no difference; not every table is verified", limited.Output, StringComparison.Ordinal);
+        var strict = await RunAsync("--url", Url, "--stream", "CDC", "--emptied-keys", "2", "--strict", "--json");
+        Assert.True(strict.ExitCode == 3, strict.Output + strict.Error);
+        using (var doc = JsonDocument.Parse(strict.Output))
+        {
+            var table = doc.RootElement.GetProperty("tables")[0];
+            Assert.Equal(("cannot_be_verified", 2), (table.GetProperty("verdict").GetString(), table.GetProperty("loads_compared").GetInt32()));
+            Assert.StartsWith("not fully checked from stream sequence 5 to", table.GetProperty("not_fully_checked").GetString(), StringComparison.Ordinal);
+        }
+        var whole = await RunAsync("--url", Url, "--stream", "CDC", "--strict");
+        Assert.True(whole.ExitCode == 0 && whole.Output.Contains("RESULT: verified", StringComparison.Ordinal) && !whole.Error.Contains("NOT FULLY CHECKED", StringComparison.Ordinal), whole.Output + whole.Error);
+        Assert.Equal(2, (await RunAsync("--url", Url, "--stream", "CDC", "--emptied-keys", "-1")).ExitCode);
+    }
+
     [Fact]
     public async Task Usage_and_connection_problems_are_exit_code_2()
     {

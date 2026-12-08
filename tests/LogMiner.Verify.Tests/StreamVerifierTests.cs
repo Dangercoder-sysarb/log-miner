@@ -13,7 +13,7 @@ public class StreamVerifierTests
 {
     private int _block = 0x10;
     private ulong _sequence;
-    private readonly StreamVerifier _v = new();
+    private StreamVerifier _v = new();
 
     private static string Source(string table, string db, string incarnation, string rest) =>
         $"\"source\":{{\"server\":\"srv\",\"db\":\"{db}\",\"incarnation\":\"{incarnation}\",\"schema\":\"dbo\",\"table\":\"{table}\",\"lsn\":\"0000002A:00000001:0001\"{rest}}}";
@@ -929,6 +929,8 @@ public class StreamVerifierTests
     [InlineData("u2b>3b d2a", false)]
     [InlineData("c9z / u2b>3b u2a>5a", true)]
     [InlineData("c9z / u2b>3b d2a", true)]
+    [InlineData("u2b>3b / u2a>5a", false)]       // and in a transaction after it: that key is not remembered as emptied either
+    [InlineData("c9z / u2b>3b / u2a>5a", true)]  // emptied in a transaction that is whole: the row's arrival is lost
     public void A_key_emptied_in_a_transaction_whose_beginning_the_stream_may_not_hold_is_not_taken_for_empty(string story, bool reported)
     {
         var db = new SimDb { Server = "srv", Name = "db" };
@@ -979,19 +981,171 @@ public class StreamVerifierTests
     }
 
     /// <summary>
-    /// What the verifier still cannot tell before a table's first load ends: a key the stream emptied in an earlier transaction is taken for one
-    /// nothing is known about, so a row inserted (138aaa9) or moved (9baae53) onto it may have a row unseen there. A change lost between the two
-    /// transactions then passes: the delete of the row it brought is taken for the row unseen leaving, or a row alike that came and left is kept as
-    /// one that may not be there and the next load's row settles it. On next before the merge the first was a BeforeImage, as an insert there had
-    /// no row unseen. Telling them would take remembering every key emptied until a load ends: without bound on a table that gets no load.
+    /// A key the stream emptied in an earlier transaction, before a table's first load has ended, is known to be empty until a row comes there (the
+    /// owner's decision of 2026-12-08: remembered, up to a limit that is said aloud, <see cref="A_table_that_empties_more_keys_than_are_remembered_is_not_fully_checked_and_never_verified"/>).
+    /// So a change lost on it before a row is inserted (138aaa9) or moved (9baae53) there shows: a delete of another row than the one inserted is a
+    /// before image of no row there; a row alike that came and left leaves the key empty, so the next load's row is an insert that is missing, and
+    /// while the first load runs its row is too. Before, the key was taken for one nothing is known about, where a row unseen may be, and both
+    /// passed without a word (this test was A_change_lost_on_a_key_emptied_in_an_earlier_transaction_is_not_told_before_a_first_load_ends). The
+    /// same histories without the loss say nothing.
     /// </summary>
     [Theory]
-    [InlineData("c2x / d2x / c2a d2b", "2a")]          // the insert of 2b in between is lost
-    [InlineData("c2x / c5x / d2x / u5x>2x d2x", "2x")] // an insert of 2x after it is lost
-    public void A_change_lost_on_a_key_emptied_in_an_earlier_transaction_is_not_told_before_a_first_load_ends(string story, string table)
+    [InlineData("c2x / d2x / c2a d2b", "2a", "now")]                                         // the insert of 2b in between is lost
+    [InlineData("c2x / c5x / d2x / u5x>2x d2x", "2x", "load")]                               // an insert of 2x after it is lost
+    [InlineData("c2x / c5x / d2x / u5x>2x d2x / r2x", "2x", "a row of the first load")]      // and the first load reads it
+    [InlineData("c2x / d2x / c2a d2a", "", "no")]
+    [InlineData("c2x / d2x / c2a", "2a", "no")]
+    [InlineData("c2x / c5x / d2x / u5x>2x d2x", "", "no")]
+    [InlineData("c2x / c5x / d2x / u5x>2x / r2x", "2x", "no")]
+    public void A_change_lost_on_a_key_emptied_in_an_earlier_transaction_is_told_before_a_first_load_ends(string story, string table, string shows)
     {
-        var (_, first, seen, last, text) = Play(story, table);
-        Assert.True(first.Differences == 0 && last.Differences == 0 && seen is null, text);
+        var (seenFirst, first, seen, last, text) = Play(story, table);
+        switch (shows)
+        {
+            case "now":
+                Assert.True(first.Differences == 1 && first.ByKind[DifferenceKind.BeforeImage] == 1 && seenFirst is not null, text);
+                break;
+            case "load":
+                Assert.True(first.Differences == 0 && last.Differences == 1 && last.ByKind[DifferenceKind.LoadRowNotInStream] == 1 && seenFirst is null && seen is not null, text);
+                break;
+            case "a row of the first load":
+                Assert.True(first.Differences == 1 && first.ByKind[DifferenceKind.LoadRowNotInStream] == 1 && seenFirst is not null && last.Differences == 1, text);
+                break;
+            default:
+                Assert.True(last.Differences == 0 && last.Verdict == Verdict.Verified && seen is null, text);
+                break;
+        }
+    }
+
+    /// <summary>
+    /// More keys emptied before a table's first load ends than <see cref="VerifierOptions.EmptiedKeys"/>: the table is not fully checked from there until a
+    /// load of it ends. That is said at once (a note, and <see cref="StreamVerifier.OnNote"/>), and the table's verdict says from where to where, also
+    /// after the loads that followed (a change lost in between may never show), so it is never verified. A loss the remembered key would have shown
+    /// passes there; one on a key emptied after the load ended shows again. 0 remembers none.
+    /// </summary>
+    [Theory]
+    [InlineData(2)]
+    [InlineData(0)]
+    public void A_table_that_empties_more_keys_than_are_remembered_is_not_fully_checked_and_never_verified(int limit)
+    {
+        var notes = new List<string>();
+        _v = new StreamVerifier(new VerifierOptions { EmptiedKeys = limit }) { OnNote = notes.Add };
+        Marker("begin");                                                     // 1: the first load runs
+        Change("d", Id(1), Values(1, "a"), null);                            // 2: rows the stream never showed are deleted
+        Change("d", Id(2), Values(2, "a"), null);                            // 3
+        Change("d", Id(3), Values(3, "a"), null);                            // 4
+        Change("c", Id(9), null, Values(9, "a"));                            // 5: and the transaction before is over
+        var from = limit == 2 ? 5 : 3;
+        Assert.True(notes.Count == 1 && notes[0].Contains($"dbo.t: NOT FULLY CHECKED from stream sequence {from}:", StringComparison.Ordinal) && _v.Report().Notes.SequenceEqual(notes), string.Join("\n", notes));
+        Assert.True((T().Verdict, T().EmptiedKeys) == (Verdict.CannotBeVerified, 0) && T().Reason.StartsWith($"not fully checked from stream sequence {from} on (no load of it has ended since)", StringComparison.Ordinal), T().Reason);
+        // the insert of 1b in between is lost: with key 1 remembered that was a before image of no row there
+        Change("c", Id(1), null, Values(1, "a"), block: ++_block, seq: 0);
+        Change("d", Id(1), Values(1, "b"), null, block: _block, seq: 1);
+        Change("d", Id(4), Values(4, "a"), null);
+        Assert.True(T().Differences == 0 && T().EmptiedKeys == 0 && notes.Count == 1, _v.Report().ToText());
+        Marker("end", rows: 0);                                              // 9
+        foreach (var load in new[] { "L2", "L3" })
+        {
+            Marker("begin", load);
+            foreach (var key in new[] { 1, 9 }) Row(Id(key), Values(key, "a"), load);
+            Marker("end", load, rows: 2);
+        }
+        Assert.True((T().Verdict, T().LoadsCompared, T().Differences) == (Verdict.CannotBeVerified, 2, 0), _v.Report().ToText());
+        Assert.StartsWith($"not fully checked from stream sequence {from} to stream sequence 9, load L1: the stream emptied more than {limit} of its keys", T().Reason, StringComparison.Ordinal);
+        Assert.Contains($"dbo.t: cannot be verified - not fully checked from stream sequence {from} to", _v.Report().ToText(), StringComparison.Ordinal);
+        using (var json = JsonDocument.Parse(_v.Report().ToJson()))
+        {
+            var table = json.RootElement.GetProperty("tables")[0];
+            Assert.Equal(("cannot_be_verified", 1), (table.GetProperty("verdict").GetString(), json.RootElement.GetProperty("cannot_be_verified").GetInt32()));
+            Assert.StartsWith("not fully checked", table.GetProperty("not_fully_checked").GetString(), StringComparison.Ordinal);
+        }
+        // the state is complete: a change lost after that shows as it always did
+        Change("c", Id(5), null, Values(5, "a"), block: ++_block, seq: 0);
+        Change("d", Id(5), Values(5, "b"), null, block: _block, seq: 1);
+        Assert.True((T().Verdict, T().ByKind[DifferenceKind.BeforeImage]) == (Verdict.Different, 1) && T().Reason.Contains("; and it was not fully checked from stream sequence", StringComparison.Ordinal), T().Reason);
+    }
+
+    /// <summary>
+    /// Keys the stream emptied are remembered only while a table's state is not complete: a row that comes takes its key out, an end of a load that does
+    /// not make the state complete (its begin is not in the stream) keeps them, the end of the first whole load drops them all (every key the state
+    /// lacks is empty then), and a new incarnation starts over. Their memory is in the table's state bytes.
+    /// </summary>
+    [Fact]
+    public void Keys_emptied_before_a_first_load_ends_are_dropped_when_it_ends()
+    {
+        Change("c", Id(8), null, Values(8, "a"));                            // the first transaction of the stream may not be whole: one before them
+        Change("d", Id(1), Values(1, "a"), null);
+        Change("d", Id(2), Values(2, "a"), null);
+        Change("d", Id(3), Values(3, "a"), null, block: _block, seq: 1);
+        Change("c", Id(9), null, Values(9, "a"));
+        var bytes = T().StateBytes;
+        Assert.True(T().EmptiedKeys == 3 && bytes > 0, _v.Report().ToText());
+        Change("c", Id(2), null, Values(2, "b"));
+        Assert.Equal(2, T().EmptiedKeys);
+        Marker("end", "L0", rows: 0);                                        // its begin is not in the stream
+        Assert.True(T().EmptiedKeys == 2 && T().Baseline is null && T().Differences == 0, _v.Report().ToText());
+        Marker("begin");
+        foreach (var key in new[] { 2, 8, 9 }) Row(Id(key), Values(key, key == 2 ? "b" : "a"));
+        Marker("end", rows: 3);
+        Assert.True(T().EmptiedKeys == 0 && T().Baseline is not null && T().Differences == 0, _v.Report().ToText());
+        Change("d", Id(8), Values(8, "a"), null);
+        Change("c", Id(7), null, Values(7, "a"));
+        Assert.Equal(0, T().EmptiedKeys);                                    // complete: nothing to remember
+        Change("d", Id(9), Values(9, "a"), null, incarnation: "i2");         // another incarnation: nothing known holds
+        Change("c", Id(7), null, Values(7, "a"), incarnation: "i2");
+        Assert.True(T().EmptiedKeys == 1 && T().Baseline is null && T().Differences == 0, _v.Report().ToText());
+    }
+
+    /// <summary>
+    /// A load whose begin marker is not in the stream, while its rows and its end arrive: lost, or begun before the stream's first message, which the
+    /// verifier cannot tell apart. Its rows are compared as rows of no load (with what the state has; a complete state's lack of a key is reported), its
+    /// end compares nothing and does not make the state complete (nats.md's recipe ignores such an end as well): a delete it would have shown waits for
+    /// the next whole load. A comparison is lost, not an event; the report counts such ends and, for a table not complete, says so. A begin lost when a
+    /// load started over (the same id) leaves the first begin open: everything read or changed since then is more than since the lost one, so the end
+    /// compares as it would have.
+    /// </summary>
+    [Theory]
+    [InlineData("first load")]
+    [InlineData("after a complete load")]
+    [InlineData("started over")]
+    public void A_load_whose_begin_is_lost_compares_nothing_at_its_end_and_the_next_load_does(string when)
+    {
+        if (when == "after a complete load")
+        {
+            Marker("begin", "L0");
+            foreach (var key in new[] { 1, 2 }) Row(Id(key), Values(key, "a"), "L0");
+            Marker("end", "L0", rows: 2);
+        }
+        else
+        {
+            Change("c", Id(1), null, Values(1, "a"));
+            Change("c", Id(2), null, Values(2, "a"));
+        }
+        // row 2 is deleted and row 5 inserted, and neither change is in the stream
+        if (when == "started over")
+        {
+            Marker("begin");
+            Row(Id(1), Values(1, "a"));
+            // the load starts over: its begin is lost
+            Row(Id(1), Values(1, "a"));
+            Row(Id(5), Values(5, "a"));
+            Marker("end", rows: 2);
+            Assert.True((T().ByKind[DifferenceKind.RowNotInLoad], T().Loads, T().LoadsWithoutBegin, T().Baseline is not null) == (1, 1, 0, true), _v.Report().ToText());
+            return;
+        }
+        Row(Id(1), Values(1, "a"));
+        Row(Id(5), Values(5, "a"));
+        Marker("end", rows: 2);
+        var (after, complete) = (T(), when != "first load");
+        Assert.True(after.ByKind[DifferenceKind.RowNotInLoad] == 0 && after.Loads == (complete ? 1 : 0) && after.LoadsWithoutBegin == 1 && after.LoadsCompared == 0, _v.Report().ToText());
+        // a row the complete state lacks is reported all the same: rows are compared without their load
+        Assert.True(after.Differences == (complete ? 1 : 0) && after.ByKind[DifferenceKind.LoadRowNotInStream] == (complete ? 1 : 0), _v.Report().ToText());
+        if (!complete) Assert.True(after.Baseline is null && after.Reason.StartsWith("1 load(s) of it ended whose begin is not in the stream", StringComparison.Ordinal), _v.Report().ToText());
+        Assert.Contains("load ends without their begin 1", _v.Report().ToText(), StringComparison.Ordinal);
+        Marker("begin", "L2");
+        foreach (var key in new[] { 1, 5 }) Row(Id(key), Values(key, "a"), "L2");
+        Marker("end", "L2", rows: 2);
+        Assert.True(T().ByKind[DifferenceKind.RowNotInLoad] == 1 && T().Baseline is not null, _v.Report().ToText());
     }
 
     [Fact]
@@ -1168,5 +1322,38 @@ public class StreamVerifierTests
         File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "perf.txt"), line);
         Assert.True(held < 200L * Rows, line);
         Assert.True(report.StateBytes < 200L * Rows, line);
+    }
+
+    /// <summary>A million rows the stream never showed deleted while the table's first load runs, in transactions of a thousand: the keys it remembers
+    /// as emptied (as many as <see cref="VerifierOptions.EmptiedKeys"/> allows by default), what they take and how fast they come. Numbers go to
+    /// perf-emptied.txt beside the tests.</summary>
+    [Fact]
+    public void A_million_keys_emptied_before_a_first_load_ends_take_less_than_64_bytes_each()
+    {
+        const int Keys = 1_000_000;
+        static string Image(int id) => $"{{\"id\":{id},\"customer\":{id % 50021},\"status\":\"open\",\"amount\":\"{id % 1000}.00\",\"placed\":\"2026-11-25T10:{id % 60:D2}:00.0000000\"}}";
+        static string Source(string rest) => $"\"source\":{{\"server\":\"srv\",\"db\":\"db\",\"incarnation\":\"06E43102AAAA\",\"schema\":\"dbo\",\"table\":\"orders\",\"lsn\":\"0000002A:00000001:0001\"{rest}}}";
+        var messages = new List<byte[]> { Encoding.UTF8.GetBytes($"{{\"op\":\"l\",\"key\":null,\"before\":null,\"after\":null,\"load\":{{\"id\":\"L1\",\"phase\":\"begin\"}},{Source(",\"snapshot\":\"L1\"")}}}") };
+        for (var i = 0; i <= Keys; i++)
+            messages.Add(Encoding.UTF8.GetBytes(i < Keys
+                ? $"{{\"op\":\"d\",\"key\":{{\"id\":{i}}},\"before\":{Image(i)},\"after\":null,{Source($",\"commit_lsn\":\"0000002A:{i / 1000 + 16:X8}:0001\",\"seq\":{i % 1000}")}}}"
+                : $"{{\"op\":\"c\",\"key\":{{\"id\":{-1}}},\"before\":null,\"after\":{Image(-1)},{Source($",\"commit_lsn\":\"0000002A:{i / 1000 + 17:X8}:0001\",\"seq\":0")}}}")); // the last transaction is over
+        var bytes = messages.Sum(m => (long)m.Length);
+        GC.Collect();
+        var before = GC.GetTotalMemory(forceFullCollection: true);
+        var v = new StreamVerifier();
+        var clock = Stopwatch.StartNew();
+        foreach (var m in messages) v.Add("cdc.srv.db.dbo.orders", m);
+        var elapsed = clock.Elapsed;
+        var held = GC.GetTotalMemory(forceFullCollection: true) - before;
+        var report = v.Report();
+        GC.KeepAlive(v);
+        GC.KeepAlive(messages);
+        var t = report.Tables.Single();
+        Assert.True((report.Differences, t.EmptiedKeys, t.NotFullyChecked, t.RowsInState) == (0L, Keys, null, 1L), report.ToText());
+        var line = string.Create(CultureInfo.InvariantCulture, $"{Keys} keys emptied before a first load ended: {held / (double)Keys:F1} bytes per key on the heap ({report.StateBytes / (double)Keys:F1} in the state); {Keys / elapsed.TotalSeconds:F0} deletes/s, {bytes / elapsed.TotalSeconds / 1e6:F0} MB/s of JSON ({bytes / Keys} bytes per message)");
+        File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "perf-emptied.txt"), line);
+        Assert.True(held < 64L * Keys, line);
+        Assert.True(report.StateBytes < 64L * Keys, line);
     }
 }

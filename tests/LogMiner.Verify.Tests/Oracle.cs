@@ -9,7 +9,7 @@ namespace LogMiner.Verify.Tests;
 /// hashes, no compact rows, no epochs. It decides which damage to a stream can be seen at all:
 /// <list type="bullet">
 /// <item>a later message contradicts what the replica holds for its row (a before image, a row of a load, an insert onto a row that is there,
-/// a change or a load's row for a key a complete replica lacks), or</item>
+/// a change or a load's row for a key a complete replica lacks, or one the stream emptied and no row came to since), or</item>
 /// <item>the replica is not the table when the next complete load begins.</item>
 /// </list>
 /// Everything else nobody can see, and the verifier is not asked to (see <see cref="StreamVerifierProperties.Nothing_is_missed"/>).
@@ -27,7 +27,13 @@ internal sealed class Oracle
         /// left the key (two rows that exchange their keys, or one that moves there and on). Nobody can tell which; the next message of the key
         /// can.</summary>
         public readonly HashSet<string> Maybe = new(StringComparer.Ordinal);
+        /// <summary>Keys the stream emptied while the replica is not complete: a transaction said who was on them, and when it ended none was. Until
+        /// a row comes there nobody is on them, as on a key a complete replica lacks. (No limit: the verifier remembers so many and says when it
+        /// stops.)</summary>
+        public readonly HashSet<string> Empty = new(StringComparer.Ordinal);
         public bool Complete;
+        /// <summary>Whether the replica knows if a row is on the key it lacks.</summary>
+        public bool Knows(string key) => Complete || Empty.Contains(key);
     }
 
     /// <summary>A row of the replica as what it may be: its values, or the values of each row it may be. When more than one of the rows that came onto
@@ -60,6 +66,8 @@ internal sealed class Oracle
         /// <summary>0 before the database's first message, 1 in its first transaction when that came first (its beginning may not be in the stream,
         /// so what it emptied is not known to be empty), 2 after.</summary>
         public int Head;
+        /// <summary>This transaction began with <see cref="Head"/> 1: what it emptied is not known to be empty after it either.</summary>
+        public bool AtHead;
     }
 
     private readonly Dictionary<SimDb, Db> _dbs = [];
@@ -111,8 +119,8 @@ internal sealed class Oracle
         {
             if (db.Incarnation is not null) db.Head = 2; // the stream went on: the new incarnation's first transaction is whole
             // another database under the name: nothing known holds
-            foreach (var other in _tables.Where(x => x.Key.Db == e.Table.Db)) { other.Value.Rows.Clear(); other.Value.Loads.Clear(); other.Value.Maybe.Clear(); other.Value.Complete = false; }
-            (db.Incarnation, db.Position, db.Transaction) = (e.Incarnation, null, null);
+            foreach (var other in _tables.Where(x => x.Key.Db == e.Table.Db)) { other.Value.Rows.Clear(); other.Value.Loads.Clear(); other.Value.Maybe.Clear(); other.Value.Empty.Clear(); other.Value.Complete = false; }
+            (db.Incarnation, db.Position, db.Transaction, db.AtHead) = (e.Incarnation, null, null, false);
             db.Touched.Clear();
             db.OntoUnknown.Clear();
             db.MovedOnto.Clear();
@@ -122,7 +130,12 @@ internal sealed class Oracle
         if (e.Op == 'l')
         {
             if (e.Phase == "begin") t.Loads.Add(e.Snapshot!);
-            else { EndTransaction(db); if (t.Loads.Remove(e.Snapshot!)) t.Complete = true; }
+            else
+            {
+                EndTransaction(db);
+                // the replica is complete: every key it lacks is empty, not only those the stream emptied
+                if (t.Loads.Remove(e.Snapshot!)) { t.Complete = true; t.Empty.Clear(); }
+            }
             return;
         }
         if (e.Op == 'r')
@@ -135,6 +148,8 @@ internal sealed class Oracle
                 if (!has[0].Fits(row)) See($"a row of a load differs: {e}", chain: false);
             }
             else if (t.Complete) See($"a row of a load that a complete replica lacks: {e}", chain: false);
+            else if (t.Empty.Contains(key)) See($"a row of a load on a key the stream emptied: {e}", chain: false);
+            t.Empty.Remove(key);
             t.Rows[key] = [new Row(row)];
             t.Maybe.Remove(key);
             return;
@@ -145,6 +160,7 @@ internal sealed class Oracle
         {
             EndTransaction(db);
             db.Head = db.Head == 0 ? 1 : 2;
+            db.AtHead = db.Head == 1;
         }
         (db.Transaction, db.Position) = (e.CommitLsn, position);
         if (e.Key is null) return;
@@ -213,6 +229,7 @@ internal sealed class Oracle
                 }
             }
             else if (t.Complete) See($"a change of a row that a complete replica lacks: {e}", chain: true);
+            else if (t.Empty.Contains(kb)) See($"a change of a row on a key the stream emptied in a transaction before: {e}", chain: true);
             else if (db.Spent.Contains((t, kb)) && db.Head != 1) See($"a change of a row on a key this transaction emptied: {e}", chain: true);
             else
             {
@@ -228,9 +245,10 @@ internal sealed class Oracle
             {
                 t.Rows.Add(ka, rows = []);
                 // a row inserted on such a key is as one that came from another: a row may have been there (a MERGE that inserts first). But a
-                // row alike that leaves next is the one inserted, so it is not as one that moved there
-                if (!t.Complete && !db.Spent.Contains((t, ka))) db.OntoUnknown.Add((t, ka));
-                if (!t.Complete && e.Op == 'u' && leaves && !db.Spent.Contains((t, ka))) db.MovedOnto.Add((t, ka));
+                // row alike that leaves next is the one inserted, so it is not as one that moved there. Not on a key the stream emptied
+                if (!t.Knows(ka) && !db.Spent.Contains((t, ka))) db.OntoUnknown.Add((t, ka));
+                if (!t.Knows(ka) && e.Op == 'u' && leaves && !db.Spent.Contains((t, ka))) db.MovedOnto.Add((t, ka));
+                t.Empty.Remove(ka);
             }
             else if (t.Maybe.Contains(ka) && (e.Op == 'c' || leaves))
             {
@@ -242,7 +260,8 @@ internal sealed class Oracle
         }
     }
 
-    /// <summary>When a transaction is over, a key has one row: two means that the one that was there was deleted without the stream saying so.</summary>
+    /// <summary>When a transaction is over, a key has one row: two means that the one that was there was deleted without the stream saying so. A key
+    /// the stream said who was on, with no row on it now, is empty until a row comes there.</summary>
     private void EndTransaction(Db db)
     {
         foreach (var (t, key) in db.Touched)
@@ -252,6 +271,9 @@ internal sealed class Oracle
             if (!t.Maybe.Remove(key)) See($"a row arrived on key {key} that had one", chain: true);
             rows.RemoveRange(0, rows.Count - 1);
         }
+        if (!db.AtHead)
+            foreach (var (t, key) in db.Spent)
+                if (!t.Complete && !t.Rows.ContainsKey(key)) t.Empty.Add(key);
         db.Touched.Clear();
         db.OntoUnknown.Clear();
         db.MovedOnto.Clear();
@@ -276,6 +298,7 @@ internal sealed class Oracle
                 else if (!rows[0].Fits(row)) See($"the replica's row {key} is not that of {table.Name}", chain: false);
             }
             if (t.Complete && truth.Keys.FirstOrDefault(k => !t.Rows.ContainsKey(k)) is { } missing) See($"a complete replica lacks row {missing} of {table.Name}", chain: false);
+            if (truth.Keys.FirstOrDefault(t.Empty.Contains) is { } emptied) See($"{table.Name} has row {emptied} on a key the stream emptied", chain: false);
         }
     }
 }

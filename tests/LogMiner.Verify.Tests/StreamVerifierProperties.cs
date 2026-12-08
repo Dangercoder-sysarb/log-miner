@@ -202,6 +202,7 @@ public class StreamVerifierProperties
         Feed(v, stream, 0, stream.Count);
         Cover(sim);
         Cover(oracle.Seen is null ? "harmless" : oracle.ByChain ? "seen-by-chain" : "seen-by-load");
+        if (oracle.Seen?.Contains("the stream emptied", StringComparison.Ordinal) == true) Cover("seen-on-a-key-emptied-before"); // in a transaction before, the replica not complete
         Cover((oracle.Seen is null ? "harmless: " : "seen: ") + damage);
         if (oracle.Seen is null) Cover($"harmless ({why}): {damage}");
         // One more thing that cannot be seen, by the rules about columns: a row of a load that was read before a column was dropped and is
@@ -243,7 +244,7 @@ public class StreamVerifierProperties
             "load-begins", "load-row", "load-ends", "chunk-row-dropped", "load-starts-over", "chunk-published-again", "restart-during-load", "replay", "restart-inside-transaction",
             "load-message-redelivered", "column-added", "column-dropped", "column-retyped", "column-retyped-back", "incarnation", "incarnation-noted",
             "stream-without-its-head", "table-with-replays", "retyped-value-seen", "table-with-load-started-over",
-            "seen-by-chain", "seen-by-load", "harmless", "loaded-first",
+            "seen-by-chain", "seen-by-load", "harmless", "loaded-first", "seen-on-a-key-emptied-before",
             "seen: dropped-c", "seen: dropped-u", "seen: dropped-d", "seen: dropped-r", "seen: altered-c", "seen: altered-u", "seen: altered-d", "seen: altered-r", "seen: swapped",
         ];
         var report = string.Join(" | ", Coverage.OrderBy(k => k.Key, StringComparer.Ordinal).Select(k => $"{k.Key}={k.Value}"));
