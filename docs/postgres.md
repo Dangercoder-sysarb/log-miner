@@ -11,7 +11,7 @@ and how a consumer reads them. The settings are in [kubernetes.md](kubernetes.md
 |---|---|
 | **Order** | Per key (by default per database): the rows of a key have ascending `seq` in the order the database committed them. The calls of one stream (database) are stored one at a time, so its rows commit in the order of `seq`. Across streams, `seq` order is *not* the order in which rows become visible: read per key, or delete what you processed ([consuming](#consuming)). |
 | **De-duplication** | Exact while the row is in the table: `message_id` is unique, and a message sent again is not stored again. After a consumer deleted a row, a message sent again is stored again, behind newer rows. |
-| **Durability** | A call is acknowledged when its `COMMIT` has returned without a warning. `COMMIT` is never cancelled and every transaction writes, so with a synchronous standby nothing is acknowledged that the standby has not confirmed. A Postgres with `synchronous_commit` or `fsync` off, and an `UNLOGGED` table, are refused, unless `AllowUndurableCommits`. |
+| **Durability** | A call is acknowledged when its `COMMIT` has returned without a warning. `COMMIT` is never cancelled and every transaction writes, so with a synchronous standby nothing is acknowledged that the standby has not confirmed, once Postgres has taken the standby up (not yet in the moment after `synchronous_standby_names` is set: [durability](#durability)). A Postgres with `synchronous_commit` or `fsync` off, and an `UNLOGGED` table, are refused, unless `AllowUndurableCommits`. |
 | **Losses** | A Postgres restored from an older backup, or a standby that took over without the newest commits, is noticed through `receipts`: the miner stops releasing log and publishes again what SQL Server still has, from the newest change of the stream the destination still holds (kept in `streams`; from its safe position, `ReleaseIntervalMs` back, when that is newer); what SQL Server no longer has is a recorded gap. |
 | **One miner per schema** | A schema belongs to the miner (`LogMiner__ServerName`) that made its destination's row; a sink of another miner is refused at the start ([why](#one-miner-per-schema)). |
 | **Retention** | The consumer's: delete the rows you processed. The sink never deletes. |
@@ -140,10 +140,23 @@ one without is refused, as a heartbeat without one always was.
 **What the receipts, the audit and `Present` vouch for.** They are read on the server the sink is connected to, the primary (with several hosts it
 connects to the primary: `Target Session Attributes=read-write`, unless the connection string says otherwise): that it holds what was acknowledged.
 With a synchronous standby, every commit the sink acknowledged was also confirmed by the standby, at the level `synchronous_commit` asks for (with
-`on`, flushed to its disk), for the two reasons above. The primary may hold more than the standby (the commit of a call that faulted because its
-wait was cancelled), and the audit does not see that difference; the log is released only behind acknowledged positions, which the standby has.
+`on`, flushed to its disk), for the two reasons above, once Postgres has taken the standby up (next paragraph). The primary may hold more than the
+standby (the commit of a call that faulted because its wait was cancelled), and the audit does not see that difference; the log is released only
+behind acknowledged positions, which the standby has.
 With an asynchronous standby nothing waits for it: a failover loses what it had not received, and the receipts show it afterwards
 ([next section](#when-postgres-goes-back)).
+
+**The moment after the standby is named.** A `COMMIT` does not read `synchronous_standby_names`: it reads a flag that Postgres's checkpointer sets
+once it has read the configuration again, after the postmaster has (PostgreSQL 17, `syncrep.c`). So when the setting goes from empty to a name, the
+commits of that moment do not wait, although `pg_reload_conf()` has returned, a new session already shows the name and `pg_stat_replication` shows
+the standby as `sync`, and the sink acknowledges them as any `COMMIT` that returned without a warning (*measured* on Postgres 17.12, the lab's:
+under CPU load, 21 of 800 commits sent right after `pg_reload_conf()` did not wait, and 1 of 600 sent once a new session showed the name, where the
+checkpointer took it up 58 ms after the reload; without load, 2 of 1,350 and 0 of 1,000; with the checkpointer stopped, every one; while a
+`CHECKPOINT` ran, every one until it ended, after 0.2 to 1.2 s, *tested*:
+`Until_Postgres_takes_up_a_standby_named_a_moment_ago_a_commit_does_not_wait_for_it`). What was acknowledged in that moment is on the standby only
+if it streamed there, as with an asynchronous standby, and a failover that lost it is noticed through the receipts
+([next section](#when-postgres-goes-back)). From one standby's name to another's there is no such moment: the flag stays set (*measured*: with the
+checkpointer stopped across the switch, a commit waited for the new standby while it was paused, and it let one go once it ran again).
 
 With `synchronous_commit = off`, Postgres acknowledges a commit before it is on disk and loses the last of them in a crash; with `fsync = off`, a
 crash can lose anything. Either makes an acknowledgement a promise Postgres may forget, so the sink refuses it, at the start and in every
@@ -263,7 +276,9 @@ alone, so the sink refuses such a table at the start.
   random moments (a property); a call killed in the middle of its insert
   and at its `COMMIT` leaves nothing and is acknowledged only after its commit; Postgres restarted under the sink and under the service; durable
   commits refused and allowed, also when a role's default changes; a `COMMIT` whose outcome is unknown (a synchronous standby that never answers,
-  and the session killed); the receipts: consumers' deletes, `TRUNCATE`, a schema created again, an older
+  and the session killed; the call is sent once a probe's commit was seen waiting for that standby: sent right after `pg_reload_conf()`, its
+  `COMMIT` now and then came before Postgres took the setting up, did not wait, and the test failed); the receipts: consumers' deletes,
+  `TRUNCATE`, a schema created again, an older
   backup put back (with the identity as it was and 30 ahead), a stream whose first messages a restore took, another message under a receipt's number,
   an identity reset by hand; heartbeats; the lone surrogate; tables it cannot rely on, a partitioned `events` table among them; settings that cannot
   work stop the service with exit code 2; with
@@ -272,14 +287,16 @@ alone, so the sink refuses such a table at the start.
   change of each stream (past rows of loads and heartbeats; none of a database it holds nothing of; cannot tell when a consumer deleted the rows).; a destination made before `streams` gets it at the next start, and nothing else of it
   changes (written with the merge of the reconciliation into the reviewed sink).
 - *Tested* (`PostgresSinkCustodyTests`; a real standby with `LOGMINER_PG_STANDBY_CS`, `_NAME`, `_STOP` and `_START`): a synchronous standby that
-  never answers (a name no standby has): a `COMMIT` is not acknowledged by the command timeout, by a disposal, or when its wait is cancelled, a
-  `statement_timeout` does not end its wait, and messages sent again wait for it; a real streaming standby (Postgres 17.12, stopped and started again): what was acknowledged is on it, and with
+  never answers (a name no standby has; each test goes on only once a probe's commit waits for it, and the real standby's test sets it before the
+  standby's own name): a `COMMIT` is not acknowledged by the command timeout, by a disposal, or when its wait is cancelled, a
+  `statement_timeout` does not end its wait, and messages sent again wait for it; in the moment after that name is set, while a `CHECKPOINT`
+  keeps the checkpointer from taking it up, a call is acknowledged although no standby confirmed it; a real streaming standby (Postgres 17.12, stopped and started again): what was acknowledged is on it, and with
   both hosts named, the standby first, the sink writes to and audits the primary; a call sent again behind a `COMMIT` still running gets the receipt
   after it; the audit beside calls of its streams, and on connections the server closed while idle; two keys of one stream; two miners in one
   schema; a receipt of the NATS sink; a message a trigger kept out; a message without a stream; `UNLOGGED` tables at the start and under a running
   sink; an identity moved forward; a start beside a consumer's open transaction; roles with exactly the rights listed above; a row key of 5,121
   bytes. Each of these failed before its fix (*run* against the code before it), except a role with those rights and `ManageSchema` = `false`,
-  which worked already, and the `statement_timeout`, which is a measurement.
+  which worked already, and the `statement_timeout` and the moment after the name is set, which are measurements.
 - *Measured*: the identity after a crash (above); which transactions wait for a synchronous standby (above); after a restart of Postgres with eight
   idle pooled connections, one call failed, also when the sink does not clear the pool (Npgsql drops those connections itself; the sink clears it
   all the same, for connections a network loses without a word, which was not tested).
