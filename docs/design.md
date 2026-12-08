@@ -709,7 +709,7 @@ restore), which the load the gap requests deletes (the engine alone, without loa
   it found there (the receipt it checked at its start, or what it had acknowledged since; a run does not take over a database with a position before
   the destination answers): a lost connection is closed, what was queued on it fails, and the sink opens the next one itself and checks it before
   anything is sent over it, so it fails at the reconnect and forwards nothing behind the restored end; the model's destination makes no such check
-  (read from the code, not measured; the Postgres sink was not read for this). The fixed case keeps the destination down until that run has ended:
+  (read from the code; the sink's part is *measured* without a spool in front, `JetStreamSinkTests.A_stream_that_goes_back_behind_a_verified_receipt_is_noticed`: a stream put back from an older copy under a live sink fails it at the reconnect, and nothing more is stored). The Postgres sink checks, in every call before it commits, that the receipts of its streams are not behind what it acknowledged, and fails for good when they are (read from the code). The fixed case keeps the destination down until that run has ended:
   what it left is then still in the spool, which the hold at start is for.
 * A snapshot put back with the memory of the machine (a VM snapshot with memory): SQL Server does not start again, so a run that outlives it is not
   ended by that; its next read is refused while the log ends before its position (`50004`, the run ends and the next one compares), which the miner
