@@ -803,7 +803,7 @@ public class StreamVerifierTests
     [Theory]
     [InlineData("c2x d2x", "2x", "load")]                                   // inserted and deleted again: no row; its insert, lost later, shows
     [InlineData("c2x u2x>3x", "2x 3x", "load")]                             // inserted and moved on: the same
-    [InlineData("c2x d2x d2x", "2x", "RowNotThere")]                        // and a row alike left after it: none is there, so no row could (below)
+    [InlineData("c2x d2x d2x", "2x", "RowNotThere, then load")]             // and a row alike left after it: none is there, so no row could (below)
     [InlineData("c2x d2x d2x", "", "RowNotThere")]                          // its insert in between is lost, and the table ends without the row
     [InlineData("c2m d2q d2m c2x d2x", "2x", "load")]                       // the row unseen left, then the one inserted: nothing unseen is there now
     [InlineData("c2m d2q d2m c2n d2r", "", "now")]
@@ -851,6 +851,10 @@ public class StreamVerifierTests
                 break;
             case "RowNotThere":
                 Assert.True(first.Differences == 1 && first.ByKind[DifferenceKind.RowNotThere] == 1 && seenFirst is not null, text);
+                break;
+            case "RowNotThere, then load":
+                // and the row the table has the next load reads is one the stream never inserted
+                Assert.True(first.Differences == 1 && first.ByKind[DifferenceKind.RowNotThere] == 1 && seenFirst is not null && last.Differences == 2 && last.ByKind[DifferenceKind.LoadRowNotInStream] == 1, text);
                 break;
             case "load":
                 Assert.True(first.Differences == 0 && last.Differences == 1 && last.ByKind[DifferenceKind.LoadRowNotInStream] == 1 && seenFirst is null && seen is not null, text);
