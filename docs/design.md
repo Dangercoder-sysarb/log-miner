@@ -946,17 +946,23 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
   onto such a key was taken for one onto a key nothing was known about, so a loss there passed without a word; the property's oracle did the same.)
   A row inserted onto a key nothing was known about may have a row there unseen whose own change follows in the transaction (a `MERGE` on a heap
   logs that insert first: 138aaa9), but a row alike that leaves is the one inserted, not one that may not be there: a `MERGE` that deletes a row
-  alike the one it inserts on its key would be reported as a missing insert at the next load (a false difference, chosen over the loss that
-  keeping the row hid; not measured). And once the stream has said who was on such a key in a transaction (the row unseen left, the row that came
-  left as itself, or the row the stream had there left), nothing unseen is supposed there again in it; that costs an entry per key a row left
-  until the transaction ends, only while the state is not complete. (Both were found with the merge of 138aaa9 into the corrections above, the
-  second for a move too: a before image of no row that can be there passed, or showed only at the next load as another kind, and a lost insert on
-  a key that can hold no row passed without a word; `StreamVerifierTests`.) Still not told: a key the stream emptied in an earlier transaction is
+  alike the one it inserts on its key is reported as a missing insert at the next load, or at once (a `BeforeImage` or a `RowNotThere`) when the
+  transaction changes the row it inserted again (false differences, chosen over the loss that keeping the row hid; not measured). And once the
+  stream has said who was on such a key in a transaction (the row unseen left, also before any row came; the row that came left as itself; or the
+  row the stream had there left), nothing unseen is supposed there again in it, and while no row is on it the key is empty: a before image of a row
+  there is a `RowNotThere`, as in a complete state. That costs an entry per key a row left until the transaction ends, only while the state is not
+  complete (71 bytes per key, *measured*: a delete of a million rows the stream never showed holds 68 MB until its transaction ends). Not in the
+  first transaction of a database in the stream when nothing of the database came before it: its beginning may be gone (the stream's head cut
+  inside it), and a row may have come onto such a key in the part that is gone. (The first two were found with the merge of 138aaa9 into the
+  corrections above, the second for a move too: a before image of no row that can be there passed, or showed only at the next load as another
+  kind, and a lost insert on a key that can hold no row passed without a word. A review of heapkey found the same where the row unseen left before
+  a row came, and that a before image on a key the transaction had emptied passed, or with the first load running was settled by the next load's
+  row; `StreamVerifierTests`.) Still not told: a key the stream emptied in an earlier transaction is
   taken for one nothing is known about, so a change lost on it before a row is inserted or moved there can pass (an insert there was a
   `BeforeImage` before 138aaa9; `A_change_lost_on_a_key_emptied_in_an_earlier_transaction_is_not_told_before_a_first_load_ends`). Telling it
-  would take remembering every emptied key until a load ends, without bound on a table that gets no load. It may report too much: when the first
-  message the stream still holds is in the middle of a replay, for DDL that changes a value's text but not its JSON kind, for a column dropped and
-  added again. A renamed table is another table.
+  would take remembering every emptied key until a load ends, without bound on a table that gets no load. It may report too much: for the `MERGE`
+  above, when the first message the stream still holds is in the middle of a replay, for DDL that changes a value's text but not its JSON kind,
+  for a column dropped and added again. A renamed table is another table.
 * **Measured** (open until now: the verifier and its tests took an update that moves a row to another key, a `u` with two keys, for something the
   stream carries, while [nats.md](nats.md#operations) said a key change arrives as a delete and an insert, measured for a clustered key only): a
   change of a primary key that is not the clustered index is a `u` with two keys. SQL Server logs it as one `LOP_MODIFY_ROW` of the whole row in

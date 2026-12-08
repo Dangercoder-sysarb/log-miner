@@ -104,6 +104,7 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
         if (e.Op == (byte)'l')
         {
             if (e.Phase == Phase.End && db.Pending.Count > 0) Settle(db);
+            db.Head = DbState.HeadPassed;
             Marker(table, doc, in e, sequence, time);
             return;
         }
@@ -111,12 +112,16 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
         {
             // rows of a load come between transactions. They have no commit: they are neither compared with the high-water mark nor move it
             if (db.Pending.Count > 0) Settle(db);
+            db.Head = DbState.HeadPassed;
             LoadRow(table, doc, in e, sequence);
             return;
         }
         if (!e.CommitLsn.Present || !Envelope.TryLsn(e.CommitLsn.Of(doc), out var hi, out var slot) || e.Seq < 0) throw new JsonException("a change without commit_lsn and seq");
         if (db.HasPosition && (hi, slot, e.Seq).CompareTo((db.Hi, db.Slot, db.Seq)) <= 0) { table.Replays++; return; }
         if (db.Pending.Count > 0 && (hi != db.PendingHi || slot != db.PendingSlot)) Settle(db);
+        // the first transaction of a database the stream holds may have lost its beginning, when nothing of the database came before it
+        if (db.Head == DbState.HeadNotYet) db.Head = DbState.HeadInside;
+        else if (db.Head == DbState.HeadInside && (hi != db.PendingHi || slot != db.PendingSlot)) db.Head = DbState.HeadPassed;
         (db.PendingHi, db.PendingSlot) = (hi, slot);
         Change(table, doc, in e, sequence);
         (db.HasPosition, db.Hi, db.Slot, db.Seq) = (true, hi, slot, e.Seq);
@@ -154,6 +159,7 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
         db.Pending.Clear();
         db.Incarnation = incarnation.ToArray();
         db.HasPosition = false;
+        db.Head = DbState.HeadPassed; // the stream went on: the new incarnation's first transaction is whole
     }
 
     // ---- changes -------------------------------------------------------------------------------------------------------------------
@@ -193,7 +199,7 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
             if (displaced is { Known: true } && Differing(t, displaced.Shape, displaced.Cells, before, count: false) == 0)
             {
                 // a row another one took the key of earlier in this transaction (1 -> 2 while 2 -> 3): it is this one that leaves now
-                Spend(t, kb, sequence);
+                Spend(t, kb);
                 wasDisplaced = true;
             }
             else if ((address = t.Rows.Find(kb, hb)) >= 0 && !(Differing(t, t.Rows.Shape(address), t.Rows.Cells(address), before, count: false) > 0 && MayHaveLeft(t, displaced, before)))
@@ -211,7 +217,7 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
                 if (mayStay)
                 {
                     t.Rows.SetStamp(address, (t.Rows.Stamp(address) & ~TableState.Read) | TableState.Maybe);
-                    Spend(t, kb, sequence);
+                    Spend(t, kb);
                 }
                 else if (leaves)
                 {
@@ -220,7 +226,7 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
                     // not complete: an entry per such key until then), the row inserted left as itself, or the row that came left as itself, so the
                     // one that may not be there was not (it would have had to leave when this one came). A row the stream had that the one that came
                     // displaced still has to leave
-                    if (displaced is null ? !t.Complete : displaced.MayBeThere) Spend(t, kb, sequence);
+                    if (displaced is null ? !t.Complete : displaced.MayBeThere) Spend(t, kb);
                 }
             }
             else if (displaced is { Known: true } or { MayBeThere: true })
@@ -232,13 +238,22 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
                     Differing(t, displaced.Shape, displaced.Cells, before, count: true);
                     Report(t, DifferenceKind.BeforeImage, kb, displaced.Shape, displaced.Cells, before, doc, in e, sequence, "the before image is not the row the stream had: a change to this row is missing");
                 }
-                Spend(t, kb, sequence);
+                Spend(t, kb);
                 wasDisplaced = true;
             }
-            else if (t.Complete)
+            else if (t.Complete || (displaced is { Was: Waiting.Spent } && t.Db.Head != DbState.HeadInside))
             {
+                // no row the stream has, in a complete state; or the transaction emptied the key (every row that could be there left it, and none
+                // came since), so no row unseen can be there either: the arrival of this one is missing
                 _differing.Clear();
                 Report(t, DifferenceKind.RowNotThere, kb, 0, default, null, doc, in e, sequence, op == (byte)'d' ? "a delete of a row the stream does not have: its insert is missing" : "an update of a row the stream does not have: its insert is missing");
+            }
+            else if ((op == (byte)'d' || moved) && displaced is null)
+            {
+                // a row the stream never showed left the key: nothing unseen may be there until the transaction ends, so a row that comes onto it is
+                // the only one (a review of heapkey: an insert there was taken for one beside a row unseen, and a lost change of it passed, or a row
+                // moved there and gone again was kept as one that may not be there on a key that can hold none). An entry per such key until then
+                Spend(t, kb);
             }
         }
         else if (op == (byte)'d') t.Rows.Remove(kb, hb);
@@ -296,9 +311,9 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
     }
 
     /// <summary>The stream has said who was on the key in this transaction: nothing more may be there unseen until it ends.</summary>
-    private static void Spend(TableState t, ReadOnlySpan<byte> key, ulong sequence)
+    private static void Spend(TableState t, ReadOnlySpan<byte> key)
     {
-        (t.Displaced ??= new Dictionary<byte[], Displaced>(Bytes.Comparer)).GetAlternateLookup<ReadOnlySpan<byte>>()[key] = Displaced.Spent(sequence);
+        (t.Displaced ??= new Dictionary<byte[], Displaced>(Bytes.Comparer)).GetAlternateLookup<ReadOnlySpan<byte>>()[key] = Displaced.Spent;
         if (!t.Db.Pending.Contains(t)) t.Db.Pending.Add(t);
     }
 
@@ -744,8 +759,8 @@ internal enum Waiting : byte
     /// <summary>A row that may not be there (<see cref="TableState.Maybe"/>), with these values.</summary>
     Maybe,
     /// <summary>The stream has said who was on the key in this transaction: a row that may have been there left (or was kept as one that may not be
-    /// there) or was not there, the row that came left as itself, or the row the stream had left. No other may be there unseen until the
-    /// transaction ends.</summary>
+    /// there) or was not there, the row that came left as itself, the row the stream had left, or a row it never showed left. No other may be there
+    /// unseen until the transaction ends, and without a row in the state the key is empty.</summary>
     Spent,
 }
 
@@ -753,14 +768,16 @@ internal enum Waiting : byte
 internal sealed record Displaced(Waiting Was, int Shape, byte[] Cells, string Position, ulong Sequence)
 {
     public static Displaced Unseen(ulong sequence, bool inserted) => new(Waiting.Unseen, -1, [], "", sequence) { Inserted = inserted };
-    public static Displaced Spent(ulong sequence) => new(Waiting.Spent, -1, [], "", sequence);
+    /// <summary>One for every spent key: it carries nothing of its own (an entry per key a row left, in a transaction of a table that is not complete,
+    /// is what a large delete holds until it ends).</summary>
+    public static readonly Displaced Spent = new(Waiting.Spent, -1, [], "", 0);
     public bool Known => Was == Waiting.Known;
     /// <summary>A row that may have been on the key, and may leave yet: if it does not, nothing was deleted.</summary>
     public bool MayBeThere => Was is Waiting.Unseen or Waiting.Maybe;
     /// <summary>Of an <see cref="Waiting.Unseen"/> one: the row that came was inserted, not moved there. A row alike that leaves is taken for it (an
     /// insert and a delete of a row in one transaction are common), not kept as one that may not be there, which let a lost insert on a key that
     /// can hold no row pass. The cost: a MERGE that deletes a row alike the one it inserts on its key, the insert logged first, is reported as a
-    /// missing insert at the next load.</summary>
+    /// missing insert at the next load, or at once when the transaction changes the row it inserted again.</summary>
     public bool Inserted { get; init; }
 }
 
@@ -785,6 +802,11 @@ internal sealed class DbState(string server, string name)
     public ulong Hi, PendingHi;
     public ushort Slot, PendingSlot;
     public long Seq;
+    /// <summary>Whether the transaction at (<see cref="PendingHi"/>, <see cref="PendingSlot"/>) is the first of the database in the stream with nothing
+    /// of the database before it: its beginning may be gone (the stream's head was cut inside it), so what the stream saw it empty may hold a row that
+    /// came in the part that is gone.</summary>
+    public byte Head;
+    public const byte HeadNotYet = 0, HeadInside = 1, HeadPassed = 2;
     private HashSet<ulong>? _ids;
     private Queue<ulong>? _order;
 

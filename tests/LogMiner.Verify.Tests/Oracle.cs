@@ -44,8 +44,12 @@ internal sealed class Oracle
         /// <see cref="Table.Maybe"/>).</summary>
         public readonly HashSet<(Table, string)> MovedOnto = [];
         /// <summary>Keys where the stream has said who was on them in this transaction: a row that may have been there left (or was kept as one that
-        /// may not be there), or a row left the key and none is there. Nothing more may be there unseen.</summary>
+        /// may not be there), or a row left the key and none is there (also a row the replica never had). Nothing more may be there unseen, and
+        /// without a row in the replica the key is empty.</summary>
         public readonly HashSet<(Table, string)> Spent = [];
+        /// <summary>0 before the database's first message, 1 in its first transaction when that came first (its beginning may not be in the stream,
+        /// so what it emptied is not known to be empty), 2 after.</summary>
+        public int Head;
     }
 
     private readonly Dictionary<SimDb, Db> _dbs = [];
@@ -95,6 +99,7 @@ internal sealed class Oracle
         if (!e.IsChange && !db.Ids.Add(e.Id)) return; // delivered again
         if (db.Incarnation != e.Incarnation)
         {
+            if (db.Incarnation is not null) db.Head = 2; // the stream went on: the new incarnation's first transaction is whole
             // another database under the name: nothing known holds
             foreach (var other in _tables.Where(x => x.Key.Db == e.Table.Db)) { other.Value.Rows.Clear(); other.Value.Loads.Clear(); other.Value.Maybe.Clear(); other.Value.Complete = false; }
             (db.Incarnation, db.Position, db.Transaction) = (e.Incarnation, null, null);
@@ -103,6 +108,7 @@ internal sealed class Oracle
             db.MovedOnto.Clear();
             db.Spent.Clear();
         }
+        if (e.Op is 'l' or 'r') db.Head = 2;
         if (e.Op == 'l')
         {
             if (e.Phase == "begin") t.Loads.Add(e.Snapshot!);
@@ -125,7 +131,11 @@ internal sealed class Oracle
         }
         var position = (e.CommitLsn!, e.Seq);
         if (db.Position is { } last && (string.CompareOrdinal(position.Item1, last.Commit) < 0 || (position.Item1 == last.Commit && position.Seq <= last.Seq))) return;
-        if (db.Transaction != e.CommitLsn) EndTransaction(db);
+        if (db.Transaction != e.CommitLsn)
+        {
+            EndTransaction(db);
+            db.Head = db.Head == 0 ? 1 : 2;
+        }
         (db.Transaction, db.Position) = (e.CommitLsn, position);
         if (e.Key is null) return;
         var names = e.Key.Select(k => k.Name).ToList();
@@ -183,7 +193,14 @@ internal sealed class Oracle
                 }
             }
             else if (t.Complete) See($"a change of a row that a complete replica lacks: {e}", chain: true);
-            else { db.OntoUnknown.Remove((t, kb)); db.MovedOnto.Remove((t, kb)); }
+            else if (db.Spent.Contains((t, kb)) && db.Head != 1) See($"a change of a row on a key this transaction emptied: {e}", chain: true);
+            else
+            {
+                db.OntoUnknown.Remove((t, kb));
+                db.MovedOnto.Remove((t, kb));
+                // a row the replica never had left the key: none is there now, and nothing unseen may be until the transaction ends
+                if (leaves) db.Spent.Add((t, kb));
+            }
         }
         if (e.After is not null)
         {
