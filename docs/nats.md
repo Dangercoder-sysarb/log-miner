@@ -312,8 +312,11 @@ stream, without locking the table except for a chunk read again three times in a
 - **`r` rows have no `commit_lsn` and no `seq`.** They have no place in the commit order. They neither move a consumer's position nor are
   compared with it. A consumer that did so dropped a change that came right behind a load.
 - Rows a transaction changed while their chunk was read are left out of it: their changes carry them. So a value that is not in the log (off-row,
-  `xml`) of such a row is what the copy had for it: wrong if a gap lost a change of it, until a load reads the row. A chunk is read again when such a
-  transaction brought a row onto a key and a row left that key in it ([Writing a consumer](#writing-a-consumer)).
+  `xml`) of such a row is what the copy had for it: wrong if a gap lost a change of it, until a load reads the row, and nothing says so. That
+  includes a row updated twice in one transaction (it keeps its value, below): before a review of fix4 its value became `{"unavailable": true}`
+  there, which said so; a model of the recipe (scratch, not in the repo) counted up to 21 more such stale values per 2,000 histories of a gap's
+  load than before (31 to 120 in all, by kind of table and statements a transaction), none on a whole copy or in a first load. A chunk is read again when such a transaction brought a row onto a key and a row left that
+  key in it ([Writing a consumer](#writing-a-consumer)).
 - A table needs a primary key or a unique clustered index to be loaded.
 
 ## Heartbeats
@@ -394,16 +397,18 @@ for each message, in stream order (one database's messages in order):
           pos = (source.commit_lsn, source.seq)          # strings compare in log order
           if pos <= position[stream]: acknowledge; continue    # a duplicate: applied before, changes nothing below
           if (source.incarnation, source.commit_lsn) != that of the table's previous change:   # per table, for one transaction
-              aside = {}, written = {}, came = {}, mine = {}
+              aside = {}, written = {}, came = {}, left = {}, mine = {}
           load = the table's open load, if it has one
           u, d: take away the row before; b = its key (a d: key; a u: the key columns' values in before)
                 if (a d, or a u whose b is not key) and aside[b] holds a row that is before:
                     taken = remove the first such row from aside[b]
-                    if came[b] = 1 and b in mine and rows has b and written[b] is before:
-                        remove b from load's touched keys and from mine      # which of the two left, the load says
+                    left[b] += 1
+                    if came[b] = left[b] and b in mine and rows has b and written[b] is before:
+                        remove b from load's touched keys and from mine      # as many left as came: which stays, the load says
                 elif written has b and written[b] is not before:  taken = none     # the copy never had it (below)
                 else: taken = remove rows[b]
                       if written has b:                                # the row this transaction wrote there leaves
+                          if a d, or a u whose b is not key: left[b] += 1
                           aside[b] = []                                # what is still set aside there is stale (below)
                           if came[b] >= 1 and there is a load: taken = none   # its values only: a row alike the copy lacks may have left
           c, u: if a c, or a u whose b is not key:          # a row came onto key
@@ -435,7 +440,7 @@ as your store would keep it. A store that keeps a value otherwise than it came (
 next change: compared with that, the recipe keeps a row the table no longer has (an insert whose key changes, on a clustered key), and loses one of
 two alike rows that exchange their keys on a heap (found by a review; `DocsConsumerTests`).
 
-`aside`, `written`, `came` and `mine` are part of what was applied: store them with the position. A consumer that comes back between two changes of
+`aside`, `written`, `came`, `left` and `mine` are part of what was applied: store them with the position. A consumer that comes back between two changes of
 a transaction without them takes the second for the delete of the row the first one wrote. So is every table's open load, its id, its loaded keys
 and its touched keys: a consumer that comes back during a load without it takes the load's end for that of one that began before it started
 reading, and ignores it, so the rows a gap deleted stay in the copy, and nothing says so (one that kept the load open but lost its sets deletes
@@ -449,7 +454,7 @@ and nothing marks a table's last), so it stores them.
 `logminer-verify` (`src/LogMiner.Verify/StreamVerifier.cs`) follows a table's rows through key changes the same way, and keeps the row of a case
 below that cannot be told as one that may not be there, until a load says ([design.md](design.md#comparing-tables-with-the-stream)).
 
-**Why `aside`, `written`, `came` and `mine`.** A `u` is the change of one row: the row that was `before` is now `after`. With a clustered primary
+**Why `aside`, `written`, `came`, `left` and `mine`.** A `u` is the change of one row: the row that was `before` is now `after`. With a clustered primary
 key a `u` keeps its key, and on a copy that holds the table's rows nothing is set aside: there the recipe does what "upsert `after`; delete a `d`'s
 key" does. With a nonclustered primary key (a heap, or a table clustered on other columns) a `u` can move its row to another key
 ([operations](#operations)), and of rows that exchange their keys in one statement the first arrives on a key whose row has not moved yet: that row
@@ -488,21 +493,25 @@ above (*measured*: two alike rows exchanging keys, an alike shift, both alike `M
 transaction wrote on a key a row came onto in it, that a change takes away again, gives no value that is not in the log (it may stand for a row
 alike that the copy lacks: found by a model of the recipe). Where no row came onto the key the row under it is the same row all along: a row updated
 twice in one transaction keeps its value (before, the rule took nothing there and the row's value became not known, on a clustered key too: found by
-a review). A copy that holds a row the table no longer has (a gap, while its load runs), when a transaction inserts a row alike on its key
+a review); after a gap that value may be the stale one, as for any row a transaction changed while its chunk was read (*Historical loads in the
+stream*). A copy that holds a row the table no longer has (a gap, while its load runs), when a transaction inserts a row alike on its key
 and deletes it again (or a clustered key changes there and back): the delete takes the stale row set aside, and the row inserted would stay as one
-the load saw changed. `came` and `mine` leave such a key to the load: the one row that came onto it in the transaction is `before` as well, and this
+the load saw changed. `came`, `left` and `mine` leave such a key to the load: the row that came onto it in the transaction is `before` as well, as
+many rows left it as came onto it (so what is there afterwards is what was there before the transaction: the copy's row, or none), and this
 transaction made the key touched, so the load keeps it only if it reads it (found by a review; read from the recipe and its tests,
-`DocsConsumerTests`, not measured on a server). Two rows that came onto the key, or a key an earlier transaction of the load touched, stay touched.
+`DocsConsumerTests`, not measured on a server). `left` counts a row that leaves where it may be one that came: one taken from `aside`, or the row
+this transaction wrote; not one the copy never had. A key that more rows came onto than left, or a key an earlier transaction of the load
+touched, stays touched.
 When the row this transaction wrote on a key leaves it again, a row that another one arrived on there had to leave in that statement (the key is
 unique at a statement's end), so what is still set aside under it is a stale row of the copy: it goes, and a later arrival that leaves again does
 not take it (before, it did, the row that arrived stayed and the load's end kept a row the table does not have: found by a review). For the same
 reason a `u` that keeps its key is of the row under it, never of one set aside (before, an insert alike a stale row, then its update, took the stale
-row's value that is not in the log). What stays: a key that rows alike came onto more than once in a transaction, on a stale row of the copy, can keep
-a row the table does not have after the gap's load ("c 2y, d 2y, c 2y, d 2y" on a stale 2y: on a heap whose row 2 is the table's, two `MERGE`s that
-each insert a row alike the one they delete publish the same and keep it; the stream does not say whether the key is the clustered index). A model
-of the recipe (not in the repo) left such a row after a gap's load in 17 of 64,000 histories with up to four statements a transaction (32 before
-these two changes), none with up to two, none on a whole copy or in a first load; `DocsConsumerTests` pins the shortest. A second load of the table
-removes it.
+row's value that is not in the log). Until a review of fix4 the key was left to the load only where one row came onto it: a key that rows alike
+came onto more than once in a transaction, on a stale row of the copy, kept a row the table does not have after the gap's load, on a clustered key
+too, and nothing said so ("c 2y, d 2y, c 2y, d 2y" on a stale 2y; `DocsConsumerTests`). A model of the recipe (not in the repo) left such a row
+after a gap's load in 66 of 104,000 such histories with up to four statements a transaction before `left`, in none with it, and in none of 624,000
+histories (whole copies, first loads and gaps' loads, up to two and up to four statements) did `left` bring a row or a value wrong that was right
+before.
 
 A heartbeat's claim holds for the history it was read in. When the whole server is put back to an earlier state and nothing captured was published
 after the backup (only other tables were written, and heartbeats went out), the database keeps its incarnation (nothing it published is reused by the

@@ -157,16 +157,21 @@ public sealed class DocsConsumerTests
     public void A_stale_row_set_aside_leaves_with_the_row_the_transaction_wrote_on_its_key(string story, string copy) => Assert.Equal(copy, Play(story));
 
     /// <summary>
-    /// Not told (nats.md, "Before the copy is whole"): the same where the rows are alike. The stale row matches the first delete, so the key is left to
-    /// the load; the second row inserted is set aside by the third, matches the second delete, and the key stays touched: the load's end keeps a row 2
-    /// the table does not have. On a copy whose row 2 is the table's, on a heap, two MERGEs that each insert a row alike the one they delete publish the
-    /// same and keep row 2, and nothing in the stream says whether the key is the clustered index. Pinned so that a fix shows here. A model of the
-    /// recipe (scratch) left a row the table does not have after a gap's load in 17 of 64,000 histories with up to four statements a transaction, 16 of
-    /// them with rows alike (32 before this change, 29 alike); none with up to two statements, none on a whole copy or in a first load.
+    /// The same where the rows are alike: the stale row matches the first delete, so the key is left to the load; the second row inserted was set aside by
+    /// the third and matches the second delete, and the key stayed touched, so the load's end kept a row 2 the table does not have, on a clustered key
+    /// too, and nothing said so (a review of fix4; this test was A_stale_row_alike_rows_inserted_and_deleted_twice_on_its_key_leave_behind_is_not_told).
+    /// Now the key is left to the load whenever as many rows left it as came onto it in the transaction (left = came): what is there afterwards is what
+    /// was there before it, the copy's row or none, and the load tells which. On a copy whose row 2 is the table's (on a heap, two MERGEs that each insert
+    /// a row alike the one they delete) the load reads it, as it reads every row there after such a transaction. A model of the recipe (scratch) left a
+    /// row the table does not have after a gap's load in 17 of 64,000 histories with up to four statements a transaction before, in none now, and none
+    /// in any other history (whole copies, first loads, up to two statements) before or after.
     /// </summary>
-    [Fact]
-    public void A_stale_row_alike_rows_inserted_and_deleted_twice_on_its_key_leave_behind_is_not_told() =>
-        Assert.Equal("2y:~ 9z:D9", Play("[ r2y:OLD r9z:D9 ] / [ c2y d2y c2y d2y r9z:D9 ]"));
+    [Theory]
+    [InlineData("[ r2y:OLD r9z:D9 ] / [ c2y d2y c2y d2y r9z:D9 ]", "9z:D9")]          // was 2y:~ 9z:D9
+    [InlineData("[ r2y:OLD r9z:D9 ] / [ c2y c2y d2y d2y r9z:D9 ]", "9z:D9")]
+    [InlineData("[ r2y:D2 r9z:D9 ] / [ c2y d2y c2y d2y r2y:D2 r9z:D9 ]", "2y:D2 9z:D9")] // the table's row: the load reads it after the transaction
+    [InlineData("[ r9z:D9 ] / [ c2y c2y d2y r9z:D9 ]", "2y:~ 9z:D9")]                    // two came, one left: a row that came is there
+    public void A_stale_row_alike_rows_inserted_and_deleted_on_its_key_more_than_once_is_left_to_the_load(string story, string copy) => Assert.Equal(copy, Play(story));
 
     /// <summary>
     /// A row of a load is upserted as it is: a value the load could not carry ({"unavailable": true}, past the stream's message size) is not known

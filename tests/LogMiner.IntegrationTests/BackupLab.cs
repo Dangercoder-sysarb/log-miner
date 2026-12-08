@@ -499,6 +499,8 @@ internal sealed class DocsConsumer(Func<string, string>? store = null)
         public readonly Dictionary<string, Dictionary<string, string>> Written = [];
         /// <summary>Per key how many rows came onto it (c, or a u from another key).</summary>
         public readonly Dictionary<string, int> Came = [];
+        /// <summary>Per key how many rows left it that may be ones that came (taken from what was set aside, or the row this transaction wrote).</summary>
+        public readonly Dictionary<string, int> Left = [];
         /// <summary>The keys this transaction added to the open load's touched keys.</summary>
         public readonly HashSet<string> Mine = [];
     }
@@ -555,10 +557,12 @@ internal sealed class DocsConsumer(Func<string, string>? store = null)
                     {
                         taken = aside[i];
                         aside.RemoveAt(i);
-                        // the one row that came onto the key in this transaction is before as well: which of the two left (a row of a heap that a MERGE
-                        // inserted onto the key of one alike that it deletes, or one inserted and deleted again on a key whose row the copy should not
-                        // have) the load tells, if this transaction made the key touched
-                        if (open && t.Came.GetValueOrDefault(from) == 1 && t.Mine.Contains(from) && rows.ContainsKey(from) && Same(t.Written[from], before))
+                        t.Left[from] = t.Left.GetValueOrDefault(from) + 1;
+                        // the row this transaction wrote is before as well: which of them left (a row of a heap that a MERGE inserted onto the key of one alike
+                        // that it deletes, or one inserted and deleted again on a key whose row the copy should not have) the load tells, if this transaction
+                        // made the key touched and as many rows left it as came: what is there now is what was there before it, the copy's row or none
+                        // (before, only where one row came: alike rows inserted and deleted twice on a stale row kept it through the load, a review)
+                        if (open && t.Came.GetValueOrDefault(from) == t.Left[from] && t.Mine.Contains(from) && rows.ContainsKey(from) && Same(t.Written[from], before))
                         {
                             load.Touched.Remove(from);
                             t.Mine.Remove(from);
@@ -568,6 +572,7 @@ internal sealed class DocsConsumer(Func<string, string>? store = null)
                     else
                     {
                         rows.Remove(from, out taken);
+                        if (t.Written.ContainsKey(from) && !keeps) t.Left[from] = t.Left.GetValueOrDefault(from) + 1;
                         if (t.Written.ContainsKey(from))
                         {
                             // the row this transaction wrote leaves: a row another one arrived on here before it left in that statement, so one still set

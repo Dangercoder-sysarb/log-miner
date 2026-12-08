@@ -484,7 +484,7 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
     {
         private readonly Dictionary<int, List<Dictionary<string, string>>> _aside = [];
         private readonly Dictionary<int, Dictionary<string, string>> _written = [];
-        private readonly Dictionary<int, int> _came = [];
+        private readonly Dictionary<int, int> _came = [], _left = [];
         private readonly HashSet<int> _mine = [];
         private string? _transaction;
         private (string Id, HashSet<int> Loaded, HashSet<int> Touched)? _load;
@@ -534,6 +534,7 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
                 _aside.Clear();
                 _written.Clear();
                 _came.Clear();
+                _left.Clear();
                 _mine.Clear();
             }
             Dictionary<string, string>? taken = null;
@@ -558,8 +559,9 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
                         {
                             taken = aside[i];
                             aside.RemoveAt(i);
-                            // the one row that came onto the key is before as well: which of the two left the load tells
-                            if (rule == Rule.Documented && _load is { } open && _came.GetValueOrDefault(key) == 1 && _mine.Contains(key) && Rows.ContainsKey(key) && Same(_written[key], before))
+                            _left[key] = _left.GetValueOrDefault(key) + 1;
+                            // the row this transaction wrote is before as well: which left the load tells, once as many rows left the key as came onto it
+                            if (rule == Rule.Documented && _load is { } open && _came.GetValueOrDefault(key) == _left[key] && _mine.Contains(key) && Rows.ContainsKey(key) && Same(_written[key], before))
                             {
                                 open.Touched.Remove(key);
                                 _mine.Remove(key);
@@ -569,6 +571,7 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
                         else
                         {
                             Rows.Remove(key, out taken);
+                            if (rule == Rule.Documented && _written.ContainsKey(key) && !keeps) _left[key] = _left.GetValueOrDefault(key) + 1;
                             if (rule == Rule.Documented && _written.ContainsKey(key))
                             {
                                 _aside.Remove(key); // the row this transaction wrote left: what is still set aside there is stale
