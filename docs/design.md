@@ -702,7 +702,12 @@ restore), which the load the gap requests deletes (the engine alone, without loa
   that stays quiet this lasts until its next captured change, not for a moment (read from the code; found with the model's
   random rules in a run of 800 cases: a change acknowledged by a `Spooled` run and saved, the switch, the destination restored from a backup without it
   before anything new was acknowledged: never delivered, no gap, on the code before as well; the model now loses behind a spool only once a position
-  saved on delivery is stored).
+  saved on delivery is stored). Also when the destination is restored while a `Spooled` run still forwards to it, with a receipt an earlier
+  `Delivered` run saved: the next start finds that receipt lost, but what the `Spooled` run forwarded after the restore is stored behind the
+  destination's new end, and its newest change then says that it holds everything up to the position (*tested* with a variant of the pipeline model's
+  fixed case, not kept: the restored destination up again while the `Spooled` run still ran, then a start with `Delivered`; 15 of 15 runs, with the log
+  backed up 2 changes never delivered and no gap, without it the changes sent again stored after newer ones). The fixed case keeps the destination down
+  until that run has ended: what it left is then still in the spool, which the hold at start is for.
 * A snapshot put back with the memory of the machine (a VM snapshot with memory): SQL Server does not start again, so a run that outlives it is not
   ended by that; its next read is refused while the log ends before its position (`50004`, the run ends and the next one compares), which the miner
   normally tries within milliseconds, but a run that reads again only after the applications wrote past its position reads on. Not modelled.
@@ -1414,7 +1419,14 @@ run 5 had found and was shrinking (a case of it takes minutes): the wrong order 
   older backup. It has the shape of the switch from `Delivered` to `Spooled` under *Not covered* (*Backups and restores*); not shown to be it. Met by the
   coverage test in the first series' run 4 (`00000001:00000001:0017/0 after (00000001:00000002:0010, 0)`, no blob kept) and in the second series'
   run 5 into run 6; the blob of that one is kept in the skipped fact `A_change_stored_after_a_newer_one_behind_a_spool_whose_AckOn_is_switched` (it
-  replays only while the model's rules and invariants stay as they are).
+  replays only while the model's rules and invariants stay as they are). On d4e500f it no longer fails. A fixed case that failed about 1 run in 30 there
+  in the same way (`A_destination_restored_while_the_spool_holds_what_a_Spooled_run_left_gets_everything_again_in_order`: `out of order:
+  00000001:00000001:0007/0 after (00000001:00000001:0013, 0)`) was the model's own: its destination stored, once it was up again, what a spool that
+  had already ended had handed over again after the restore, so it was behind the restored end before what the next process sent again (*tested*:
+  forced, 15 of 15 runs failed; fixed in `FaultySink`, a client's buffer while the destination is down goes with the client). Replays of this blob on
+  d4e500f store what a crashed process had handed over after the next one began to take over, too (three rows of `00000001:00000002:000A`, the newer
+  change of the open case's pair): the same kind of thing, with the destination up and the process crashed rather than ended; that the open case is
+  this is not shown.
 * A run that ends with more log than its stream reads in 10 s (Settle's limit: four rows a pump behind a spool that acknowledges on delivery, the
   capture still reading and idle between pumps) is taken for 24 changes never delivered; and a final load that has 11 loads queued before it is
   taken for one that did not finish in 30 s. The first is the model's limit of time, not a loss (the pumps were still reading when it ran out); the
