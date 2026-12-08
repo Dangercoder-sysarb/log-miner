@@ -310,9 +310,19 @@ public sealed class FailingLogBackupTests(ITestOutputHelper output)
     }
 }
 
-/// <summary>The guard of these scenario tests: without a lab connection string they refuse, before they touch anything.</summary>
+/// <summary>The guard of these scenario tests: without a lab connection string they refuse, before they touch anything. It clears LOGMINER_IT_CS
+/// for a moment, so it runs alone (<see cref="RunsAlone"/>): a test running beside it would meanwhile find no instance.</summary>
+[Collection(RunsAlone.Name)]
 public sealed class ThrowawayLabTests
 {
+    [Fact]
+    public void No_test_finds_an_instance_by_default()
+    {
+        Assert.Contains("refusing to run", Assert.Throws<InvalidOperationException>(() => TestServer.ConnectionString(null, "master")).Message, StringComparison.Ordinal);
+        Assert.Contains("refusing to run", Assert.Throws<InvalidOperationException>(() => TestServer.ConnectionString(" ", "master")).Message, StringComparison.Ordinal);
+        Assert.Contains("Data Source=127.0.0.1,14334", TestServer.ConnectionString("Data Source=127.0.0.1,14334;User ID=sa;Password=x", "lm_it_x"), StringComparison.Ordinal);
+    }
+
     [Fact]
     public void The_scenarios_refuse_to_run_without_a_lab_connection_string()
     {
@@ -324,7 +334,15 @@ public sealed class ThrowawayLabTests
             Assert.Contains("refusing to run", refused?.Message ?? "", StringComparison.Ordinal);
             Assert.Contains("refusing to run", Record.Exception(() => ThrowawayLab.RequireNats())?.Message ?? "", StringComparison.Ordinal);
             Assert.Contains("refusing to run", Record.Exception(() => LabContainer.Require())?.Message ?? "", StringComparison.Ordinal);
+            Assert.Contains("refusing to run", Record.Exception(() => TestServer.ConnectionString())?.Message ?? "", StringComparison.Ordinal);
         }
         finally { Environment.SetEnvironmentVariable("LOGMINER_IT_CS", lab); }
     }
+}
+
+/// <summary>Tests that change the process's environment run alone, not beside any other test.</summary>
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class RunsAlone
+{
+    public const string Name = "changes the environment";
 }

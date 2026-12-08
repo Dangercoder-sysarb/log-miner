@@ -2,16 +2,22 @@ using Microsoft.Data.SqlClient;
 
 namespace LogMiner.IntegrationTests;
 
-/// <summary>Connection to the local test instance. Tests are skipped when LOGMINER_IT_CS is unset and the default instance is unreachable.</summary>
+/// <summary>Connection to the test instance named by LOGMINER_IT_CS. Without it every test that needs SQL Server fails before it connects: there is
+/// no default, because the instance a default would find (the local one) may hold databases somebody needs.</summary>
 public static class TestServer
 {
     /// <summary>Test cases of a property: LOGMINER_SOAK=10 runs ten times as many.</summary>
     public static int Cases(int normal) =>
         int.TryParse(Environment.GetEnvironmentVariable("LOGMINER_SOAK"), out var factor) && factor > 1 ? normal * factor : normal;
 
-    public static string ConnectionString(string db = "master") =>
-        Environment.GetEnvironmentVariable("LOGMINER_IT_CS") is { Length: > 0 } other ? new SqlConnectionStringBuilder(other) { InitialCatalog = db }.ConnectionString
-        : $"Data Source=localhost;Initial Catalog={db};Integrated Security=true;TrustServerCertificate=true;Application Name=logminer-tests;Pooling=true";
+    public static string ConnectionString(string db = "master") => ConnectionString(Environment.GetEnvironmentVariable("LOGMINER_IT_CS"), db);
+
+    internal const string NoInstance = "refusing to run: LOGMINER_IT_CS is not set. The integration tests create, back up and drop databases and release " +
+                                       "their log: set LOGMINER_IT_CS to a throwaway test instance (a lab container), never to a server with databases anybody needs.";
+
+    internal static string ConnectionString(string? configured, string db) =>
+        !string.IsNullOrWhiteSpace(configured) ? new SqlConnectionStringBuilder(configured) { InitialCatalog = db }.ConnectionString
+        : throw new InvalidOperationException(NoInstance);
 
     public static async Task ExecAsync(string sql, string db = "master")
     {
