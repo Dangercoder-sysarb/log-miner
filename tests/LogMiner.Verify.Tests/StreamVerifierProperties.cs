@@ -58,6 +58,15 @@ public class StreamVerifierProperties
     [HegelTest(TestCases = 3000)]
     public void A_correct_stream_never_differs(TestCase tc) => NoFalseAlarm(tc);
 
+    /// <summary>The table and key a change brings a row onto (an insert, or an update that moves its row), or null.</summary>
+    private static string? Arrival(Ev e)
+    {
+        if (!e.IsChange || e.Key is null || e.After is null) return null;
+        var key = string.Join("|", e.Key.Select(k => Oracle.Canonical(k.Json)));
+        if (e.Op == 'u' && e.Before is { } before && string.Join("|", e.Key.Select(k => Oracle.Canonical(before.First(c => c.Name == k.Name).Json))) == key) return null;
+        return $"{e.Table.Schema}.{e.Table.Name}:{key}";
+    }
+
     private static void NoFalseAlarm(TestCase tc)
     {
         var tape = DrawTape(tc, 2000, "tape");
@@ -75,9 +84,11 @@ public class StreamVerifierProperties
             if (tc.Draw(Generators.Booleans(), "the head is cut inside a transaction"))
             {
                 // before one of its changes after the first: a marker a restart put between them taken for the stream's first message would make the
-                // transaction count as whole (a limit written down in design.md)
+                // transaction count as whole; and not where the part cut and the rest bring rows onto one key, which the verifier may report (both are
+                // limits written down in design.md)
                 var (start, count) = sim.TransactionOfSeveral();
-                var inside = Enumerable.Range(start + 1, Math.Max(0, count - 1)).Where(i => sim.Out[i].IsChange && sim.Out[i].CommitLsn == sim.Out[start].CommitLsn).ToList();
+                var inside = Enumerable.Range(start + 1, Math.Max(0, count - 1)).Where(i => sim.Out[i].IsChange && sim.Out[i].CommitLsn == sim.Out[start].CommitLsn
+                    && !sim.Out.Skip(start).Take(i - start).Select(Arrival).OfType<string>().Intersect(sim.Out.Skip(i).Take(start + count - i).Select(Arrival).OfType<string>()).Any()).ToList();
                 if (inside.Count > 0) { from = inside[tape.Next(inside.Count)]; Cover("stream-head-inside-a-transaction"); }
             }
         }

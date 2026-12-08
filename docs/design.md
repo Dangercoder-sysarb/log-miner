@@ -1071,10 +1071,14 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
   beginning may be gone (the stream's head cut inside it), and a row may have come onto such a key in the part that is gone. A load's marker (or
   row) inside that transaction does not end that: a capture that starts again publishes the begin of a running load, then the transaction again
   (before, the marker ended it, and a correct stream gave a `RowNotThere`: a review;
-  `A_load_marker_inside_the_first_transaction_does_not_end_what_its_beginning_may_lack`, the property's oracle the same). Nor, in that
-  transaction, does a row coming onto a key the stream saw emptied rule out a row unseen there that came in the part that is gone (found by the
-  property's generator once it cut heads inside transactions, with a heap's `MERGE`: a false `BeforeImage`;
-  `A_row_coming_onto_a_key_emptied_in_a_transaction_whose_beginning_the_stream_may_not_hold_does_not_rule_out_one_unseen`). What remains: a
+  `A_load_marker_inside_the_first_transaction_does_not_end_what_its_beginning_may_lack`, the property's oracle the same). It may report too much in that
+  transaction: a row coming onto a key the stream saw emptied there, then a row unlike it leaving, is a `BeforeImage`, though the part that is
+  gone may have brought that row (found by the property's generator once it cut heads inside transactions: "d2q c2a d2b" where the cut part
+  inserted 2b and a heap's `MERGE` inserts 2a and deletes 2b; pinned,
+  `A_row_coming_onto_a_key_emptied_in_a_database_s_first_transaction_and_another_leaving_is_reported_though_the_head_may_be_gone`). Withholding
+  it was tried and undone: on a clustered key the same messages are a lost update that 826b5bd reported (the stop rule), and the property's
+  oracle saw the lost insert of such a stream pass. The generator does not cut a head where its cut part and the rest bring rows onto the same
+  key. What remains besides: a
   load's marker that is the database's first message in the stream makes the transaction after it count as whole, though it may sit inside it
   (a capture that starts again publishes the begin of a running load before the transaction it had published in part, and the destination's
   duplicate window drops the part that comes again, while the first copy of that part went with the stream's head): a false difference, in a

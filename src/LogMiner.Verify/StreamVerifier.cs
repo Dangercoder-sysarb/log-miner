@@ -288,12 +288,7 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
                 // a row moves onto, or is inserted on, a key the stream said nothing about yet: there may be a row, whose own change follows in
                 // this transaction (a MERGE on a heap logs the insert of a row before the delete of the row that had its key: KeyChangeTests). Not
                 // where the stream has said who was on the key in this transaction (Waiting.Spent)
-                var entries = t.Displaced ??= new Dictionary<byte[], Displaced>(Bytes.Comparer);
-                var unseen = Displaced.Unseen(sequence, inserted: op == (byte)'c');
-                // In a database's first transaction in the stream a row may have come onto the key in the part that is gone, so the stream having said who
-                // was on it does not rule one out (found by the property's generator once it cut a stream's head inside a transaction: a false BeforeImage)
-                if (!entries.TryAdd(ka.ToArray(), unseen) && t.Db.Head == DbState.HeadInside && entries.GetAlternateLookup<ReadOnlySpan<byte>>()[ka] is { Was: Waiting.Spent })
-                    entries.GetAlternateLookup<ReadOnlySpan<byte>>()[ka] = unseen;
+                (t.Displaced ??= new Dictionary<byte[], Displaced>(Bytes.Comparer)).TryAdd(ka.ToArray(), Displaced.Unseen(sequence, inserted: op == (byte)'c'));
                 if (!t.Db.Pending.Contains(t)) t.Db.Pending.Add(t);
             }
         }

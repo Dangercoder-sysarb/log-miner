@@ -1003,17 +1003,18 @@ public class StreamVerifierTests
     }
 
     /// <summary>
-    /// The same for a row that comes onto such a key: a row may have come there in the part that is gone (a MERGE that inserted it first, a row moved
-    /// there), and another row coming now does not rule it out, so a before image of that one is not a change the stream lost. Found by the generator once
-    /// it cut a stream's head inside a transaction (this round): a false BeforeImage on a correct stream ("d2q c2a d2b": the cut part inserted 2b; the
-    /// MERGE inserts 2a and deletes 2b). In a transaction after it, as before.
+    /// Reported although it may be a correct stream (a false difference kept, design.md): in a database's first transaction in the stream a row may have
+    /// come onto a key in the part that is gone, and the stream saying the key was emptied, then another row coming there, then a row unlike it leaving
+    /// ("d2q c2a d2b": the cut part inserted 2b, a heap's MERGE inserts 2a and deletes 2b) is a BeforeImage. Found by the property's generator once it cut
+    /// a stream's head inside a transaction. Not withheld: on a clustered key the same messages are a lost update, which 826b5bd reported, and a
+    /// verifier that supposed the row unseen there passed the property's oracle's loss of the insert (the stop rule). Pinned so that a change shows here.
     /// </summary>
     [Theory]
-    [InlineData("d2q c2a d2b", false)]
-    [InlineData("d0q u2x>0x u0y>2y", false)]
+    [InlineData("d2q c2a d2b", true)]
+    [InlineData("d0q u2x>0x u0y>2y", true)]
     [InlineData("c9z / d2q c2a d2b", true)]
     [InlineData("c9z / d0q u2x>0x u0y>2y", true)]
-    public void A_row_coming_onto_a_key_emptied_in_a_transaction_whose_beginning_the_stream_may_not_hold_does_not_rule_out_one_unseen(string story, bool reported)
+    public void A_row_coming_onto_a_key_emptied_in_a_database_s_first_transaction_and_another_leaving_is_reported_though_the_head_may_be_gone(string story, bool reported)
     {
         var db = new SimDb { Server = "srv", Name = "db" };
         var t = new SimTable { Db = db, Schema = "dbo", Name = "t", Cols = [new SimCol("id", ColType.Int), new SimCol("v", ColType.Text)], KeyCols = ["id"], KeyKind = 0 };
