@@ -2682,7 +2682,10 @@ public class CapturePipelineProperties
 
         private TableSnapshot NewSnapshot(string id, int chunkSize)
         {
-            var load = new TableSnapshot(SimulatedLog.Layout, id, chunkSize) { RetryDelay = TimeSpan.FromMilliseconds(1), MaxConsecutiveFailures = 4 };
+            // a chunk read under the table's lock after one reading discarded (the default, three, is shown by
+            // A_load_ends_when_its_chunks_are_read_again_at_every_reading_that_does_not_lock_the_table): with three, 160 cases reached the lock 2 to 8
+            // times, once not at all
+            var load = new TableSnapshot(SimulatedLog.Layout, id, chunkSize) { RetryDelay = TimeSpan.FromMilliseconds(1), MaxConsecutiveFailures = 4, MaxReadsAgain = 1 };
             _loadsMade.Add(load);
             return load;
         }
