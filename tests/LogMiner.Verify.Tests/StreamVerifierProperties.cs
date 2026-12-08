@@ -188,8 +188,9 @@ public class StreamVerifierProperties
     /// <item>changes of a row the stream had said nothing about yet in a table without a complete load: "only once the key's state is known";</item>
     /// <item>in a table without a complete load, a row moves onto a key nothing was known about and a row alike leaves it in the same transaction
     /// (two rows that exchange their keys, or one that moves there and on): whether a row stays there is not known until a load reads the key,
-    /// a change names it or a load ends (one that ran meanwhile and did not read it says it is not there: the miner, and <see cref="Sim"/>, read a
-    /// chunk again after such a transaction), so a lost delete or insert of that one row in between shows only if a value differs;</item>
+    /// a change names it or a load ends (one that ran meanwhile and did not read it says it is not there: the miner, and <see cref="Sim"/> with the
+    /// miner's rule for a key that is not the clustered index, read a chunk again after such a transaction; these shapes are rare here, and the
+    /// stories of StreamVerifierTests carry them), so a lost delete or insert of that one row in between shows only if a value differs;</item>
     /// <item>a value altered into the value the table has, or in an image nothing is compared with (a row of a load for a key that is new);</item>
     /// <item>a value altered to another JSON kind: that is a retyped column by the rules, so the damage never does that;</item>
     /// <item>markers: a lost begin or end loses a comparison, not an event (an end without its begin compares nothing, and the report counts it);

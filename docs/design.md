@@ -1059,7 +1059,7 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
   it ends: the miner reads a chunk again where a transaction committed while it was read brought a row onto a key and a row left that key
   (section 4, since d706328), so the load reads such a key after the transaction, or read it before, when the row was there already and so not
   unseen; a row in doubt that this load did not read was not there, and goes. So the doubt never outlasts the load it arose in, and after a
-  table's first load none is left (a review of fix4, on the stop rule's "unless" side: before, it outlasted the first load until the next one
+  table's first load none is left but a row that load's end reported (below) (a review of fix4, on the stop rule's "unless" side: before, it outlasted the first load until the next one
   ended, a lost insert of a row alike on the key in that time, then that row's delete or the next load's row of it, passed, and the table could
   end verified, where 826b5bd reported a `RowNotThere` or a `LoadRowNotInStream`, also where no history publishes the stream at all, as
   `u2y>1y u3y>2y u1y>2y u2y>3y` on rows the stream never showed, where a statement must end between the two changes of one row;
@@ -1067,9 +1067,18 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
   onto a key nothing was known about that stays only because the row unlike it that left the key in its transaction was taken for one there
   unseen (the `MERGE` below): a load that ran meanwhile and did not read it says the table does not have it, or the arrival of the row that left
   is missing; its end reports a `RowNotInLoad` and keeps the row as one that may not be there, so the next load tells which without a second
-  difference. The property's generator (`Sim`) reads a chunk again as the miner does, and its oracle takes the same knowledge from a load's end,
-  so `Nothing_is_missed` asks for it. This rests on the miner: a stream from a miner before d706328, where a chunk that held neither row of such a
-  key was not read again (a heap's scan that met neither, section 4), can give a false `RowNotInLoad` for such a row. The doubt arises once for each row that comes onto the key: a further row that leaves it, a row that comes and leaves as
+  difference. The property's generator (`Sim`) reads a chunk again after such a transaction whatever the chunk read, the miner's rule for a key
+  that is not the clustered index (its tables move rows and `MERGE` as heaps do; the clustered rule, no second reading where the chunk lacks the
+  key, is not generated), and its oracle takes the same knowledge from a load's end; but the generator rarely makes these shapes (in 88,500
+  damaged histories of a differential, scratch: the supposition once, the doubt that outlasted a load never), so `Nothing_is_missed` hardly asks
+  for them: the stories of `StreamVerifierTests` do (mutants of either rule die only there). This rests on the miner, and the miners differ:
+  master (31aad1e) reads a chunk again only for a change whose key is not known, 40ff5e8 also where the chunk holds a key such a transaction
+  brought a row onto and took one from, d706328 for every such transaction on a key that is not the clustered index. On a stream from master,
+  every alike exchange or `MERGE` that inserts first, on a heap, that commits while the chunk of its key is read during a load gives a false
+  `RowNotInLoad` (the supposition) or a false `LoadRowNotInStream` at the next load (the doubt); from 40ff5e8 on, only where the scan met neither
+  row (section 4); from d706328 on, none. A stream keeps 7 days (`MaxAgeDays`), so for that long after the miner is upgraded from master a
+  verifier of this version can report such a false difference on the part an older miner wrote (before this change it said nothing there: no
+  false difference, and no loss told). The doubt arises once for each row that comes onto the key: a further row that leaves it, a row that comes and leaves as
   itself, and a before image of neither row show as they did before. (Before, the row was taken for gone and the next load's row reported as a
   missing insert: found by the property tests. A review then found that every row leaving the key raised the doubt again, and that a row coming
   onto such a key was taken for one onto a key nothing was known about, so a loss there passed without a word; the property's oracle did the same.)
