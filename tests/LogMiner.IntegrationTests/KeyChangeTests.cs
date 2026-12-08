@@ -17,9 +17,11 @@ namespace LogMiner.IntegrationTests;
 /// A change of the primary key, through the real engine (TDE, CDC): what is published when the primary key is the clustered index (dbo.c), and when
 /// it is not: a heap (dbo.h) and a table clustered on another column (dbo.g), both with a nonclustered primary key. Cases: one row, two rows that
 /// exchange their keys in one statement, two such rows alike in every other column, a key changed and changed back in one transaction, an inserted
-/// row whose key changes in its transaction, rows that shift onto each other's keys; an update of a unique column that is not the key (dbo.hu); a heap
-/// with an off-row value (dbo.hl). Then which way of applying the messages gives the table's rows, from a copy that is whole, from one a load after
-/// the changes completes, and from one whose first load runs while they commit; logminer-verify over each stream; and the consumer of docs/nats.md.
+/// row whose key changes in its transaction, rows that shift onto each other's keys (also alike), a MERGE that moves a row onto, or inserts one on, the
+/// key of a row it deletes (also alike); an update of a unique column that is not the key (dbo.hu); a heap with an off-row value (dbo.hl), also with the
+/// MERGE. Then which way of applying the messages gives the table's rows, from a copy that is whole, from one a load after the changes completes, and
+/// from one whose first load runs while they commit (that load reads the chunk again where a row came onto a key and a row left it in one
+/// transaction); logminer-verify over each stream; and the consumer of docs/nats.md.
 /// </summary>
 public sealed partial class KeyChangeTests(ITestOutputHelper output)
 {
@@ -43,8 +45,9 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
         public string Sql => Placeholder().Replace(Template, m => m.Value switch
         {
             "{t}" => "dbo." + Table,
-            "{cols}" => Table == "g" ? "(g, id, v)" : "(id, v)",
-            "{vals}" => Table == "g" ? "(0, s.id, s.v)" : "(s.id, s.v)",
+            "{join}" => Table == "hl" ? "LOOP JOIN" : "HASH JOIN", // with a varchar(max) column a hash join deletes first, a loop join inserts first (measured)
+            "{cols}" => Table switch { "g" => "(g, id, v)", "hl" => "(id, v, doc)", _ => "(id, v)" },
+            "{vals}" => Table switch { "g" => "(0, s.id, s.v)", "hl" => "(s.id, s.v, REPLICATE(CONVERT(varchar(max), s.v), 9000))", _ => "(s.id, s.v)" },
             _ when m.Value.StartsWith("{row:", StringComparison.Ordinal) => RowSql(Table, Base, int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture), m.Groups[2].Value),
             _ when m.Value.StartsWith("[[", StringComparison.Ordinal) => (Base * 10 + int.Parse(m.Groups[3].Value, CultureInfo.InvariantCulture)).ToString(CultureInfo.InvariantCulture),
             _ => (Base + int.Parse(m.Groups[4].Value, CultureInfo.InvariantCulture)).ToString(CultureInfo.InvariantCulture),
@@ -52,7 +55,7 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
         public string Insert => $"INSERT dbo.{Table} VALUES {string.Join(", ", Rows.Select(r => RowSql(Table, Base, r.Id, r.V)))};";
     }
 
-    [GeneratedRegex(@"\{t\}|\{cols\}|\{vals\}|\{row:(\d+):(\w+)\}|\[\[(\d+)\]\]|\[(\d+)\]")]
+    [GeneratedRegex(@"\{t\}|\{join\}|\{cols\}|\{vals\}|\{row:(\d+):(\w+)\}|\[\[(\d+)\]\]|\[(\d+)\]")]
     private static partial Regex Placeholder();
 
     private static string RowSql(string table, int b, int id, string v) => table switch
@@ -66,6 +69,11 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
     private static List<Case> Cases()
     {
         const string exchange = "UPDATE {t} SET id = CASE id WHEN [1] THEN [2] ELSE [1] END WHERE id IN ([1], [2]);";
+        // one statement that moves a row onto a key, or inserts one there, and deletes the row that had it (the order is the plan's)
+        const string mergeMoved = "MERGE {t} AS t USING (VALUES ([1], [2]), ([2], NULL)) AS s (id, newid) ON t.id = s.id WHEN MATCHED AND s.newid IS NOT NULL THEN UPDATE SET id = s.newid WHEN MATCHED THEN DELETE;";
+        const string mergeInserted = "MERGE {t} AS t USING (VALUES ([2], 'm')) AS s (id, v) ON t.v = s.v WHEN NOT MATCHED BY TARGET THEN INSERT {cols} VALUES {vals} WHEN NOT MATCHED BY SOURCE AND t.id = [2] THEN DELETE OPTION ({join});";
+        // the same inserting a row alike the one it deletes (matched on a column no row has)
+        const string mergeInsertedAlike = "MERGE {t} AS t USING (VALUES ([2], 'x', '-')) AS s (id, v, w) ON t.v = s.w WHEN NOT MATCHED BY TARGET THEN INSERT {cols} VALUES {vals} WHEN NOT MATCHED BY SOURCE AND t.id = [2] THEN DELETE OPTION (HASH JOIN);";
         var list = new List<Case>();
         var b = 0;
         foreach (var t in new[] { "h", "c", "g" })
@@ -76,16 +84,19 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
             list.Add(new(t, "there and back", b += 100, [(1, "x")], "BEGIN TRAN; UPDATE {t} SET id = [2] WHERE id = [1]; UPDATE {t} SET id = [1] WHERE id = [2]; COMMIT;"));
             list.Add(new(t, "insert, then its key", b += 100, [(1, "a")], "BEGIN TRAN; INSERT {t} VALUES {row:3:c}; UPDATE {t} SET id = [6] WHERE id = [3]; COMMIT;"));
             list.Add(new(t, "shift", b += 100, [(1, "a"), (2, "b"), (3, "c")], "UPDATE {t} SET id = id + 1 WHERE id BETWEEN [1] AND [3];"));
-            // one statement that moves a row onto a key, or inserts one there, and deletes the row that had it (the order is the plan's)
-            list.Add(new(t, "merge: moved onto a deleted row's key", b += 100, [(1, "a"), (2, "b")],
-                "MERGE {t} AS t USING (VALUES ([1], [2]), ([2], NULL)) AS s (id, newid) ON t.id = s.id WHEN MATCHED AND s.newid IS NOT NULL THEN UPDATE SET id = s.newid WHEN MATCHED THEN DELETE;"));
-            list.Add(new(t, "merge: inserted onto a deleted row's key", b += 100, [(1, "a"), (2, "b")],
-                "MERGE {t} AS t USING (VALUES ([2], 'm')) AS s (id, v) ON t.v = s.v WHEN NOT MATCHED BY TARGET THEN INSERT {cols} VALUES {vals} WHEN NOT MATCHED BY SOURCE AND t.id = [2] THEN DELETE OPTION (HASH JOIN);"));
+            list.Add(new(t, "merge: moved onto a deleted row's key", b += 100, [(1, "a"), (2, "b")], mergeMoved));
+            list.Add(new(t, "merge: inserted onto a deleted row's key", b += 100, [(1, "a"), (2, "b")], mergeInserted));
+            // alike rows: what a copy that lacks them cannot tell from one row moved on, or a row inserted and deleted again (a review of heapkey)
+            list.Add(new(t, "shift alike", b += 100, [(1, "x"), (2, "x"), (3, "x")], "UPDATE {t} SET id = id + 1 WHERE id BETWEEN [1] AND [3];"));
+            list.Add(new(t, "merge alike: moved onto a deleted row's key", b += 100, [(1, "x"), (2, "x")], mergeMoved));
+            list.Add(new(t, "merge alike: inserted onto a deleted row's key", b += 100, [(1, "a"), (2, "x")], mergeInsertedAlike));
         }
         list.Add(new("hu", "unique column", b += 100, [(1, "a"), (2, "b")], "UPDATE {t} SET k = [[3]] WHERE id = [1];"));
         list.Add(new("hu", "unique column exchange", b += 100, [(1, "a"), (2, "b")], "UPDATE {t} SET k = CASE k WHEN [[1]] THEN [[2]] ELSE [[1]] END WHERE id IN ([1], [2]);"));
         list.Add(new("hl", "one row, off-row value", b += 100, [(1, "a"), (2, "b")], "UPDATE {t} SET id = [5] WHERE id = [1];"));
         list.Add(new("hl", "exchange, off-row values", b += 100, [(1, "a"), (2, "b")], exchange));
+        list.Add(new("hl", "merge: moved onto a deleted row's key", b += 100, [(1, "a"), (2, "b")], mergeMoved));
+        list.Add(new("hl", "merge: inserted onto a deleted row's key", b += 100, [(1, "a"), (2, "b")], mergeInserted)); // the row inserted has its own off-row value
         return list;
     }
 
@@ -100,10 +111,15 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
         ("c", "shift") => ["d 1a>", "u 2b>2a", "u 3c>3b", "c >4c"],
         ("c", "merge: moved onto a deleted row's key") => ["d 1a>", "d 2b>", "c >2a"],
         ("c", "merge: inserted onto a deleted row's key") => ["d 2b>", "c >2m"],
+        ("c", "shift alike") => ["d 1x>", "u 2x>2x", "u 3x>3x", "c >4x"],
+        ("c", "merge alike: moved onto a deleted row's key") => ["d 1x>", "d 2x>", "c >2x"],
+        ("c", "merge alike: inserted onto a deleted row's key") => ["d 2x>", "c >2x"],
         ("hu", "unique column") => ["u 1/1a>1/3a"],
         ("hu", "unique column exchange") => ["u 1/1a>1/2a", "u 2/2b>2/1b"],
         ("hl", "one row, off-row value") => ["u 1a~>5a~"],
         ("hl", "exchange, off-row values") => ["u 1a~>2a~", "u 2b~>1b~"],
+        ("hl", "merge: moved onto a deleted row's key") => ["u 1a~>2a~", "d 2b~>"],
+        ("hl", "merge: inserted onto a deleted row's key") => ["c >2m~", "d 2b~>"],
         (_, "one row") => ["u 1a>5a"],
         (_, "exchange") => ["u 1a>2a", "u 2b>1b"],
         (_, "exchange alike") => ["u 1x>2x", "u 2x>1x"],
@@ -112,6 +128,9 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
         (_, "shift") => ["u 1a>2a", "u 2b>3b", "u 3c>4c"],
         (_, "merge: moved onto a deleted row's key") => ["u 1a>2a", "d 2b>"],
         (_, "merge: inserted onto a deleted row's key") => ["c >2m", "d 2b>"],
+        (_, "shift alike") => ["u 1x>2x", "u 2x>3x", "u 3x>4x"],
+        (_, "merge alike: moved onto a deleted row's key") => ["u 1x>2x", "d 2x>"],
+        (_, "merge alike: inserted onto a deleted row's key") => ["c >2x", "d 2x>"],
         _ => throw new InvalidOperationException(c.Title),
     };
 
@@ -126,7 +145,9 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
         DeleteBeforeKeyIfItIsBefore,
         /// <summary>A row that another one arrives on is set aside for the transaction: u, d take away before from there first, else delete before's key.</summary>
         SetAside,
-        /// <summary>docs/nats.md now: as <see cref="SetAside"/>, and a row this transaction wrote under before's key that is not before stays.</summary>
+        /// <summary>docs/nats.md now: as <see cref="SetAside"/> (every row a row arrives on, in order), a row this transaction wrote under before's key that
+        /// is not before stays, columns that are unavailable come only from the row taken away (not from a row this transaction wrote while a load
+        /// runs), and a key whose one arrival and the row set aside are both before is left to the load (not touched).</summary>
         Documented,
     }
 
@@ -170,6 +191,7 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
             // each rule from the table as it was before the case, over the case's messages
             log.AppendLine("== each rule on a whole copy (the table before the case, then the case's messages)");
             var wrong = Rules.ToDictionary(r => r, _ => new List<string>());
+            var wholeDiffs = new Dictionary<(Rule, string), string>();
             foreach (var c in cases)
                 foreach (var rule in Rules)
                 {
@@ -179,21 +201,33 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
                     var diff = Diff(c, copy.Rows, after[c.Table]);
                     log.AppendLine(CultureInfo.InvariantCulture, $"{c.Title,-36} {rule,-28} {(diff.Length == 0 ? "right" : "WRONG: " + diff)}");
                     if (diff.Length > 0) wrong[rule].Add(c.Title);
+                    wholeDiffs[(rule, c.Title)] = diff;
                 }
+            // the alike cases are wrong where the distinct ones are, and the MERGEs of dbo.hl as those of dbo.h, except: a rule that deletes before's key only
+            // if the row there is before deletes the row an alike MERGE brought (the distinct one it leaves), and every rule but the documented one gives
+            // the row dbo.hl's MERGE inserts the off-row value of the row under its key, the row it deletes. The documented one leaves it unavailable:
+            // not known until a load (pinned below, and right after the second load)
+            string[] alike = ["h shift alike", "h merge alike: moved onto a deleted row's key", "h merge alike: inserted onto a deleted row's key", "g shift alike", "g merge alike: moved onto a deleted row's key", "g merge alike: inserted onto a deleted row's key"];
             Expect("whole copy", wrong, new()
             {
-                [Rule.UpsertAfter] = ["h one row", "h there and back", "h insert, then its key", "h shift", "h merge: moved onto a deleted row's key", "h merge: inserted onto a deleted row's key", "g one row", "g there and back", "g insert, then its key", "g shift", "g merge: moved onto a deleted row's key", "g merge: inserted onto a deleted row's key", "hl one row, off-row value", "hl exchange, off-row values"],
-                [Rule.DeleteBeforeKey] = ["h exchange", "h exchange alike", "h shift", "h merge: moved onto a deleted row's key", "h merge: inserted onto a deleted row's key", "g exchange", "g exchange alike", "g shift", "g merge: moved onto a deleted row's key", "g merge: inserted onto a deleted row's key", "hl exchange, off-row values"],
-                [Rule.DeleteBeforeKeyIfItIsBefore] = ["h exchange alike", "g exchange alike", "hl exchange, off-row values"],
-                [Rule.SetAside] = [],
-                [Rule.Documented] = [],
+                [Rule.UpsertAfter] = ["h one row", "h there and back", "h insert, then its key", "h shift", "h merge: moved onto a deleted row's key", "h merge: inserted onto a deleted row's key", "g one row", "g there and back", "g insert, then its key", "g shift", "g merge: moved onto a deleted row's key", "g merge: inserted onto a deleted row's key", "hl one row, off-row value", "hl exchange, off-row values", .. alike, "hl merge: moved onto a deleted row's key", "hl merge: inserted onto a deleted row's key"],
+                [Rule.DeleteBeforeKey] = ["h exchange", "h exchange alike", "h shift", "h merge: moved onto a deleted row's key", "h merge: inserted onto a deleted row's key", "g exchange", "g exchange alike", "g shift", "g merge: moved onto a deleted row's key", "g merge: inserted onto a deleted row's key", "hl exchange, off-row values", .. alike, "hl merge: moved onto a deleted row's key", "hl merge: inserted onto a deleted row's key"],
+                [Rule.DeleteBeforeKeyIfItIsBefore] = ["h exchange alike", "g exchange alike", "hl exchange, off-row values", .. alike, "hl merge: inserted onto a deleted row's key"],
+                [Rule.SetAside] = ["hl merge: inserted onto a deleted row's key"],
+                [Rule.Documented] = ["hl merge: inserted onto a deleted row's key"],
+            }, failures);
+            Pinned("whole copy", wholeDiffs, new()
+            {
+                [(Rule.Documented, "hl merge: inserted onto a deleted row's key")] = "2m~ for 2m=m",         // not known
+                [(Rule.SetAside, "hl merge: inserted onto a deleted row's key")] = "2m=b for 2m=m",          // the deleted row's
+                [(Rule.DeleteBeforeKeyIfItIsBefore, "hl merge: inserted onto a deleted row's key")] = "2m=b for 2m=m",
             }, failures);
 
             // each rule over the whole stream, from its first insert, after the second load
             var all = h.Sink.Snapshot();
             WholeStream("whole stream, after the second load", cases, all, after, null, log, failures);
             Verifier(all, log, failures, dropEach: cases.SelectMany(c => byCase[c]).ToList());
-            ConsumerOfTheDocs(h, cases, all, after, [], log, failures);
+            ConsumerOfTheDocs(h, cases, all, after, new() { ["hl merge: inserted onto a deleted row's key"] = "2m~ for 2m=m" }, log, failures);
         }
         finally
         {
@@ -241,11 +275,14 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
 
     /// <summary>
     /// Rows the stream never saw, changed while the first load of their table reads them: the load drops the rows the changes touched (their keys,
-    /// before and after), so the changes are all the copy has of them. A second load follows. dbo.hl is loaded, not changed: its off-row values are in
-    /// no change.
+    /// before and after), so the changes are all a copy has of them, and where a row came onto a key and a row left it in one transaction it reads the
+    /// chunk again, so its rows come after the changes (before, the documented rule lacked a row of alike rows exchanging keys, a review found the
+    /// whole family). dbo.h and dbo.g are read again; dbo.c (a clustered key: no transaction there brought a row onto a key of the chunk's rows and
+    /// took one away) and dbo.hu are not, so their changes still meet a copy that lacks the rows. A second load follows. dbo.hl is loaded, not changed:
+    /// its off-row values are in no change.
     /// </summary>
     [Fact]
-    public async Task Rows_changed_while_the_first_load_reads_them_leave_the_documented_rule_wrong_only_where_alike_rows_exchange_keys_until_the_next_load()
+    public async Task Rows_changed_while_the_first_load_reads_them_are_read_again_where_a_row_came_onto_a_key_and_left_it_and_the_documented_rule_is_right()
     {
         var cases = Cases().Where(c => c.Table != "hl").ToList();
         await using var h = await UnseenAsync(cases);
@@ -254,6 +291,7 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
         try
         {
             await EncryptedAsync(h, log);
+            var reads = new Dictionary<string, int>();
             foreach (var t in Tables)
             {
                 var ran = false;
@@ -264,24 +302,32 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
                     foreach (var c in cases.Where(c => c.Table == t)) await h.SqlAsync(c.Sql);
                 }, () => LogEndAsync(h.Db));
                 await LoadAsync(h, t, "first." + t, during);
+                reads[t] = during.Reads;
             }
+            log.AppendLine("== chunk reads of the first loads: " + string.Join(", ", reads.Select(r => $"{r.Key} {r.Value}")));
+            foreach (var (t, n) in reads)
+                if (n != (t is "h" or "g" ? 2 : 1)) failures.Add($"the first load of {t} read its chunk {n} time(s), expected {(t is "h" or "g" ? 2 : 1)}");
             foreach (var t in Tables) await LoadAsync(h, t, "second." + t);
             var after = new Dictionary<string, Dictionary<int, Dictionary<string, string>>>();
             foreach (var t in Tables) after[t] = await RowsAsync(h, t);
             var all = h.Sink.Snapshot();
             CheckPublished(cases, ByCase(cases, all), log, failures, raw: false);
             var wrong = WholeStream("after the first load (it ran while the rows changed)", cases, all, after, "first.", log, failures, expectRight: false);
+            // dbo.h and dbo.g: the chunk's rows come after the changes, so a row a rule lacks is read; a row it keeps that the table does not have stays
+            // when the load saw its key changed: upsert after keeps the row under the old key (changed and changed back, the insert whose key changed;
+            // in the shift and the exchanges a row came onto that key, in the MERGEs the delete took the key). dbo.c and dbo.hu: every rule right on a
+            // copy that lacks the rows (a clustered key's changes say which row is where)
             Expect("first load inside", wrong, new()
             {
-                [Rule.UpsertAfter] = ["h there and back", "h insert, then its key", "h merge: moved onto a deleted row's key", "h merge: inserted onto a deleted row's key", "g there and back", "g insert, then its key", "g merge: moved onto a deleted row's key", "g merge: inserted onto a deleted row's key"],
-                [Rule.DeleteBeforeKey] = ["h exchange", "h exchange alike", "h shift", "h merge: moved onto a deleted row's key", "h merge: inserted onto a deleted row's key", "g exchange", "g exchange alike", "g shift", "g merge: moved onto a deleted row's key", "g merge: inserted onto a deleted row's key"],
-                [Rule.DeleteBeforeKeyIfItIsBefore] = ["h exchange alike", "g exchange alike"],
-                [Rule.SetAside] = ["h exchange", "h exchange alike", "h shift", "h merge: moved onto a deleted row's key", "h merge: inserted onto a deleted row's key", "g exchange", "g exchange alike", "g shift", "g merge: moved onto a deleted row's key", "g merge: inserted onto a deleted row's key"],
-                [Rule.Documented] = ["h exchange alike", "g exchange alike"],
+                [Rule.UpsertAfter] = ["h there and back", "h insert, then its key", "g there and back", "g insert, then its key"],
+                [Rule.DeleteBeforeKey] = [],
+                [Rule.DeleteBeforeKeyIfItIsBefore] = [],
+                [Rule.SetAside] = [],
+                [Rule.Documented] = [],
             }, failures);
             WholeStream("after the second load", cases, all, after, null, log, failures);
             Verifier(all, log, failures, dropEach: null);
-            ConsumerOfTheDocs(h, cases, all, after, ["h exchange alike", "g exchange alike"], log, failures);
+            ConsumerOfTheDocs(h, cases, all, after, [], log, failures);
         }
         finally
         {
@@ -355,6 +401,13 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
                 failures.Add($"{what}: {rule} gets wrong [{string.Join("; ", wrong[rule])}], expected [{string.Join("; ", expected[rule])}]");
     }
 
+    /// <summary>The difference a rule leaves in a case, exactly.</summary>
+    private static void Pinned(string what, Dictionary<(Rule, string), string> diffs, Dictionary<(Rule Rule, string Case), string> expected, List<string> failures)
+    {
+        foreach (var ((rule, title), diff) in expected)
+            if (diffs.GetValueOrDefault((rule, title)) != diff) failures.Add($"{what}: {rule} on {title}: {diffs.GetValueOrDefault((rule, title)) ?? "<not run>"}, expected {diff}");
+    }
+
     /// <summary>logminer-verify over the stream as it was published (markers included): no difference, every table compared with a load. With
     /// <paramref name="dropEach"/>, also the stream without each of those changes, one at a time: every one is noticed.</summary>
     private static void Verifier(IReadOnlyList<SinkMessage> all, StringBuilder log, List<string> failures, List<JsonElement>? dropEach)
@@ -382,11 +435,11 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
 
     /// <summary>
     /// The consumer of docs/nats.md (<see cref="DocsConsumer"/>), the documented rule written once more, over the stream up to the second loads (the
-    /// cases are behind it, the second loads have not corrected anything yet): it gets wrong exactly <paramref name="wrongBefore"/>; and over the
-    /// whole stream it ends with the tables.
+    /// cases are behind it, the second loads have not corrected anything yet): it gets wrong exactly the cases of <paramref name="wrongBefore"/>, each
+    /// with that difference; and over the whole stream it ends with the tables.
     /// </summary>
     private static void ConsumerOfTheDocs(CaptureHarness h, List<Case> cases, IReadOnlyList<SinkMessage> all, Dictionary<string, Dictionary<int, Dictionary<string, string>>> table,
-        string[] wrongBefore, StringBuilder log, List<string> failures)
+        Dictionary<string, string> wrongBefore, StringBuilder log, List<string> failures)
     {
         var second = Enumerable.Range(0, all.Count).First(i => Json(all[i]) is var e && e.GetProperty("op").GetString() == "l" && e.GetProperty("load").GetProperty("id").GetString()!.StartsWith("second.", StringComparison.Ordinal));
         foreach (var (what, count) in new[] { ("before the second loads", second), ("the whole stream", all.Count) })
@@ -402,12 +455,12 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
                 {
                     var diff = Diff(c, rows, table[t]);
                     log.AppendLine(CultureInfo.InvariantCulture, $"{c.Title,-36} {(diff.Length == 0 ? "right" : "WRONG: " + diff)}");
-                    if (diff.Length > 0) wrong.Add(c.Title);
+                    if (diff.Length > 0) wrong.Add($"{c.Title}: {diff}");
                 }
                 var outside = rows.Keys.Concat(table[t].Keys).Where(id => !cases.Any(c => c.Table == t && c.Holds(id))).ToList();
                 if (outside.Count > 0) failures.Add($"the consumer of docs/nats.md, {what}: {t}: rows of no case {string.Join(", ", outside)}");
             }
-            string[] expected = count == all.Count ? [] : wrongBefore;
+            var expected = count == all.Count ? [] : wrongBefore.Select(w => $"{w.Key}: {w.Value}").ToList();
             if (!wrong.Order(StringComparer.Ordinal).SequenceEqual(expected.Order(StringComparer.Ordinal)))
                 failures.Add($"the consumer of docs/nats.md, {what}: wrong [{string.Join("; ", wrong)}], expected [{string.Join("; ", expected)}]");
         }
@@ -418,8 +471,10 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
     /// <summary>A consumer's copy of one table, keyed by id, applying c, u and d by its rule and loads as docs/nats.md says.</summary>
     private sealed class Copy(Rule rule)
     {
-        private readonly Dictionary<int, Dictionary<string, string>> _aside = [];
-        private readonly HashSet<int> _written = [];
+        private readonly Dictionary<int, List<Dictionary<string, string>>> _aside = [];
+        private readonly Dictionary<int, Dictionary<string, string>> _written = [];
+        private readonly Dictionary<int, int> _came = [];
+        private readonly HashSet<int> _mine = [];
         private string? _transaction;
         private (string Id, HashSet<int> Loaded, HashSet<int> Touched)? _load;
 
@@ -467,6 +522,8 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
                 _transaction = commit;
                 _aside.Clear();
                 _written.Clear();
+                _came.Clear();
+                _mine.Clear();
             }
             Dictionary<string, string>? taken = null;
             if (before is not null)
@@ -484,22 +541,42 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
                         if (Rows.TryGetValue(key, out var there) && Same(there, before)) Rows.Remove(key, out taken);
                         break;
                     default:
-                        if (_aside.TryGetValue(key, out var aside) && Same(aside, before)) _aside.Remove(key, out taken);
-                        else if (rule == Rule.Documented && _written.Contains(key) && !(Rows.TryGetValue(key, out var written) && Same(written, before))) { } // the copy never had before
-                        else Rows.Remove(key, out taken);
+                        if (_aside.TryGetValue(key, out var aside) && aside.FindIndex(r => Same(r, before)) is var i and >= 0)
+                        {
+                            taken = aside[i];
+                            aside.RemoveAt(i);
+                            // the one row that came onto the key is before as well: which of the two left the load tells
+                            if (rule == Rule.Documented && _load is { } open && _came.GetValueOrDefault(key) == 1 && _mine.Contains(key) && Rows.ContainsKey(key) && Same(_written[key], before))
+                            {
+                                open.Touched.Remove(key);
+                                _mine.Remove(key);
+                            }
+                        }
+                        else if (rule == Rule.Documented && _written.TryGetValue(key, out var written) && !Same(written, before)) { } // the copy never had before
+                        else
+                        {
+                            Rows.Remove(key, out taken);
+                            if (rule == Rule.Documented && _load is not null && _written.ContainsKey(key)) taken = null; // a row alike the copy lacks may have left
+                        }
                         break;
                 }
             }
             if (after is null) return;
             var at = Id(after);
             Rows.TryGetValue(at, out var under);
-            if (rule is Rule.SetAside or Rule.Documented && under is not null) _aside.TryAdd(at, under); // it leaves later in this statement
-            var keep = rule == Rule.UpsertAfter ? under : taken ?? under;
+            var came = before is null || Id(before) != at;
+            if (rule == Rule.SetAside && under is not null && !(_aside.TryGetValue(at, out var held) && held.Count > 0)) _aside[at] = [under]; // it leaves later in this statement
+            if (rule == Rule.Documented && came)
+            {
+                if (under is not null) (_aside.TryGetValue(at, out var list) ? list : _aside[at] = []).Add(under);
+                _came[at] = _came.GetValueOrDefault(at) + 1;
+            }
+            var keep = rule == Rule.UpsertAfter ? under : rule == Rule.Documented ? taken : taken ?? under;
+            _written[at] = new Dictionary<string, string>(after);
             foreach (var (column, value) in after.ToList())
                 if (Unavailable(value) && keep is not null && keep.TryGetValue(column, out var kept)) after[column] = kept;
             Rows[at] = after;
-            _written.Add(at);
-            if (_load is { } load) load.Touched.Add(at);
+            if (_load is { } load && load.Touched.Add(at) && rule == Rule.Documented) _mine.Add(at);
         }
 
         private static bool Same(Dictionary<string, string> a, Dictionary<string, string> b) =>
@@ -643,8 +720,12 @@ public sealed partial class KeyChangeTests(ITestOutputHelper output)
     /// <summary>Lets something commit while the chunk is being read: after its rows, before its end (as in HistoricalLoadKeyTests).</summary>
     private sealed class DuringRead(ISnapshotSource inner, Func<SnapshotChunk, Task> during, Func<Task<Lsn>> end) : ISnapshotSource
     {
+        /// <summary>Chunks read (one read again counts again).</summary>
+        public int Reads { get; private set; }
+
         public async Task<SnapshotChunk> ReadChunkAsync(TableLayout table, object?[]? afterKey, int chunkSize, CancellationToken ct)
         {
+            Reads++;
             var chunk = await inner.ReadChunkAsync(table, afterKey, chunkSize, ct);
             await during(chunk);
             return new SnapshotChunk { Table = chunk.Table, Low = chunk.Low, High = await end(), Rows = chunk.Rows, LastKey = chunk.LastKey };

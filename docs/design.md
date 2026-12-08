@@ -902,6 +902,16 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
 
 * **Resume and failure:** the resume key advances only after the sink acknowledges a chunk's rows. Any fault re-reads the
   chunk, and snapshot rows are idempotent upserts. Snapshot rows never move the stream checkpoint.
+* **Read again where the changes cannot say which row stays:** when a transaction in [L, H) brought a row onto a key and a row left that key later
+  in it, the chunk is read again (as for a change whose key is not known). On a heap, two rows alike that exchange their keys publish what one row
+  moved there and back publishes, an alike shift what one row moved on twice, a `MERGE` that inserts (or moves) a row alike the one it deletes what an
+  insert (a move) deleted again: a consumer whose copy lacked the rows ended without one, and nothing said so (a review of heapkey; before, the
+  consumer recipe said only the alike exchange could not be told). Read again, the chunk's rows come after those changes. Only where the key is
+  among the chunk's rows, or the transaction shows a key that is not the clustered index (a `u` that moves a row, or a second row arriving on a key
+  before one left it, where the key may have been empty when the chunk was read): inserts and deletes of keys the chunk did not read, the usual way
+  of a clustered key, never hold a load up. A table where such transactions commit during every chunk's reading would not get on, as for changes
+  whose key is not known (`LoadChunkTests`; *measured* in `KeyChangeTests`: the first loads of the heap and of the table clustered on another column
+  are read again, those of the clustered key and of the unique column not).
 * **Errors:** a failing chunk read (lock timeout, dropped table) never faults the stream. The load retries with backoff and
   fails on its own after 5 consecutive failures (about half an hour of what the server reports: locks, deadlocks, maintenance). A load that
   did not deliver everything is an error in the log, not information.
@@ -973,8 +983,12 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
   changed back in two statements of one transaction the same messages; an insert whose key changes `c 3, u 3>6`; a shift `u 1>2, u 2>3, u 3>4`. A
   clustered key gives `d 1, c 5` for one row, and for an exchange two `u` that keep their keys (with equal images for alike rows). Nothing stopped
   the capture or failed to decode. A consumer that followed nats.md (`u: upsert after`) kept the row under its old key too; nats.md now gives a rule
-  that the test shows right in every case on a copy that holds the table's rows, also written as the tests' `DocsConsumer`, and says what it cannot
-  tell before a copy is whole. The other form 46e1d8a considered, an insert onto a key whose row is still there and leaves later in the
+  that the test shows right in every case on a copy that holds the table's rows, also written as the tests' `DocsConsumer`, and, with the load
+  reading a chunk again where a row came onto a key and left it, on a copy that lacked them once the load has ended. (A review found that the rule
+  gave a row inserted, or moved where nothing was taken away, the off-row values of the row under its key; that more than the alike exchange cannot
+  be told before a copy is whole; that a stale row a gap left stayed through its load when a row alike was inserted and deleted on its key; and that
+  its comparison needs like with like. Fixed with tests that fail before: `DocsConsumerTests`, `LoadChunkTests`, the alike and off-row cases of
+  `KeyChangeTests`.) The other form 46e1d8a considered, an insert onto a key whose row is still there and leaves later in the
   transaction, did not come from the key changes; it does from a `MERGE` on a heap that inserts first (a hash join:
   `experiments/43b-merge-onto-a-deleted-rows-key.sql`; `c 2, d 2` in `KeyChangeTests`), and the blind spot 46e1d8a described for a `c` was real:
   fixed in 138aaa9 (above).
@@ -1029,7 +1043,9 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
 | `ServiceTests` (integration) | the real `logminer.exe`: no NATS at boot, lease killed, NATS stopped, state database offline, a captured database offline, every session killed → the same process delivers everything; killed and started again; a standby takes over; heartbeats of every database, `/metrics`, a faulted database counted stale and named in the health line; heartbeats behind a spool, off with `AckOn=Spooled` |
 | `SelfTestTests` (integration) | passes here, leaves nothing behind, never drops a database it did not create |
 | `StreamVerificationTests` (integration) | tables against the stream, end to end, with `logminer-verify`: nothing differs, and every event that is taken away is noticed |
-| `KeyChangeTests` (integration) | **key changes as published**, TDE on: a heap and a table clustered on another column, with a nonclustered primary key, publish a `u` with two keys (one row, an exchange, alike rows, changed and changed back, an insert whose key changes, a shift), a clustered key a delete and an insert, or `u`s that keep their keys; a `MERGE` on a heap can put a row on a key before the row there leaves (`c 2, d 2`); every message asserted. Each way of applying them to a copy against the table: only the rule of nats.md is right in every case on a whole copy; before a copy is whole it is wrong only for alike rows exchanged in one statement, until a load that begins after; `logminer-verify` finds no difference and every change taken away |
+| `KeyChangeTests` (integration) | **key changes as published**, TDE on: a heap and a table clustered on another column, with a nonclustered primary key, publish a `u` with two keys (one row, an exchange, alike rows, changed and changed back, an insert whose key changes, a shift, also alike), a clustered key a delete and an insert, or `u`s that keep their keys; a `MERGE` on a heap can put a row on a key before the row there leaves (`c 2, d 2`, also alike; with a `varchar(max)` column a loop join does, a hash join deletes first); every message asserted. Each way of applying them to a copy against the table: only the rule of nats.md is right in every case on a whole copy (a row a `MERGE` inserts has its off-row value not known until a load; the other rules gave it the deleted row's); with the first load reading while the rows change, the heap's and the other table's chunks are read again and the rule is right at its end; `logminer-verify` finds no difference and every change taken away |
+| `LoadChunkTests` | when a chunk of a load is read again: a row came onto a key and a row left it in one transaction committed while the chunk was read, where the key is among the chunk's rows or the transaction moved a row (or brought two onto a key); never for inserts and deletes of keys the chunk did not read |
+| `DocsConsumerTests` (no server) | the consumer of nats.md on streams by hand: a value not in the log only from the row taken away; a stale row through its load when a row alike is inserted and deleted on its key; every row a row arrives on set aside; no value from a row the transaction wrote while a load runs; a typed store compares like with like |
 | `StreamVerifierProperties` | the verifier against simulated tables, streams and losses |
 | `SqlStateStoreTests` (integration) | checkpoints round trip; standby takes over when the active instance dies; a fenced instance cannot overwrite |
 | `FormatGoldenTests` | message ids, headers, the JSON envelope, spool records (of both layouts) and checkpoints as literal bytes and strings: taken before the sink and source seams were cut, unchanged since |

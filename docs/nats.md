@@ -167,7 +167,8 @@ to `(202, a)`; for two rows alike in every other column, two `u` whose `before` 
 (`SET id = id + 1` over keys 1 to 3) are, with a nonclustered primary key, a `u` per row onto the key of the row that follows; with a clustered one,
 a `d` of key 1, a `u` that keeps its key for keys 2 and 3, and a `c` of key 4. A `MERGE` that moves a row onto a key, or inserts one there, and
 deletes the row that had it can log the move or the insert first: on a heap, `u (1, a) to (2, a)` or `c (2, m)` while row `(2, b)` is still
-there, then `d (2, b)` (the insert first with a hash join); on a clustered key, the deletes first.
+there, then `d (2, b)` (the insert first with a hash join; on a heap with a `varchar(max)` column with a loop join, where a hash join deleted
+first: the order is the plan's); on a clustered key, the deletes first.
 
 A `u` is the change of one row: the row that was `before` is now `after`. When the keys differ, the row has left `before`'s key, and a row that is
 still under `after`'s key leaves it later in the same statement. Upserting `after` alone keeps the row under its old key as well;
@@ -195,7 +196,8 @@ A transaction that is rolled back (or the part of one undone by a savepoint roll
 
 - **`{"unavailable": true}` means "not known", not "empty".** A value that is not in the log (see the table), or that would make a message larger
   than the server accepts, comes like this, never in a key column. In a load the same columns have their values. A consumer keeps what it had
-  for that column instead of overwriting it.
+  for that column of the row the change is of instead of overwriting it ([Writing a consumer](#writing-a-consumer) takes it from the row the change
+  takes away); a row inserted has it unavailable until a load.
 - `char`/`varchar` bytes that are not valid text in the column's code page come as `{"undecodable": "<base64>"}`. An `nvarchar` holding half a
   surrogate pair comes as a `\ud83d` escape, exactly as stored.
 
@@ -307,6 +309,9 @@ stream, without locking the table, and publishes on the table's subject:
 - A load that starts over (a restart, a fault) begins again with the same `id`. Rows can arrive more than once; they are upserts.
 - **`r` rows have no `commit_lsn` and no `seq`.** They have no place in the commit order. They neither move a consumer's position nor are
   compared with it. A consumer that did so dropped a change that came right behind a load.
+- Rows a transaction changed while their chunk was read are left out of it: their changes carry them. So a value that is not in the log (off-row,
+  `xml`) of such a row is what the copy had for it: wrong if a gap lost a change of it, until a load reads the row. A chunk is read again when such a
+  transaction brought a row onto a key and a row left that key in it ([Writing a consumer](#writing-a-consumer)).
 - A table needs a primary key or a unique clustered index to be loaded.
 
 ## Heartbeats
@@ -384,17 +389,23 @@ for each message, in stream order (one database's messages in order):
       c, u, d:
           pos = (source.commit_lsn, source.seq)          # strings compare in log order
           if pos <= position[stream]: acknowledge; continue    # a duplicate: applied before, changes nothing below
-          if source.commit_lsn != that of the table's previous change: aside = {}, written = {}   # per table, for one transaction
+          if source.commit_lsn != that of the table's previous change:      # per table, for one transaction
+              aside = {}, written = {}, came = {}, mine = {}
+          load = the table's open load, if it has one
           u, d: take away the row before; b = its key (a d: key; a u: the key columns' values in before)
-                if aside has b and aside[b] is before:     taken = remove aside[b]
-                elif b in written and rows[b] is not before:  taken = none   # the copy never had it (below)
-                else:                                      taken = remove rows[b]
-          c, u: if rows has key and aside has no key: aside[key] = rows[key]   # it leaves later in this statement
-                rows[key] = after, its columns that are {"unavailable": true} from taken
-                            (none taken: from the row that was under key)
-                add key to written
+                if aside[b] holds a row that is before:  taken = remove the first such row from aside[b]
+                    if came[b] = 1 and b in mine and rows has b and written[b] is before:
+                        remove b from load's touched keys and from mine      # which of the two left, the load says
+                elif written has b and written[b] is not before:  taken = none     # the copy never had it (below)
+                else: taken = remove rows[b]
+                      if written has b and there is a load: taken = none     # its values only: a row alike the copy lacks may have left
+          c, u: if a c, or a u whose b is not key:          # a row came onto key
+                    if rows has key: append rows[key] to aside[key]          # it leaves later in this transaction
+                    came[key] += 1
+                rows[key] = after, its columns that are {"unavailable": true} from taken (none taken: they stay so)
+                written[key] = after, as it came
+                if there is a load and key is not in its touched keys: add key to them, and to mine
           position[stream] = pos
-          if the table has an open load: add key to its touched keys (c, u)
       r:  upsert after                                  # position untouched
           if the table has an open load with this id: add key to its loaded keys (a set: a re-read chunk counts once)
           # an r after its load's end (a chunk read again) is only an upsert
@@ -410,41 +421,61 @@ for each message, in stream order (one database's messages in order):
     acknowledge
 ```
 
-A row *is* `before` when every column both have is equal; a value `{"unavailable": true}` on either side matches. `aside` and `written` are part of
-what was applied: store them with the position, or apply a table's changes of one transaction as one unit. A consumer that comes back between two
-changes of a transaction without them takes the second for the delete of the row the first one wrote, as the second way below does.
+A row *is* `before` when every column both have is equal; a value `{"unavailable": true}` on either side matches. Compare like with like:
+`written` holds after images as they came, so compare them with `before` as it came; `aside` holds rows of your copy, so compare them with `before`
+as your store would keep it. A store that keeps a value otherwise than it came (a `datetime2` with six digits, a `float` printed again, a
+`decimal` with another scale, padded `char`, an `ALTER COLUMN` conversion you did not apply) gives back a row that is not the `before` of its own
+next change: compared with that, the recipe keeps a row the table no longer has (an insert whose key changes, on a clustered key), and loses one of
+two alike rows that exchange their keys on a heap (found by a review; `DocsConsumerTests`).
 
-This is what `logminer-verify` does (`src/LogMiner.Verify/StreamVerifier.cs`), which keeps the row of the one case below that cannot be told as one
-that may not be there, until a load says ([design.md](design.md#comparing-tables-with-the-stream)).
+`aside`, `written`, `came` and `mine` are part of what was applied: store them with the position. A consumer that comes back between two changes of
+a transaction without them takes the second for the delete of the row the first one wrote. Applying a table's changes of one transaction as one unit
+instead needs to know where they end: a consumer of the whole database collects `txn_size` changes with that `commit_lsn`, passing over a `seq` it
+already has (a repeat that came after the duplicate window); a consumer of one table's subject cannot know (`txn_size` counts every table's changes,
+and nothing marks a table's last), so it stores them.
 
-**Why `aside` and `written`.** A `u` is the change of one row: the row that was `before` is now `after`. With a clustered primary key a `u` keeps its
-key and nothing is ever set aside: the recipe is then "upsert `after`; delete a `d`'s key". With a nonclustered primary key (a heap, or a table
-clustered on other columns) a `u` can move its row to another key ([operations](#operations)), and of rows that exchange their keys in one statement
-the first arrives on a key whose row has not moved yet: that row is set aside until its own change (a `u`, or the `d` of a `MERGE`) takes it away.
-Each way was applied to the real stream of every case of `KeyChangeTests` (one row; two rows exchanging their keys; two such rows alike in every
-other column; a key changed and changed back in one transaction; an inserted row whose key changes in its transaction; three rows shifted onto the
-next key; a `MERGE` that moves a row onto, or inserts one on, the key of a row it deletes; off-row values), from a copy that held the table's rows,
-and compared with the table (*measured*, SQL Server 2022 CU28 on Linux, TDE on):
+`logminer-verify` (`src/LogMiner.Verify/StreamVerifier.cs`) follows a table's rows through key changes the same way, and keeps the row of a case
+below that cannot be told as one that may not be there, until a load says ([design.md](design.md#comparing-tables-with-the-stream)).
+
+**Why `aside`, `written`, `came` and `mine`.** A `u` is the change of one row: the row that was `before` is now `after`. With a clustered primary
+key a `u` keeps its key, and on a copy that holds the table's rows nothing is set aside: there the recipe does what "upsert `after`; delete a `d`'s
+key" does. With a nonclustered primary key (a heap, or a table clustered on other columns) a `u` can move its row to another key
+([operations](#operations)), and of rows that exchange their keys in one statement the first arrives on a key whose row has not moved yet: that row
+is set aside until its own change (a `u`, or the `d` of a `MERGE`) takes it away. A value that is not in the log comes from the row a change takes
+away: an insert, or a row moved where nothing was taken away, has it unavailable until a load (before, it took that of the row under its key,
+another row: found by a review). Each way was applied to the real stream of every case of `KeyChangeTests` (one row; two rows exchanging their keys;
+two such rows alike in every other column; a key changed and changed back in one transaction; an inserted row whose key changes in its transaction;
+three rows shifted onto the next key, also alike; a `MERGE` that moves a row onto, or inserts one on, the key of a row it deletes, also alike, and
+with off-row values), from a copy that held the table's rows, and compared with the table (*measured*, SQL Server 2022 CU28 on Linux, TDE on):
 - `u: upsert after` (this page before) keeps the row under its old key too: one row, changed and changed back, the insert, the shift. In an exchange
   it gives each row the other row's off-row values. After a `MERGE` that moves a row onto a key, or inserts one there, and deletes the row that had
   it, the delete takes the row that arrived.
 - Delete before's key, then upsert `after`, message by message: in an exchange, a shift or such a `MERGE` it deletes the row the message before wrote
   there.
-- Delete before's key only if the row there is `before`, then upsert `after`: loses one of two alike rows that exchange their keys, and leaves an
-  off-row value unavailable in an exchange.
-- The recipe above: right in every case, with a clustered primary key, a heap and a table clustered on another column.
+- Delete before's key only if the row there is `before`, then upsert `after`: loses one of two alike rows that exchange their keys or shift, and
+  the row of such a `MERGE` of alike rows; leaves an off-row value unavailable in an exchange, and gives the row such a `MERGE` inserts the value of
+  the row it deletes.
+- The recipe above: right in every case, with a clustered primary key, a heap and a table clustered on another column; the row a `MERGE` inserts
+  has its off-row value unavailable until a load (the next load gave it).
 
-**Before the copy is whole** (before the table's first whole load has ended, when the stream began after rows were there), one case cannot be told:
-two rows alike in every other column that exchange their keys in one statement publish exactly what one row moved onto the other key and back in two
-statements of one transaction publishes (`(1, x)` to `(2, x)`, then `(2, x)` to `(1, x)`). A copy that has row 2 tells them apart; one that does not
-takes them for the move and back, and lacks row 2. A load that reads while they change does not bring it (it leaves out the rows a change touched
-while it read). The next load that begins after the change reads it. `written` is for such a copy too: a row that a `u` moved onto a key the copy
-had nothing under is not taken away by the change of the row that was there unseen (without it, an exchange, a shift or such a `MERGE` of rows the
-copy lacks loses the rows that moved or arrived: *measured*). *Measured* with the first load reading the rows while they changed: the recipe
-was wrong in that case only, and right after the next load; `u: upsert after` was wrong in two others (changed and changed back, the insert whose key
-changed), which the next load corrected too: its end deletes what it neither read nor saw changed. A copy that still holds a row the table no longer
-has (a gap, while its load runs) keeps it when a transaction inserts a row with the same values on that key and deletes it again: the delete takes
-the stale row set aside, and the key counts as changed for that load (read from the recipe, not measured); the next load that begins after removes it.
+**Before the copy is whole** (a first load, when the stream began after rows were there; a gap's load), some histories publish the same changes:
+two rows alike in every other column that exchange their keys in one statement, and one row moved onto the other key and back in two (`(1, x)` to
+`(2, x)`, then `(2, x)` to `(1, x)`); alike rows shifted onto the next key, and one row moved on twice; a `MERGE` on a heap that inserts a row, or
+moves one, onto the key of a row alike that it deletes, and an insert, or a move, deleted again. Rows that differ only in values that are not in the
+log are alike too. A copy that has the rows tells them apart; one that lacks them takes them for the second, and lacks a row. So a load reads a chunk
+again when a transaction committed while it was read brought a row onto a key and a row left that key later in it, where the key is among the
+chunk's rows or the transaction shows a key that is not the clustered index (a `u` that moves a row, a second row arriving on a key before one left
+it): the chunk's rows then come after those changes, and the load's end leaves the copy with the table's rows. *Measured* with the first load
+reading the rows while they changed (`KeyChangeTests`): every way above was then right except `u: upsert after` (changed and changed back, the
+insert whose key changed: its rows stay, as the load saw them changed). Before (no second reading, found by a review) the recipe lacked a row of
+every case above, and nothing said so. A load that begins after the change reads the rows anyway. `written` is for such a copy too: a row that a
+`u` moved onto a key the copy had nothing under is not taken away by the change of the row that was there unseen; and while a load runs, a row this
+transaction wrote that a change takes away again gives no value that is not in the log (it may stand for a row alike that the copy lacks: found by a
+model of the recipe). A copy that holds a row the table no longer has (a gap, while its load runs), when a transaction inserts a row alike on its key
+and deletes it again (or a clustered key changes there and back): the delete takes the stale row set aside, and the row inserted would stay as one
+the load saw changed. `came` and `mine` leave such a key to the load: the one row that came onto it in the transaction is `before` as well, and this
+transaction made the key touched, so the load keeps it only if it reads it (found by a review; read from the recipe and its tests,
+`DocsConsumerTests`, not measured on a server). Two rows that came onto the key, or a key an earlier transaction of the load touched, stay touched.
 
 A heartbeat's claim holds for the history it was read in. When the whole server is put back to an earlier state and nothing captured was published
 after the backup (only other tables were written, and heartbeats went out), the database keeps its incarnation (nothing it published is reused by the
@@ -459,9 +490,10 @@ none of them).
   history, which the load that follows settles. Expect changes under the new incarnation that you have applied before (from where its log begins):
   applied again in commit order, they end where they were.
 - **Transactions as a whole:** to apply them atomically, buffer a database's events until `txn_size` of them with the same `commit_lsn` have
-  arrived (consecutive in the stream). This works only when the consumer sees every table of the database.
+  arrived (consecutive in the stream), passing over one whose `seq` you already have (a repeat). This works only when the consumer sees every table
+  of the database.
 - **With `PartitionKey` `Table` or `RowKey`:** keep the position per table, or per row, instead. With `RowKey`, a `u` that moves a row is in the
-  order of its new key only, and a change of its old key, or of the other row of an exchange, can be stored before it; `aside` and `written` also
+  order of its new key only, and a change of its old key, or of the other row of an exchange, can be stored before it; the recipe's sets also
   need a table's changes of a transaction in `seq` order. The recipe was measured with the default (`Database`), and is not shown right with
   `RowKey` for a table whose primary key is not the clustered index.
 - **Too far behind:** if the consumer's position is older than what the stream still holds (`MaxAgeDays`), request a load of the tables

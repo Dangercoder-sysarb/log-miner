@@ -477,13 +477,31 @@ internal sealed class ServiceRig(string natsServer, string prefix = "bk") : IAsy
 /// The consumer of docs/nats.md, "Writing a consumer", to the letter: a position per (server, db, incarnation), changes at or below it passed over,
 /// a row taken away as before and put as after, with a row another one arrives on set aside for the transaction (KeyChangeTests), load rows
 /// upserted without touching the position, a whole load deleting what it neither read nor saw changed.
+/// <para><paramref name="store"/>: how the consumer's store keeps a value (its JSON in, its JSON out), for a store that does not keep every value as
+/// it came (a timestamp with fewer digits); the default keeps them. "Is before" then compares like with like: the after images as they came with a
+/// before image as it came, a row of the copy with a before image as the store would keep it.</para>
 /// </summary>
-internal sealed class DocsConsumer
+internal sealed class DocsConsumer(Func<string, string>? store = null)
 {
+    private readonly Func<string, string> _store = store ?? (v => v);
     private readonly Dictionary<(string Server, string Db, string Incarnation), (string CommitLsn, int Seq)> _position = [];
     private readonly Dictionary<(string Db, string Table), Dictionary<string, Dictionary<string, string>>> _rows = [];
     private readonly Dictionary<(string Db, string Table), (string Id, HashSet<string> Loaded, HashSet<string> Touched)> _loads = [];
-    private readonly Dictionary<(string Db, string Table), (string Transaction, Dictionary<string, Dictionary<string, string>> Aside, HashSet<string> Written)> _transactions = [];
+    private readonly Dictionary<(string Db, string Table), Transaction> _transactions = [];
+
+    /// <summary>What the recipe keeps for a table's changes of one transaction.</summary>
+    private sealed class Transaction(string id)
+    {
+        public readonly string Id = id;
+        /// <summary>Per key the rows of the copy that a row arrived on, in order: each leaves later in the transaction.</summary>
+        public readonly Dictionary<string, List<Dictionary<string, string>>> Aside = [];
+        /// <summary>Per key the after image this transaction wrote last, as it came.</summary>
+        public readonly Dictionary<string, Dictionary<string, string>> Written = [];
+        /// <summary>Per key how many rows came onto it (c, or a u from another key).</summary>
+        public readonly Dictionary<string, int> Came = [];
+        /// <summary>The keys this transaction added to the open load's touched keys.</summary>
+        public readonly HashSet<string> Mine = [];
+    }
 
     /// <summary>Changes passed over as repetitions (at or below the position of their stream).</summary>
     public List<string> PassedOver { get; } = [];
@@ -518,28 +536,52 @@ internal sealed class DocsConsumer
                     return;
                 }
                 var key = e.GetProperty("key").GetRawText();
-                // what is set aside, and which keys were written, holds for one transaction
+                // what is set aside, which keys were written, and the rest, holds for one transaction
                 var transaction = stream.Item3 + "/" + position.Item1;
-                if (!_transactions.TryGetValue((db, table), out var t) || t.Transaction != transaction) _transactions[(db, table)] = t = (transaction, [], []);
+                if (!_transactions.TryGetValue((db, table), out var t) || t.Id != transaction) _transactions[(db, table)] = t = new Transaction(transaction);
+                var open = _loads.TryGetValue((db, table), out var load);
                 Dictionary<string, string>? taken = null;
+                var from = key;
                 if (op != "c")
                 {
-                    // take away the row before: the one set aside under its key, or the one under its key, unless the copy never had it
+                    // take away the row before: one set aside under its key, or the one under its key, unless the copy never had it
                     var before = Row(e.GetProperty("before"));
-                    var from = op == "d" ? key : KeyOf(e.GetProperty("key"), e.GetProperty("before"));
-                    if (t.Aside.TryGetValue(from, out var aside) && Same(aside, before)) t.Aside.Remove(from, out taken);
-                    else if (t.Written.Contains(from) && !(rows.TryGetValue(from, out var there) && Same(there, before))) { }
-                    else rows.Remove(from, out taken);
+                    var kept = Stored(before);
+                    if (op == "u") from = KeyOf(e.GetProperty("key"), e.GetProperty("before"));
+                    if (t.Aside.TryGetValue(from, out var aside) && aside.FindIndex(r => Same(r, kept)) is var i and >= 0)
+                    {
+                        taken = aside[i];
+                        aside.RemoveAt(i);
+                        // the one row that came onto the key in this transaction is before as well: which of the two left (a row of a heap that a MERGE
+                        // inserted onto the key of one alike that it deletes, or one inserted and deleted again on a key whose row the copy should not
+                        // have) the load tells, if this transaction made the key touched
+                        if (open && t.Came.GetValueOrDefault(from) == 1 && t.Mine.Contains(from) && rows.ContainsKey(from) && Same(t.Written[from], before))
+                        {
+                            load.Touched.Remove(from);
+                            t.Mine.Remove(from);
+                        }
+                    }
+                    else if (t.Written.TryGetValue(from, out var written) && !Same(written, before)) { } // the copy never had before
+                    else
+                    {
+                        rows.Remove(from, out taken);
+                        // a row this transaction wrote, while a load runs: a row alike that the copy lacks may be the one that left, so not its values
+                        if (open && t.Written.ContainsKey(from)) taken = null;
+                    }
                 }
                 if (op != "d")
                 {
-                    // a row that is there when another one arrives leaves later in the statement (rows that exchange their keys)
-                    if (rows.TryGetValue(key, out var under)) t.Aside.TryAdd(key, under);
-                    Put(rows, key, e.GetProperty("after"), taken ?? under);
-                    t.Written.Add(key);
+                    if (op == "c" || from != key)
+                    {
+                        // a row that is there when another one arrives leaves later in the transaction (rows that exchange their keys, a MERGE)
+                        if (rows.TryGetValue(key, out var under)) (t.Aside.TryGetValue(key, out var list) ? list : t.Aside[key] = []).Add(under);
+                        t.Came[key] = t.Came.GetValueOrDefault(key) + 1;
+                    }
+                    Put(rows, key, e.GetProperty("after"), taken);
+                    t.Written[key] = Row(e.GetProperty("after"));
+                    if (open && load.Touched.Add(key)) t.Mine.Add(key);
                 }
                 _position[stream] = position;
-                if (op != "d" && _loads.TryGetValue((db, table), out var load)) load.Touched.Add(key);
                 break;
             }
             case "r":
@@ -569,15 +611,20 @@ internal sealed class DocsConsumer
         return c != 0 ? c : a.Seq.CompareTo(b.Seq);
     }
 
-    /// <summary>The row as after, with the columns that are unavailable in it from <paramref name="keep"/>.</summary>
-    private static void Put(Dictionary<string, Dictionary<string, string>> rows, string key, JsonElement after, Dictionary<string, string>? keep)
+    /// <summary>The row as after, as the store keeps it, with the columns that are unavailable in it from <paramref name="keep"/> (none: they stay
+    /// unavailable).</summary>
+    private void Put(Dictionary<string, Dictionary<string, string>> rows, string key, JsonElement after, Dictionary<string, string>? keep)
     {
-        var row = Row(after);
+        var row = Stored(Row(after));
         if (keep is not null)
             foreach (var (column, value) in row.ToList())
                 if (Unavailable(value) && keep.TryGetValue(column, out var kept)) row[column] = kept;
         rows[key] = row;
     }
+
+    /// <summary>An image as the store keeps it.</summary>
+    private Dictionary<string, string> Stored(Dictionary<string, string> image) =>
+        image.ToDictionary(p => p.Key, p => Unavailable(p.Value) ? p.Value : _store(p.Value));
 
     private static Dictionary<string, string> Row(JsonElement image) => image.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetRawText());
 
