@@ -732,6 +732,59 @@ public class StreamVerifierTests
     }
 
     /// <summary>
+    /// The counterexample of the .NET 11 step (Verify run 2, <see cref="StreamVerifierProperties.Nothing_is_missed"/>, "dropped-l"), as a story. While
+    /// the table's first load runs, key 2 is left one where a row may not be (row 1 moved there and back, or two alike rows exchanged keys). Then one
+    /// transaction inserts a row on key 2 and moves row 5 onto it, and a row whose before image fits both leaves key 2 for 6. Each of the two images
+    /// shows a value the other does not (one is unavailable), so which of them left nobody can tell from the before image: the row that stays may be
+    /// either. The oracle took the last row that came for the one that left, and so the other one's values for known; the delete of the row that
+    /// stays (row 5, whose update had set b to 7, unavailable in its image) was then seen as a change the stream lost, in a correct stream. With the
+    /// two rows' values exchanged ("swapped", the same images after) taking the first row that came fails the same way. A before image that fits
+    /// neither is still seen. The verifier takes the row that was on the key when the other came for the one that leaves (as nats.md's recipe takes
+    /// the first row set aside that is the before image: SQL Server changes a row once in a statement and has the key unique at its end, so the row
+    /// that was there leaves before anything else happens on that key); swapped, it reports the delete as one of a row whose change is missing.
+    /// </summary>
+    [Theory]
+    [InlineData("in order", 0, 7, false, 0)]
+    [InlineData("swapped", 0, 7, false, 1)]
+    [InlineData("in order", 5, 5, true, 1)]
+    [InlineData("swapped", 5, 5, true, 1)]
+    public void Which_of_two_rows_alike_in_a_before_image_left_is_not_taken_for_known(string order, int a, int b, bool seen, int reported)
+    {
+        var db = new SimDb { Server = "srv", Name = "db" };
+        var t = new SimTable { Db = db, Schema = "dbo", Name = "t", Cols = [new SimCol("id", ColType.Int), new SimCol("a", ColType.Int), new SimCol("b", ColType.Int)], KeyCols = ["id"], KeyKind = 0 };
+        db.Tables.Add(t);
+        var (oracle, verifier, block, n) = (new Oracle(), new StreamVerifier(), 0x10, 0);
+        void Add(Ev e)
+        {
+            e.Id = e.IsChange ? $"{e.CommitLsn}:{e.Seq}" : $"m{n}";
+            oracle.Add(e);
+            verifier.Add(e.Subject, e.Payload, e.Id, (ulong)++n);
+        }
+        static string Json(int? v) => v is { } x ? x.ToString(CultureInfo.InvariantCulture) : "{\"unavailable\":true}";
+        static List<(string, string)>? Image(int id, int? a, int? b, bool none = false) => none ? null : [("id", Json(id)), ("a", Json(a)), ("b", Json(b))];
+        // seq > 0: in the transaction of the change before
+        void Change(char op, int key, List<(string, string)>? before, List<(string, string)>? after, int seq = 0)
+        {
+            if (seq == 0) block++;
+            var lsn = $"0000002A:{block:X8}:0001";
+            Add(new Ev { Table = t, Incarnation = "i1", Op = op, Key = [("id", Json(key))], Before = before, After = after, Lsn = lsn, CommitLsn = lsn, Seq = seq });
+        }
+        Add(new Ev { Table = t, Incarnation = "i1", Op = 'l', Snapshot = "L1", Phase = "begin" });
+        Change('u', 2, Image(1, 1, 1), Image(2, 1, 1));
+        Change('u', 1, Image(2, 1, 1), Image(1, 1, 1), seq: 1);
+        Change('c', 5, null, Image(5, 0, 0));
+        // the inserted row shows b, the moved one a (or the other way round); the row that leaves fits both
+        var (inserted, moved) = order == "in order" ? (Image(2, null, 0), Image(2, 0, null)) : (Image(2, 0, null), Image(2, null, 0));
+        Change('c', 2, null, inserted);
+        Change('u', 2, Image(5, 0, 0), moved, seq: 1);
+        Change('u', 6, Image(2, 0, 0), Image(6, 0, 0), seq: 2);
+        Change('d', 2, Image(2, a, b), null);
+        Change('c', 9, null, Image(9, 0, 0)); // the transaction before is over
+        Assert.True((oracle.Seen is not null) == seen, $"the oracle sees: {oracle.Seen ?? "nothing"}");
+        Assert.True(verifier.Differences == reported && verifier.Report().Tables.Single().ByKind[DifferenceKind.BeforeImage] == reported, verifier.Report().ToText());
+    }
+
+    /// <summary>
     /// Plays a story on a table whose first load runs meanwhile, to the oracle of <see cref="StreamVerifierProperties.Nothing_is_missed"/> and to the
     /// verifier alike. Transactions are parted by " / ", their changes by spaces: "c2x" inserts row 2 with v "x", "d2x" deletes it (its before image),
     /// "u5x>2x" changes row 5 "x" into row 2 "x"; "r2x" in place of a transaction is a row that load reads. Then that load ends, having read those rows,

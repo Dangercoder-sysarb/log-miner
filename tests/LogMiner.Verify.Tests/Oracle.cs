@@ -21,13 +21,23 @@ internal sealed class Oracle
     private sealed class Table
     {
         /// <summary>By key. More than one row on a key only inside a transaction (two rows of a heap exchanging keys).</summary>
-        public readonly Dictionary<string, List<Dictionary<string, string>>> Rows = new(StringComparer.Ordinal);
+        public readonly Dictionary<string, List<Row>> Rows = new(StringComparer.Ordinal);
         public readonly HashSet<string> Loads = new(StringComparer.Ordinal);
         /// <summary>Keys whose row may not be there: in the transaction that moved it onto a key nothing was known about, a row with its values
         /// left the key (two rows that exchange their keys, or one that moves there and on). Nobody can tell which; the next message of the key
         /// can.</summary>
         public readonly HashSet<string> Maybe = new(StringComparer.Ordinal);
         public bool Complete;
+    }
+
+    /// <summary>A row of the replica as what it may be: its values, or the values of each row it may be. When more than one of the rows that came onto
+    /// a key where one may not be fits the before image of one that leaves, which of them left nobody can tell: the one that stays may be any of
+    /// them, and only an image that none of them fits says something.</summary>
+    private sealed class Row(Dictionary<string, string> values)
+    {
+        public readonly List<Dictionary<string, string>> Ways = [values];
+        /// <summary>May this be the row the image is of?</summary>
+        public bool Fits(Dictionary<string, string> image) => Ways.Any(w => !Contradict(w, image));
     }
 
     private sealed class Db
@@ -89,7 +99,7 @@ internal sealed class Oracle
     private static bool Contradict(Dictionary<string, string> row, Dictionary<string, string> image) =>
         row.Any(c => image.TryGetValue(c.Key, out var v) && Contradict(c.Value, v));
 
-    private static Dictionary<string, string> Row(List<(string Name, string Json)> image) => image.ToDictionary(c => c.Name, c => Canonical(c.Json), StringComparer.Ordinal);
+    private static Dictionary<string, string> Values(List<(string Name, string Json)> image) => image.ToDictionary(c => c.Name, c => Canonical(c.Json), StringComparer.Ordinal);
     private static string Key(IEnumerable<string> values) => string.Join("\u0001", values.Select(Canonical));
 
     public void Add(Ev e)
@@ -119,13 +129,13 @@ internal sealed class Oracle
         {
             EndTransaction(db);
             if (e.Key is null) return;
-            var (key, row) = (Key(e.Key.Select(k => k.Json)), Row(e.After!));
+            var (key, row) = (Key(e.Key.Select(k => k.Json)), Values(e.After!));
             if (t.Rows.TryGetValue(key, out var has))
             {
-                if (Contradict(has[0], row)) See($"a row of a load differs: {e}", chain: false);
+                if (!has[0].Fits(row)) See($"a row of a load differs: {e}", chain: false);
             }
             else if (t.Complete) See($"a row of a load that a complete replica lacks: {e}", chain: false);
-            t.Rows[key] = [row];
+            t.Rows[key] = [new Row(row)];
             t.Maybe.Remove(key);
             return;
         }
@@ -144,11 +154,11 @@ internal sealed class Oracle
         var leaves = e.Op == 'd' || kb != ka; // the key of the before image has one row less
         if (e.Before is not null)
         {
-            var before = Row(e.Before);
+            var before = Values(e.Before);
             if (t.Rows.TryGetValue(kb, out var rows) && rows.Count > 0)
             {
                 var mayBe = t.Maybe.Contains(kb) && db.MovedOnto.Contains((t, kb)); // a row came onto one that may not be there, the first of the rows
-                if (leaves && db.MovedOnto.Contains((t, kb)) && !Contradict(rows[^1], before) && (!mayBe || !Contradict(rows[0], before)))
+                if (leaves && db.MovedOnto.Contains((t, kb)) && rows[^1].Fits(before) && (!mayBe || rows[0].Fits(before)))
                 {
                     // the row that came onto this key in this transaction leaves again, or one alike that was there unseen (or may not be there)
                     // does: whether a row stays here nobody can tell (two rows that exchange their keys in one statement, or one that moves there
@@ -161,14 +171,24 @@ internal sealed class Oracle
                 }
                 else
                 {
-                    // the row this is the before image of; if none is, the stream said something else about this row before. Where rows came onto
-                    // one that may not be there, one that came if it can be: that one is there (had the one that may not be there left while two
-                    // came, two would stay)
-                    var came = mayBe ? rows.FindLastIndex(r => !Contradict(r, before)) : -1;
-                    var which = came > 0 ? came : rows.FindIndex(r => !Contradict(r, before));
+                    // the row this is the before image of; if none is, the stream said something else about this row before. The first that is: a
+                    // row that was on the key when another came leaves before anything else happens to the key (nats.md: the row set aside that is
+                    // the before image is taken first). Where rows came onto one that may not be there, one that came if it can be: that one is
+                    // there (had the one that may not be there left while two came, two would stay)
+                    var came = mayBe ? rows.FindLastIndex(r => r.Fits(before)) : -1;
+                    var which = came > 0 ? came : rows.FindIndex(r => r.Fits(before));
                     if (which < 0 && db.OntoUnknown.Remove((t, kb))) { which = -2; db.MovedOnto.Remove((t, kb)); db.Spent.Add((t, kb)); } // the row that was there unseen
                     else if (which < 0) { See($"a before image differs: {e}", chain: true); which = rows.Count - 1; }
-                    if (which >= 0) rows.RemoveAt(which);
+                    if (which >= 0)
+                    {
+                        var left = rows[which];
+                        rows.RemoveAt(which);
+                        // Of the rows that came, which left is not told here when more than one fits the image: each that stays may be the one that
+                        // left, and only an image none of them fits says something. (The last that came was taken for the one that left, and so the
+                        // values of the other for known: a correct stream was seen to differ at that row's next change. Found by Nothing_is_missed;
+                        // the first that came fails the same way when the two rows' values are exchanged.)
+                        if (came > 0) foreach (var r in rows.Where(r => r.Fits(before)).ToList()) r.Ways.AddRange(left.Ways);
+                    }
                     if (mayBe && which == 0)
                     {
                         // the row that may not have been there was, and it is what left: the one that came stays
@@ -217,7 +237,7 @@ internal sealed class Oracle
                 // the row there may not be: if it is, it leaves next, with its values (it is the first row of the key)
                 db.MovedOnto.Add((t, ka));
             }
-            rows.Add(Row(e.After));
+            rows.Add(new Row(Values(e.After)));
             db.Touched.Add((t, ka));
         }
     }
@@ -253,7 +273,7 @@ internal sealed class Oracle
             foreach (var (key, rows) in t.Rows)
             {
                 if (!truth.TryGetValue(key, out var row)) { if (!t.Maybe.Contains(key)) See($"the replica has a row {key} that {table.Name} does not have", chain: false); }
-                else if (Contradict(rows[0], row)) See($"the replica's row {key} is not that of {table.Name}", chain: false);
+                else if (!rows[0].Fits(row)) See($"the replica's row {key} is not that of {table.Name}", chain: false);
             }
             if (t.Complete && truth.Keys.FirstOrDefault(k => !t.Rows.ContainsKey(k)) is { } missing) See($"a complete replica lacks row {missing} of {table.Name}", chain: false);
         }
