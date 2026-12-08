@@ -902,6 +902,16 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
 
 * **Resume and failure:** the resume key advances only after the sink acknowledges a chunk's rows. Any fault re-reads the
   chunk, and snapshot rows are idempotent upserts. Snapshot rows never move the stream checkpoint.
+* **Read again where the changes cannot say which row stays:** when a transaction in [L, H) brought a row onto a key and a row left that key later
+  in it, the chunk is read again (as for a change whose key is not known). On a heap, two rows alike that exchange their keys publish what one row
+  moved there and back publishes, an alike shift what one row moved on twice, a `MERGE` that inserts (or moves) a row alike the one it deletes what an
+  insert (a move) deleted again: a consumer whose copy lacked the rows ended without one, and nothing said so (a review of heapkey; before, the
+  consumer recipe said only the alike exchange could not be told). Read again, the chunk's rows come after those changes. Only where the key is
+  among the chunk's rows, or the transaction shows a key that is not the clustered index (a `u` that moves a row, or a second row arriving on a key
+  before one left it, where the key may have been empty when the chunk was read): inserts and deletes of keys the chunk did not read, the usual way
+  of a clustered key, never hold a load up. A table where such transactions commit during every chunk's reading would not get on, as for changes
+  whose key is not known (`LoadChunkTests`; *measured* in `KeyChangeTests`: the first loads of the heap and of the table clustered on another column
+  are read again, those of the clustered key and of the unique column not).
 * **Errors:** a failing chunk read (lock timeout, dropped table) never faults the stream. The load retries with backoff and
   fails on its own after 5 consecutive failures (about half an hour of what the server reports: locks, deadlocks, maintenance). A load that
   did not deliver everything is an error in the log, not information.
@@ -920,30 +930,71 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
 * **Load:** every row of a historical load must be the row the stream has built, what the load does not mention must not be there, and its count must
   arrive. So requesting a load compares the whole table with the stream, at its place in the stream, without stopping the writers.
 * Rows are kept as hashes (100-260 bytes each in that test), exit code 1 for any difference.
-* *Measured* end to end (`StreamVerificationTests`: SQL Server, engine, NATS; writers, key changes, rollbacks, a column added, a restart, three loads):
-  5,507 messages, all three tables verified; **600 of 600** events taken away one at a time are noticed.
+* *Measured* end to end (`StreamVerificationTests`: SQL Server, engine, NATS; writers, key changes of clustered keys, rollbacks, a column added, a
+  restart, three loads): 5,507 messages, all three tables verified; **600 of 600** events taken away one at a time are noticed.
+* *Measured* on the streams of `KeyChangeTests` (the capture and the encoder over SQL Server with TDE on; the stream as handed to the sink, not
+  through NATS): key changes of a heap and of a table clustered on another column, each with a nonclustered primary key (`u` with two keys: one row,
+  two rows exchanging keys, two alike rows doing so, a key changed and changed back, an insert whose key changes, a shift; a `MERGE` that moves a
+  row onto, or inserts one on, the key of a row it deletes), beside the same on a clustered key, a unique column that is not the key and off-row
+  values. Every table verified, no difference: from a copy built through the stream, from rows the stream never saw changed before the first load,
+  and changed while the first load read them; each of the 58 changes of the first taken away one at a time is noticed. Two false differences were
+  found on these streams. With the "may not be there" state below taken out (9baae53 reverted for one run), the stream of the last gives a false
+  `LoadRowNotInStream` for the row that alike rows exchanged onto, on the heap and on the other table: that state is what keeps it clean. And the
+  `MERGE` that inserts a row onto key 2 before it deletes the row that had it (a hash join) gave, on rows the stream never saw, a false `BeforeImage`
+  for that delete and then a false `LoadRowNotInStream` for row 2: the verifier allowed for a row that may be there unseen only after a `u` onto a
+  key nothing was known about, not after a `c` (138aaa9; tests in `StreamVerifierTests` that fail before).
 * About 120,000 messages/s from a local NATS server and 82 bytes per row of five columns (*measured*, a million rows).
 * It cannot tell: what happened before a table's first whole load, tables without a key, a lost update that a later one hides in columns that are
   unavailable or were retyped in between, a delete that is missing at the very end of the stream (reported as undecided until the next message). Nor,
-  before a table's first whole load has ended, whether a row stays on a key that a row moved onto while a row with the same values left it in the same
-  transaction: two rows that exchange their keys in one statement, and one row that moves there and on in two, publish the same changes, and a load
-  that runs meanwhile drops both rows (the transaction changed them). That one row is kept as one that may not be there until a load reads its key, a
-  change says which, or a load ends without either; a lost delete or insert of it in between shows only if a value differs. The doubt arises once for
-  each row that comes onto the key: a further row that leaves it, a row that comes and leaves as itself, and a before image of neither row show as they
-  did before. (Before, the row was taken for gone and the next load's row reported as a missing insert: found by the property tests. A review then
-  found that every row leaving the key raised the doubt again, and that a row coming onto such a key was taken for one onto a key nothing was known
-  about, so a loss there passed without a word; the property's oracle did the same.) It may
-  report too much: when the first message the stream still holds is in the middle of a replay, for DDL that changes a value's text but not its JSON
-  kind, for a column dropped and added again. A renamed table is another table.
-* **Open** (read from the code, not measured): the verifier and its tests take an update that moves a row to another key (a `u` with two keys) as
-  something the stream can carry: a heap, or a table clustered on other columns, with a nonclustered primary key, where `TransactionAssembler` makes
-  a `u` of a replicated whole-row `LOP_MODIFY_ROW` whatever its key. [nats.md](nats.md#operations) says a key change arrives as a delete and an
-  insert, measured for a clustered key (`experiments/01-update-logging.sql`); a heap's column that is in no unique index is a `LOP_MODIFY_ROW`
-  (`experiments/28b-adr-undo.sql`). How SQL Server logs a change of a nonclustered primary key of a CDC table, and in which order for several rows in
-  one statement, was not measured. If it is a `u`, a consumer that follows nats.md (`u: upsert after`) keeps the row under its old key too. If it is a
-  delete and an insert per row (`d 1, c 2` while row 2 is still there, then `d 2, c 1`), the verifier has the same blind spot as above for an insert,
-  and does not handle it: it leaves no row that may not be there for a `c`, so alike rows exchanged that way before a first load ends would still be
-  reported as a missing insert by the next load (shown on a stream written by hand; no test keeps it while the form is not known to occur).
+  before a table's first whole load has ended, whether a row stays on a key that a row moved onto while a row with the same values left it in the
+  same transaction: two rows that exchange their keys in one statement, and one row that moves there and on in two, publish the same changes
+  (*measured*, `KeyChangeTests`), and a load that runs meanwhile drops both rows (the transaction changed them). That one row is kept as one that may
+  not be there until a load reads its key, a change says which, or a load ends without either; a lost delete or insert of it in between shows only
+  if a value differs. The doubt arises once for each row that comes onto the key: a further row that leaves it, a row that comes and leaves as
+  itself, and a before image of neither row show as they did before. (Before, the row was taken for gone and the next load's row reported as a
+  missing insert: found by the property tests. A review then found that every row leaving the key raised the doubt again, and that a row coming
+  onto such a key was taken for one onto a key nothing was known about, so a loss there passed without a word; the property's oracle did the same.)
+  A row inserted onto a key nothing was known about may have a row there unseen whose own change follows in the transaction (a `MERGE` on a heap
+  logs that insert first: 138aaa9), but a row alike that leaves is the one inserted, not one that may not be there: a `MERGE` that deletes a row
+  alike the one it inserts on its key is reported as a missing insert at the next load, or at once (a `BeforeImage` or a `RowNotThere`) when the
+  transaction changes the row it inserted again (false differences, chosen over the loss that keeping the row hid). *Measured* once, in
+  `KeyChangeTests` with the first load reading while that `MERGE` committed on rows the stream never saw, before a load read such a chunk again: a
+  false `LoadRowNotInStream` for the row at the next load, on the heap and on the other table; with the chunk read again the first load reads the
+  row while the state is not complete, and nothing is reported. And once the
+  stream has said who was on such a key in a transaction (the row unseen left, also before any row came; the row that came left as itself; or the
+  row the stream had there left), nothing unseen is supposed there again in it, and while no row is on it the key is empty: a before image of a row
+  there is a `RowNotThere`, as in a complete state. That costs an entry per key a row left until the transaction ends, only while the state is not
+  complete (71 bytes per key, *measured*: a delete of a million rows the stream never showed holds 68 MB until its transaction ends). Not in the
+  first transaction of a database in the stream when nothing of the database came before it: its beginning may be gone (the stream's head cut
+  inside it), and a row may have come onto such a key in the part that is gone. (The first two were found with the merge of 138aaa9 into the
+  corrections above, the second for a move too: a before image of no row that can be there passed, or showed only at the next load as another
+  kind, and a lost insert on a key that can hold no row passed without a word. A review of heapkey found the same where the row unseen left before
+  a row came, and that a before image on a key the transaction had emptied passed, or with the first load running was settled by the next load's
+  row; `StreamVerifierTests`.) Still not told: a key the stream emptied in an earlier transaction is
+  taken for one nothing is known about, so a change lost on it before a row is inserted or moved there can pass (an insert there was a
+  `BeforeImage` before 138aaa9; `A_change_lost_on_a_key_emptied_in_an_earlier_transaction_is_not_told_before_a_first_load_ends`). Telling it
+  would take remembering every emptied key until a load ends, without bound on a table that gets no load. It may report too much: for the `MERGE`
+  above, when the first message the stream still holds is in the middle of a replay, for DDL that changes a value's text but not its JSON kind,
+  for a column dropped and added again. A renamed table is another table.
+* **Measured** (open until now: the verifier and its tests took an update that moves a row to another key, a `u` with two keys, for something the
+  stream carries, while [nats.md](nats.md#operations) said a key change arrives as a delete and an insert, measured for a clustered key only): a
+  change of a primary key that is not the clustered index is a `u` with two keys. SQL Server logs it as one `LOP_MODIFY_ROW` of the whole row in
+  place (offset 0, both images; the primary key's index gets a ghost delete and an insert), which `TransactionAssembler` makes a `u`
+  (`experiments/43-heap-key-change.sql`: CU28 on Linux, TDE off, CDC's capture job running). `KeyChangeTests` runs the cases through the capture with
+  TDE on (CU28 on Linux) and asserts every message: on a heap and on a table clustered on another column, one row is `u 1>5`; two rows exchanging
+  their keys in one statement are `u 1>2` while row 2 is still there, then `u 2>1`; two rows alike in every other column the same; a key changed and
+  changed back in two statements of one transaction the same messages; an insert whose key changes `c 3, u 3>6`; a shift `u 1>2, u 2>3, u 3>4`. A
+  clustered key gives `d 1, c 5` for one row, and for an exchange two `u` that keep their keys (with equal images for alike rows). Nothing stopped
+  the capture or failed to decode. A consumer that followed nats.md (`u: upsert after`) kept the row under its old key too; nats.md now gives a rule
+  that the test shows right in every case on a copy that holds the table's rows, also written as the tests' `DocsConsumer`, and, with the load
+  reading a chunk again where a row came onto a key and left it, on a copy that lacked them once the load has ended. (A review found that the rule
+  gave a row inserted, or moved where nothing was taken away, the off-row values of the row under its key; that more than the alike exchange cannot
+  be told before a copy is whole; that a stale row a gap left stayed through its load when a row alike was inserted and deleted on its key; and that
+  its comparison needs like with like. Fixed with tests that fail before: `DocsConsumerTests`, `LoadChunkTests`, the alike and off-row cases of
+  `KeyChangeTests`.) The other form 46e1d8a considered, an insert onto a key whose row is still there and leaves later in the
+  transaction, did not come from the key changes; it does from a `MERGE` on a heap that inserts first (a hash join:
+  `experiments/43b-merge-onto-a-deleted-rows-key.sql`; `c 2, d 2` in `KeyChangeTests`), and the blind spot 46e1d8a described for a `c` was real:
+  fixed in 138aaa9 (above).
 
 ## 5. Self-test: is this SQL Server build understood?
 The log's format is not a documented interface. Before capturing, the service proves once per (SQL Server version, miner build) that it
@@ -995,6 +1046,9 @@ only; `tests/Shared/Blocking.cs` is the one place that blocks on asynchronous co
 | `ServiceTests` (integration) | the real `logminer.exe`: no NATS at boot, lease killed, NATS stopped, state database offline, a captured database offline, every session killed → the same process delivers everything; killed and started again; a standby takes over; heartbeats of every database, `/metrics`, a faulted database counted stale and named in the health line; heartbeats behind a spool, off with `AckOn=Spooled` |
 | `SelfTestTests` (integration) | passes here, leaves nothing behind, never drops a database it did not create |
 | `StreamVerificationTests` (integration) | tables against the stream, end to end, with `logminer-verify`: nothing differs, and every event that is taken away is noticed |
+| `KeyChangeTests` (integration) | **key changes as published**, TDE on: a heap and a table clustered on another column, with a nonclustered primary key, publish a `u` with two keys (one row, an exchange, alike rows, changed and changed back, an insert whose key changes, a shift, also alike), a clustered key a delete and an insert, or `u`s that keep their keys; a `MERGE` on a heap can put a row on a key before the row there leaves (`c 2, d 2`, also alike; with a `varchar(max)` column a loop join does, a hash join deletes first); every message asserted. Each way of applying them to a copy against the table: only the rule of nats.md is right in every case on a whole copy (a row a `MERGE` inserts has its off-row value not known until a load; the other rules gave it the deleted row's); with the first load reading while the rows change, the heap's and the other table's chunks are read again and the rule is right at its end; `logminer-verify` finds no difference and every change taken away |
+| `LoadChunkTests` | when a chunk of a load is read again: a row came onto a key and a row left it in one transaction committed while the chunk was read, where the key is among the chunk's rows or the transaction moved a row (or brought two onto a key); never for inserts and deletes of keys the chunk did not read |
+| `DocsConsumerTests` (no server) | the consumer of nats.md on streams by hand: a value not in the log only from the row taken away; a stale row through its load when a row alike is inserted and deleted on its key; every row a row arrives on set aside; no value from a row the transaction wrote while a load runs; a typed store compares like with like |
 | `StreamVerifierProperties` | the verifier against simulated tables, streams and losses |
 | `SqlStateStoreTests` (integration) | checkpoints round trip; standby takes over when the active instance dies; a fenced instance cannot overwrite |
 | `FormatGoldenTests` | message ids, headers, the JSON envelope, spool records (of both layouts) and checkpoints as literal bytes and strings: taken before the sink and source seams were cut, unchanged since |

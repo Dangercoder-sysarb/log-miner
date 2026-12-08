@@ -225,7 +225,8 @@ in the de-duplication; the miner's ids are ASCII.
 ## Consuming
 
 Use the same rules as for the NATS stream ([nats.md](nats.md#writing-a-consumer)): per database incarnation keep a position, the last
-`(commit_lsn, seq)` applied, store it with what you applied, and pass over what is at or below it. What differs is how to read the rows:
+`(commit_lsn, seq)` applied, store it with what you applied (and the recipe's state of the transaction it is in), and pass over what is at or
+below it. What differs is how to read the rows:
 
 - **Per key, a cursor per key.** With the default `PartitionKey` the key is the database:
 
