@@ -16,7 +16,7 @@ public sealed class VerifierOptions
     /// <summary>Compare the number of rows a load announces at its end with the rows that arrived.</summary>
     public bool CheckLoadRows { get; init; } = true;
     /// <summary>Keys the stream emptied that are remembered per table until a load of it ends, so that a change lost on one before a row comes there
-    /// shows (about 40 bytes each, measured). A table that empties more is not fully checked from there until a load of it ends, and says so in a
+    /// shows (37 bytes each, measured with int keys). A table that empties more is not fully checked from there until a load of it ends, and says so in a
     /// note and in its verdict. 0: none are remembered.</summary>
     public int EmptiedKeys { get; init; } = 1_000_000;
 }
@@ -235,8 +235,10 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
                     // The key is empty, and nothing unseen may be there until the transaction ends: the row the stream had left (while the state is
                     // not complete: an entry per such key until then), the row inserted left as itself, or the row that came left as itself, so the
                     // one that may not be there was not (it would have had to leave when this one came). A row the stream had that the one that came
-                    // displaced still has to leave
-                    if (displaced is null ? !t.Complete : displaced.MayBeThere) Spend(t, kb);
+                    // displaced still has to leave. Where the row inserted left as itself, a row unseen alike may have left instead (a MERGE on a heap
+                    // that deletes a row alike the one it inserts on its key): after the transaction the key is not known to be empty
+                    if (displaced is { Was: Waiting.Unseen, Inserted: true }) Spend(t, kb, Displaced.SpentByInserted);
+                    else if (displaced is null ? !t.Complete : displaced.MayBeThere) Spend(t, kb);
                 }
             }
             else if (displaced is { Known: true } or { MayBeThere: true })
@@ -314,8 +316,9 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
             {
                 if (d.Value.Known) Count(t, DifferenceKind.RowAlreadyThere, d.Key, d.Value.Position, d.Value.Sequence);
                 // the stream said who was on the key and no row is there: in a state that is not complete it is still known to be empty, unless the
-                // transaction's beginning may not be in the stream (a row may have come there in the part that is gone)
-                else if (d.Value.Was == Waiting.Spent && !t.Complete && !db.PendingHead && t.Rows.Find(d.Key, RowStore.Hash(d.Key)) < 0) Emptied(t, d.Key, sequence);
+                // transaction's beginning may not be in the stream (a row may have come there in the part that is gone), or the row that left may
+                // have been one unseen alike the row inserted there (SpentByInserted)
+                else if (ReferenceEquals(d.Value, Displaced.Spent) && !t.Complete && !db.PendingHead && t.Rows.Find(d.Key, RowStore.Hash(d.Key)) < 0) Emptied(t, d.Key, sequence);
             }
             t.Displaced = null;
         }
@@ -352,9 +355,9 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
     }
 
     /// <summary>The stream has said who was on the key in this transaction: nothing more may be there unseen until it ends.</summary>
-    private static void Spend(TableState t, ReadOnlySpan<byte> key)
+    private static void Spend(TableState t, ReadOnlySpan<byte> key, Displaced? how = null)
     {
-        (t.Displaced ??= new Dictionary<byte[], Displaced>(Bytes.Comparer)).GetAlternateLookup<ReadOnlySpan<byte>>()[key] = Displaced.Spent;
+        (t.Displaced ??= new Dictionary<byte[], Displaced>(Bytes.Comparer)).GetAlternateLookup<ReadOnlySpan<byte>>()[key] = how ?? Displaced.Spent;
         if (!t.Db.Pending.Contains(t)) t.Db.Pending.Add(t);
     }
 
@@ -822,6 +825,10 @@ internal sealed record Displaced(Waiting Was, int Shape, byte[] Cells, string Po
     /// <summary>One for every spent key: it carries nothing of its own (an entry per key a row left, in a transaction of a table that is not complete,
     /// is what a large delete holds until it ends).</summary>
     public static readonly Displaced Spent = new(Waiting.Spent, -1, [], "", 0);
+    /// <summary>Spent as <see cref="Spent"/>, by a row inserted onto a key nothing was known about that left with its values: taken for the row inserted
+    /// until the transaction ends, though a row unseen alike may have left instead (a MERGE on a heap that deletes a row alike the one it inserts on its
+    /// key, measured in KeyChangeTests: the table keeps the row inserted). So after the transaction the key is not known to be empty.</summary>
+    public static readonly Displaced SpentByInserted = new(Waiting.Spent, -1, [], "", 0) { Inserted = true };
     public bool Known => Was == Waiting.Known;
     /// <summary>A row that may have been on the key, and may leave yet: if it does not, nothing was deleted.</summary>
     public bool MayBeThere => Was is Waiting.Unseen or Waiting.Maybe;

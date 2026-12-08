@@ -929,7 +929,9 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
 * **Chain:** the before image of every update and delete must be the row as the stream left it; an inserted key must not be there.
 * **Load:** every row of a historical load must be the row the stream has built, what the load does not mention must not be there, and its count must
   arrive. So requesting a load compares the whole table with the stream, at its place in the stream, without stopping the writers.
-* Rows are kept as hashes (100-260 bytes each in that test), exit code 1 for any difference.
+* Rows are kept as hashes (100-260 bytes each in that test), exit code 1 for any difference. Before a table's first load has ended, so are the keys
+  the stream emptied (below): 36.8 bytes per key (*measured*, a million `int` keys deleted while the first load ran), at most `--emptied-keys` per
+  table (1,000,000 by default: about 37 MB).
 * *Measured* end to end (`StreamVerificationTests`: SQL Server, engine, NATS; writers, key changes of clustered keys, rollbacks, a column added, a
   restart, three loads): 5,507 messages, all three tables verified; **600 of 600** events taken away one at a time are noticed.
 * *Measured* on the streams of `KeyChangeTests` (the capture and the encoder over SQL Server with TDE on; the stream as handed to the sink, not
@@ -945,7 +947,13 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
   key nothing was known about, not after a `c` (138aaa9; tests in `StreamVerifierTests` that fail before).
 * About 120,000 messages/s from a local NATS server and 82 bytes per row of five columns (*measured*, a million rows).
 * It cannot tell: what happened before a table's first whole load, tables without a key, a lost update that a later one hides in columns that are
-  unavailable or were retyped in between, a delete that is missing at the very end of the stream (reported as undecided until the next message). Nor,
+  unavailable or were retyped in between, a delete that is missing at the very end of the stream (reported as undecided until the next message), a
+  change lost on a key it emptied while a table that emptied more keys before its first load ended than it remembers was not fully checked (it
+  says so, below). A load whose begin marker is not in the stream (lost, or begun before the stream's first message: it cannot tell which) compares
+  nothing at its end and makes no state complete, as nats.md's recipe ignores such an end; its rows are still compared with the rows the state has,
+  so a delete it would have shown waits for the next whole load: a comparison is lost, not an event (the report counts such ends,
+  `loads_without_begin`; `A_load_whose_begin_is_lost_compares_nothing_at_its_end_and_the_next_load_does`). A begin lost when a load starts over
+  leaves the first begin of that load open, and its end compares since then, which takes in more than the lost begin would have. Nor,
   before a table's first whole load has ended, whether a row stays on a key that a row moved onto while a row with the same values left it in the
   same transaction: two rows that exchange their keys in one statement, and one row that moves there and on in two, publish the same changes
   (*measured*, `KeyChangeTests`), and a load that runs meanwhile drops both rows (the transaction changed them). That one row is kept as one that may
@@ -970,10 +978,20 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
   corrections above, the second for a move too: a before image of no row that can be there passed, or showed only at the next load as another
   kind, and a lost insert on a key that can hold no row passed without a word. A review of heapkey found the same where the row unseen left before
   a row came, and that a before image on a key the transaction had emptied passed, or with the first load running was settled by the next load's
-  row; `StreamVerifierTests`.) Still not told: a key the stream emptied in an earlier transaction is
-  taken for one nothing is known about, so a change lost on it before a row is inserted or moved there can pass (an insert there was a
-  `BeforeImage` before 138aaa9; `A_change_lost_on_a_key_emptied_in_an_earlier_transaction_is_not_told_before_a_first_load_ends`). Telling it
-  would take remembering every emptied key until a load ends, without bound on a table that gets no load. It may report too much: for the `MERGE`
+  row; `StreamVerifierTests`.) A key the stream emptied stays known to be empty after its transaction, until a row comes there or a load of the
+  table ends (the state is then complete): a change of a row on it is a `RowNotThere`, a load's row there a `LoadRowNotInStream`, and a row that
+  comes onto it has no row unseen beside it (the owner's decision of 2026-12-08; before, such a key was taken for one nothing is known about, so a
+  change lost on it before a row was inserted or moved there passed, and with a load running was settled by the next load's row;
+  `A_change_lost_on_a_key_emptied_in_an_earlier_transaction_is_told_before_a_first_load_ends`). Not where it was emptied in the first transaction
+  of a database in the stream, as above; nor where a row inserted onto a key nothing was known about left again with its values in the
+  transaction, since a row unseen alike may have left instead (the `MERGE` above) and the table then keeps the row it inserted (*measured*: on the
+  real streams of `KeyChangeTests`, where the first load reads that chunk again after the `MERGE`, remembering such a key gave a false
+  `LoadRowNotInStream` on the heap and on the other table), so a change lost on such a key in a later transaction, before a load ends, passes as
+  before (`A_key_where_a_row_inserted_left_with_its_values_is_not_remembered_as_emptied`). That memory is bounded per table (`--emptied-keys`, 1,000,000 by default; the memory above). A table that
+  would remember more remembers none until a load of it ends and says so at once (a note, on standard error too); its verdict is `cannot be
+  verified`, "not fully checked from stream sequence X to Y", for the rest of the run, also after loads that compared clean, since a change lost in
+  that part may never show; `--strict` exits 3 for it, as for a table without a key, and without `--strict` the exit code is 0 as for any table that
+  is not verified. It may report too much: for the `MERGE`
   above, when the first message the stream still holds is in the middle of a replay, for DDL that changes a value's text but not its JSON kind,
   for a column dropped and added again. A renamed table is another table.
 * **Measured** (open until now: the verifier and its tests took an update that moves a row to another key, a `u` with two keys, for something the

@@ -981,6 +981,25 @@ public class StreamVerifierTests
     }
 
     /// <summary>
+    /// After that MERGE (<see cref="A_MERGE_that_inserts_a_row_alike_one_unseen_it_deletes_is_reported_as_a_difference"/>) the table keeps the row it
+    /// inserted, though inside the transaction it is taken for gone. So the key is not remembered as one the stream emptied: the first load's row there
+    /// and a later change of that row are no differences. Found on the real streams of KeyChangeTests (the first load reading while that MERGE
+    /// committed on rows the stream never saw: the chunk is read again and its row 2 came after the MERGE), where remembering the key gave a false
+    /// LoadRowNotInStream on the heap and on the other table. The cost: a change lost on such a key in a later transaction, before a load of the
+    /// table ends, passes as it did before keys were remembered ("not told").
+    /// </summary>
+    [Theory]
+    [InlineData("c2x d2x / r2x", "2x")]
+    [InlineData("c2x d2x / u2x>2y", "2y")]
+    [InlineData("c2x d2x / c2a d2b", "2a")] // not told: the insert of 2b in between is lost
+    [InlineData("c2x d2x / d2x", "")]       // not told: the insert of 2x again is lost, or the MERGE's row is there and this is its delete
+    public void A_key_where_a_row_inserted_left_with_its_values_is_not_remembered_as_emptied(string story, string table)
+    {
+        var (seenFirst, first, seen, last, text) = Play(story, table);
+        Assert.True(seenFirst is null && seen is null && first.Differences == 0 && last.Differences == 0 && last.Verdict == Verdict.Verified, text);
+    }
+
+    /// <summary>
     /// A key the stream emptied in an earlier transaction, before a table's first load has ended, is known to be empty until a row comes there (the
     /// owner's decision of 2026-12-08: remembered, up to a limit that is said aloud, <see cref="A_table_that_empties_more_keys_than_are_remembered_is_not_fully_checked_and_never_verified"/>).
     /// So a change lost on it before a row is inserted (138aaa9) or moved (9baae53) there shows: a delete of another row than the one inserted is a

@@ -63,6 +63,10 @@ internal sealed class Oracle
         /// may not be there), or a row left the key and none is there (also a row the replica never had). Nothing more may be there unseen, and
         /// without a row in the replica the key is empty.</summary>
         public readonly HashSet<(Table, string)> Spent = [];
+        /// <summary>Keys of <see cref="Spent"/> whose row left where a row was inserted while nothing was known about the key: the row that left may have
+        /// been one there unseen alike the row inserted (a MERGE on a heap that inserts first), so the key is not known to be empty after the transaction
+        /// (within it the row that left is taken for the one inserted).</summary>
+        public readonly HashSet<(Table, string)> Unsure = [];
         /// <summary>0 before the database's first message, 1 in its first transaction when that came first (its beginning may not be in the stream,
         /// so what it emptied is not known to be empty), 2 after.</summary>
         public int Head;
@@ -125,6 +129,7 @@ internal sealed class Oracle
             db.OntoUnknown.Clear();
             db.MovedOnto.Clear();
             db.Spent.Clear();
+            db.Unsure.Clear();
         }
         if (e.Op is 'l' or 'r') db.Head = 2;
         if (e.Op == 'l')
@@ -224,7 +229,11 @@ internal sealed class Oracle
                         t.Maybe.Remove(kb);
                         // a row left the key and none is there: nothing unseen may be there until the transaction ends (the row it had, the one
                         // inserted, or the one that came and left as itself)
-                        if (leaves) { db.OntoUnknown.Remove((t, kb)); db.Spent.Add((t, kb)); }
+                        if (leaves)
+                        {
+                            if (db.OntoUnknown.Remove((t, kb))) db.Unsure.Add((t, kb));
+                            db.Spent.Add((t, kb));
+                        }
                     }
                 }
             }
@@ -273,7 +282,8 @@ internal sealed class Oracle
         }
         if (!db.AtHead)
             foreach (var (t, key) in db.Spent)
-                if (!t.Complete && !t.Rows.ContainsKey(key)) t.Empty.Add(key);
+                if (!t.Complete && !t.Rows.ContainsKey(key) && !db.Unsure.Contains((t, key))) t.Empty.Add(key);
+        db.Unsure.Clear();
         db.Touched.Clear();
         db.OntoUnknown.Clear();
         db.MovedOnto.Clear();

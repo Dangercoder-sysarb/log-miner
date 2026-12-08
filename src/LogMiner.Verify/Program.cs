@@ -31,7 +31,7 @@ internal static class Program
                               key, or not fully checked)
           --examples          examples kept per table and kind of difference
           --replay-window     message ids of load rows remembered per database to pass over repeats (0: none)
-          --emptied-keys      keys the stream emptied before a load of a table ended that are remembered per table (about 40 bytes each); a
+          --emptied-keys      keys the stream emptied before a load of a table ended that are remembered per table (37 bytes each); a
                               table that empties more is not fully checked until a load of it ends, and is never reported as verified
           --ignore-load-rows  do not compare the number of rows a load announces with the rows that arrived
           exit code: 0 no difference, 1 differences, 2 usage or connection
