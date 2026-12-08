@@ -293,6 +293,126 @@ public class GapTests
         Assert.Empty(h.JournalDiff());
     }
 
+    /// <summary>
+    /// A database taken on without a position (as the engine starts it) publishes an insert before a position that has it is saved; the row is deleted; then
+    /// the stream faults or the process ends, and the log is backed up, released by someone else first (sp_repldone @reset = 1, as a DBA does when the log is
+    /// full) or not. Found with the pipeline model: the fault went back to wherever the log began by then, the new process to wherever SQL Server said then,
+    /// and the delete was lost without a gap. The start point is saved before anything is published, and reading again from it notices what is gone; an
+    /// ordinary log backup loses nothing and is no gap.
+    /// </summary>
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public async Task What_was_published_before_a_position_was_saved_and_then_released_by_someone_else_is_a_gap(bool processEnds, bool releasedByOthers)
+    {
+        await using var h = await CaptureHarness.CreateAsync(Ddl, ["t"]);
+        await h.StartAsTheEngineDoesAsync();
+        await h.CheckpointAsync(); // the start point (the engine saves it within a checkpoint interval; before, there was nothing to save yet)
+        await InsertAsync(h, 1);
+        await h.PumpAllAsync();
+        Assert.Single(h.Events());
+        Assert.True(((await h.Store.LoadAsync(h.Db, CancellationToken.None))?.LastCommitLsn ?? default) < h.Capture.AcknowledgedCommit, "the premise: published, and no saved position has it");
+        await h.DmlAsync("d", 1, "DELETE dbo.t WHERE id = 1;");
+        var deleted = Lsn.Parse((string)(await Scalar(h, "SELECT log_end_lsn FROM sys.dm_db_log_stats(DB_ID())"))!);
+        if (!processEnds) h.Capture.SetFault(new TimeoutException("simulated: the destination did not answer")); // what the engine's worker does
+        if (releasedByOthers) await h.SqlAsync("EXEC sys.sp_repldone @xactid = NULL, @xact_seqno = NULL, @numtrans = 0, @time = 0, @reset = 1; EXEC sys.sp_replflush;");
+        Assert.Equal(releasedByOthers, await TruncatePastAsync(h, deleted, rounds: releasedByOthers ? 12 : 3)); // the delete is gone, or SQL Server keeps it
+        if (processEnds) await h.StartAsTheEngineDoesAsync(); // a new process, after all that
+        await InsertAsync(h, 2);
+        await h.PumpAllAsync();
+        if (releasedByOthers)
+        {
+            Assert.Single(h.Gaps);
+            Assert.Equal(["1", "2"], h.Events().Select(e => e.GetProperty("after").GetProperty("id").GetRawText()));
+        }
+        else
+        {
+            Assert.Empty(h.Gaps);
+            Assert.Empty(h.JournalDiff());
+        }
+
+        static async Task<object?> Scalar(CaptureHarness h, string sql)
+        {
+            await using var conn = new SqlConnection(TestServer.ConnectionString(h.Db));
+            await conn.OpenAsync();
+            await using var cmd = new SqlCommand(sql, conn);
+            return await cmd.ExecuteScalarAsync();
+        }
+    }
+
+    /// <summary>
+    /// A database where nothing captured happened since the miner took it on (its position has no transaction, only a start point and a read that caught
+    /// up): a table with a row is CDC-enabled while the miner is down. Its row is in no change, so it is a table that is captured later, with a load,
+    /// as for a position with a transaction (a review asked for it: the first layouts of a run from a start point give the stream its tables).
+    /// </summary>
+    [Fact]
+    public async Task A_table_captured_while_the_miner_is_down_is_reported_when_nothing_was_acknowledged_since_the_start()
+    {
+        await using var h = await CaptureHarness.CreateAsync(Ddl, ["t"]);
+        await h.SqlAsync("EXEC sys.sp_repldone @xactid = NULL, @xact_seqno = NULL, @numtrans = 0, @time = 0, @reset = 1; EXEC sys.sp_replflush;"); // nothing unreleased
+        await h.StartAsTheEngineDoesAsync(); // Auto: the end of the log
+        await h.CheckpointAsync();
+        await h.PumpAllAsync();
+        await h.CheckpointAsync();
+        var position = (await h.Store.LoadAsync(h.Db, CancellationToken.None))!;
+        Assert.True(position.LastBeginLsn.IsZero && position.Settled, $"the premise: no transaction, a read that caught up: {position}");
+        Assert.Empty(h.Gaps);
+        await h.SqlAsync("CREATE TABLE dbo.late (id int NOT NULL PRIMARY KEY); INSERT dbo.late VALUES (1);");
+        await h.SqlAsync("EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'late', @role_name = NULL;");
+        await h.StartAsTheEngineDoesAsync();
+        await h.SqlAsync("INSERT dbo.late VALUES (2);");
+        await h.PumpAllAsync();
+        Assert.Equal(("dbo.late", LogContinuity.NewTable), (Assert.Single(h.Gaps).Table, h.Gaps[0].Continuity));
+    }
+
+    /// <summary>
+    /// The first start of a database whose tables were CDC-enabled after the transaction SQL Server holds the log from (its start point), while the
+    /// destination does not answer: a change is sent and never acknowledged, a position is saved meanwhile, and the run ends. The next run takes the same
+    /// tables for its set: no table is reported as captured later (each would be a load), and everything is published once the destination answers.
+    /// </summary>
+    [Fact]
+    public async Task Tables_enabled_after_the_start_point_are_no_gap_while_the_destination_does_not_answer()
+    {
+        await using var h = await CaptureHarness.CreateAsync(Ddl, ["t"]);
+        // the setup's transactions are released (they publish nothing, and would be acknowledged at once): the oldest unreleased one is a change
+        await h.SqlAsync("EXEC sys.sp_repldone @xactid = NULL, @xact_seqno = NULL, @numtrans = 0, @time = 0, @reset = 1; EXEC sys.sp_replflush;");
+        await InsertAsync(h, 1); // a change before the next table is enabled
+        await h.SqlAsync("CREATE TABLE dbo.u (id int NOT NULL PRIMARY KEY); EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'u', @role_name = NULL;");
+        await h.SqlAsync(TestServer.DropCdcJob("capture") + TestServer.DropCdcJob("cleanup"));
+        await h.StartAsTheEngineDoesAsync(); // Auto: SQL Server's oldest unreleased transaction, from the setup
+        await h.CheckpointAsync();
+        var down = new Unanswered();
+        var pump = h.PumpOnceAsync(down);
+        await down.Sent.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        await h.CheckpointAsync(); // while the change is not acknowledged
+        Assert.True((await h.Store.LoadAsync(h.Db, CancellationToken.None))!.RestartLsn.IsZero, "a position behind the first layouts was saved");
+        down.Fail();
+        h.Capture.SetFault(await Assert.ThrowsAnyAsync<IOException>(() => pump));
+        await h.StartAsTheEngineDoesAsync();
+        await h.PumpAllAsync();
+        Assert.Empty(h.Gaps);
+        Assert.Empty(h.JournalDiff());
+    }
+
+    /// <summary>A destination that takes a call and never answers it, until told to fail.</summary>
+    private sealed class Unanswered : ISink
+    {
+        private readonly TaskCompletionSource _ack = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Sent { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public string Name => "unanswered";
+        public SinkHealth Health => new(Name, false);
+        public Task StartAsync(CancellationToken ct) => Task.CompletedTask;
+        public ValueTask<Task> SendAsync(IReadOnlyList<SinkMessage> messages, CancellationToken ct)
+        {
+            Sent.TrySetResult();
+            return ValueTask.FromResult(_ack.Task);
+        }
+        public void Fail() => _ack.TrySetException(new IOException("the destination did not answer"));
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
     private static string Enable(string instance = "dbo_t") =>
         $"EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N't', @role_name = NULL, @capture_instance = N'{instance}'; " +
         "IF OBJECT_ID(N'msdb.dbo.cdc_jobs') IS NOT NULL EXEC(N'" + // only exists while some database has CDC jobs
@@ -300,6 +420,18 @@ public class GapTests
         "IF EXISTS (SELECT 1 FROM msdb.dbo.cdc_jobs WHERE database_id = DB_ID() AND job_type = N''cleanup'') EXEC sys.sp_cdc_drop_job @job_type = N''cleanup'';');";
 
     private static string Disable(string instance) => $"EXEC sys.sp_cdc_disable_table @source_schema = N'dbo', @source_name = N't', @capture_instance = N'{instance}';";
+
+    /// <summary>msdb.dbo.cdc_jobs is not there on a fresh server (nor while SQL Server Agent is off), so setting up the first test database failed where the
+    /// statement that drops its CDC jobs named it unguarded (TestServer.CreateDatabaseAsync). Shown with a table of msdb that is never there.</summary>
+    [Fact]
+    public async Task Dropping_cdc_jobs_works_where_msdb_has_no_table_of_them()
+    {
+        const string missing = "msdb.dbo.lm_no_such_table";
+        foreach (var type in new[] { "capture", "cleanup" }) await TestServer.ExecAsync(TestServer.DropCdcJob(type).Replace("msdb.dbo.cdc_jobs", missing, StringComparison.Ordinal));
+        var unguarded = await Assert.ThrowsAsync<SqlException>(() => TestServer.ExecAsync(
+            $"IF EXISTS (SELECT 1 FROM {missing} WHERE database_id = DB_ID() AND job_type = N'capture') EXEC sys.sp_cdc_drop_job @job_type = N'capture';"));
+        Assert.Equal(208, unguarded.Number); // invalid object name: what CreateDatabaseAsync ran into
+    }
 
     /// <summary>CDC disabled on one table and enabled again (e.g. to change its column list): changes in between leave no trace in the log.</summary>
     [Theory]

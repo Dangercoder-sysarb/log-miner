@@ -58,6 +58,15 @@ public class StreamVerifierProperties
     [HegelTest(TestCases = 3000)]
     public void A_correct_stream_never_differs(TestCase tc) => NoFalseAlarm(tc);
 
+    /// <summary>The table and key a change brings a row onto (an insert, or an update that moves its row), or null.</summary>
+    private static string? Arrival(Ev e)
+    {
+        if (!e.IsChange || e.Key is null || e.After is null) return null;
+        var key = string.Join("|", e.Key.Select(k => Oracle.Canonical(k.Json)));
+        if (e.Op == 'u' && e.Before is { } before && string.Join("|", e.Key.Select(k => Oracle.Canonical(before.First(c => c.Name == k.Name).Json))) == key) return null;
+        return $"{e.Table.Schema}.{e.Table.Name}:{key}";
+    }
+
     private static void NoFalseAlarm(TestCase tc)
     {
         var tape = DrawTape(tc, 2000, "tape");
@@ -70,6 +79,18 @@ public class StreamVerifierProperties
             sim.Forget();
             from = sim.Out.Count;
             Cover("stream-without-its-head");
+            // or inside a transaction: its first changes are gone (the verifier's exception for a database's first transaction; before, no generated
+            // stream began there, and a verifier without the exception passed this property)
+            if (tc.Draw(Generators.Booleans(), "the head is cut inside a transaction"))
+            {
+                // before one of its changes after the first: a marker a restart put between them taken for the stream's first message would make the
+                // transaction count as whole; and not where the part cut and the rest bring rows onto one key, which the verifier may report (both are
+                // limits written down in design.md)
+                var (start, count) = sim.TransactionOfSeveral();
+                var inside = Enumerable.Range(start + 1, Math.Max(0, count - 1)).Where(i => sim.Out[i].IsChange && sim.Out[i].CommitLsn == sim.Out[start].CommitLsn
+                    && !sim.Out.Skip(start).Take(i - start).Select(Arrival).OfType<string>().Intersect(sim.Out.Skip(i).Take(start + count - i).Select(Arrival).OfType<string>()).Any()).ToList();
+                if (inside.Count > 0) { from = inside[tape.Next(inside.Count)]; Cover("stream-head-inside-a-transaction"); }
+            }
         }
         sim.Run();
         var v = new StreamVerifier();
@@ -155,16 +176,34 @@ public class StreamVerifierProperties
     /// column was dropped before anything showed it again;</item>
     /// <item>a lost update of a column that was retyped since the stream last showed the row: what the stream had is of the old JSON kind, the
     /// next image of the new one, and by the rules that is a retyped value, not a difference;</item>
-    /// <item>in a table without a complete load, a change of a row whose key another row moved onto earlier in the same transaction: the
-    /// row that was there may be one the stream never showed;</item>
+    /// <item>in a table without a complete load, a change of a row whose key another row moved onto or was inserted on earlier in the same
+    /// transaction (a MERGE on a heap logs such an insert first), until the stream has said who was on that key: the row that was there may be
+    /// one the stream never showed;</item>
+    /// <item>a change lost on a key the stream emptied before a table's first load ended, after the table emptied more such keys than the verifier
+    /// remembers (<see cref="VerifierOptions.EmptiedKeys"/>, <see cref="VerifierOptions.EmptiedKeysTotal"/>; never reached here): the table is then
+    /// reported as not fully checked, never verified, and the keys it remembered before stay checked;</item>
+    /// <item>in a table without a complete load, a change lost in a later transaction on a key where a row inserted while nothing was known about the
+    /// key left with its own values: a row unseen alike may have left instead (a MERGE on a heap that inserts first), so that key is not known to be
+    /// empty (on a clustered key too, unless the verifier is told the key is clustered, which these tables are not);</item>
     /// <item>changes of a row the stream had said nothing about yet in a table without a complete load: "only once the key's state is known";</item>
+    /// <item>in a table without a complete load, a row moves onto a key nothing was known about and a row alike leaves it in the same transaction
+    /// (two rows that exchange their keys, or one that moves there and on): whether a row stays there is not known until a load reads the key,
+    /// a change names it or a load ends (one that ran meanwhile and did not read it says it is not there: the miner, and <see cref="Sim"/> with the
+    /// miner's rule for a key that is not the clustered index, read a chunk again after such a transaction; these shapes are rare here, and the
+    /// stories of StreamVerifierTests carry them), so a lost delete or insert of that one row in between shows only if a value differs;</item>
     /// <item>a value altered into the value the table has, or in an image nothing is compared with (a row of a load for a key that is new);</item>
     /// <item>a value altered to another JSON kind: that is a retyped column by the rules, so the damage never does that;</item>
-    /// <item>markers: a lost begin or end loses a comparison, not an event; rows of a load exchanged with rows of other keys;</item>
+    /// <item>markers: a lost begin or end loses a comparison, not an event (an end without its begin compares nothing, and the report counts it);
+    /// rows of a load exchanged with rows of other keys;</item>
     /// <item>messages of different databases, tables or rows exchanged: every order of those is a correct stream. (Two changes of one database
     /// exchanged are a lost change: the first is then below the high-water mark.)</item>
     /// <item>tables without a key.</item>
     /// </list>
+    /// <para>And what someone could see but this oracle does not ask for, as the verifier does not tell it (docs/design.md): before a load runs, a
+    /// change lost between an insert and the next change of its row in one transaction on a clustered key at once (the oracle takes the same stream
+    /// for a heap's MERGE; both tell it when a load ends). (Until a review of fix4 a row kept as one that may not be there outlasted the load it arose
+    /// in, and a lost insert of a row alike on its key passed, in the oracle too; and that lost change on a clustered key showed only at a later load or
+    /// insert there.)</para>
     /// </summary>
     [HegelTest(TestCases = 3000)]
     public void Nothing_is_missed(TestCase tc) => NothingIsMissed(tc);
@@ -196,6 +235,7 @@ public class StreamVerifierProperties
         Feed(v, stream, 0, stream.Count);
         Cover(sim);
         Cover(oracle.Seen is null ? "harmless" : oracle.ByChain ? "seen-by-chain" : "seen-by-load");
+        if (oracle.Seen?.Contains("the stream emptied", StringComparison.Ordinal) == true) Cover("seen-on-a-key-emptied-before"); // in a transaction before, the replica not complete
         Cover((oracle.Seen is null ? "harmless: " : "seen: ") + damage);
         if (oracle.Seen is null) Cover($"harmless ({why}): {damage}");
         // One more thing that cannot be seen, by the rules about columns: a row of a load that was read before a column was dropped and is
@@ -234,10 +274,10 @@ public class StreamVerifierProperties
         string[] required =
         [
             "insert", "insert-without-key", "update", "delete", "key-changed", "keys-swapped", "keys-shifted", "transaction-of-several", "unavailable", "new-vlf",
-            "load-begins", "load-row", "load-ends", "chunk-row-dropped", "load-starts-over", "chunk-published-again", "restart-during-load", "replay", "restart-inside-transaction",
+            "load-begins", "load-row", "load-ends", "chunk-row-dropped", "chunk-read-again", "load-starts-over", "chunk-published-again", "restart-during-load", "replay", "restart-inside-transaction",
             "load-message-redelivered", "column-added", "column-dropped", "column-retyped", "column-retyped-back", "incarnation", "incarnation-noted",
-            "stream-without-its-head", "table-with-replays", "retyped-value-seen", "table-with-load-started-over",
-            "seen-by-chain", "seen-by-load", "harmless", "loaded-first",
+            "stream-without-its-head", "stream-head-inside-a-transaction", "merge-inserts-first", "replaced", "table-with-replays", "retyped-value-seen", "table-with-load-started-over",
+            "seen-by-chain", "seen-by-load", "harmless", "loaded-first", "seen-on-a-key-emptied-before",
             "seen: dropped-c", "seen: dropped-u", "seen: dropped-d", "seen: dropped-r", "seen: altered-c", "seen: altered-u", "seen: altered-d", "seen: altered-r", "seen: swapped",
         ];
         var report = string.Join(" | ", Coverage.OrderBy(k => k.Key, StringComparer.Ordinal).Select(k => $"{k.Key}={k.Value}"));

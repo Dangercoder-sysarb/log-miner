@@ -1,6 +1,6 @@
 using Microsoft.Data.SqlClient;
 
-namespace LogMiner.Service;
+namespace LogMiner.SqlServer;
 
 /// <summary>
 /// The connection to the SQL Server instance in parts (LogMiner:Sql, or the environment variables LogMiner__Sql__*): what a container is given,
@@ -46,7 +46,7 @@ public sealed class SqlSettings
     internal static bool Blank(string? value) => string.IsNullOrWhiteSpace(value);
 }
 
-/// <summary>The one connection string the service uses, from <see cref="LogMinerSettings.ConnectionString"/> or <see cref="LogMinerSettings.Sql"/>.</summary>
+/// <summary>The one connection string the SQL Server source uses, from <see cref="SqlServerSourceSettings.ConnectionString"/> or <see cref="SqlServerSourceSettings.Sql"/>.</summary>
 public static class SqlTarget
 {
     /// <summary>On the database host (Windows): shared memory, the process's Windows account.</summary>
@@ -59,7 +59,7 @@ public static class SqlTarget
         ["Data Source", "Initial Catalog", "User ID", "Password", "Integrated Security", "Encrypt", "Trust Server Certificate", "Host Name In Certificate", "Server Certificate", "Connect Timeout"];
 
     /// <summary>The connection string, or an <see cref="ArgumentException"/> that says which setting is wrong (never with the password).</summary>
-    public static string Resolve(LogMinerSettings settings, bool onWindows)
+    public static string Resolve(SqlServerSourceSettings settings, bool onWindows)
     {
         ArgumentNullException.ThrowIfNull(settings);
         var sql = settings.Sql ?? new SqlSettings();
@@ -126,10 +126,17 @@ public static class SqlTarget
     private static SqlConnectionStringBuilder Parse(string connectionString, string setting)
     {
         try { return new SqlConnectionStringBuilder(connectionString); }
-        // the message of a builder names the keyword, never the value
         catch (Exception ex) when (ex is ArgumentException or FormatException or KeyNotFoundException or InvalidOperationException)
         {
+            // The builder's message names a keyword it does not know, and a ';' in a password that is not in quotes makes the rest of the password a
+            // keyword ("Password=Pa55;word=SECRET": 'word'). So with a password in the string nothing of what it says is shown, nor kept.
+            if (MayHoldPassword(connectionString))
+                throw new ArgumentException($"{setting} is not a valid connection string (what SqlClient says about it is not shown: it could name a piece of the password); a value with ';' or '=' in it goes in double quotes");
             throw new ArgumentException($"{setting} is not a valid connection string: {ex.Message}", ex);
         }
     }
+
+    /// <summary>The password's keywords (and their synonym) anywhere in it, also where they would not count: rather a message too few.</summary>
+    private static bool MayHoldPassword(string connectionString) =>
+        connectionString.Contains("password", StringComparison.OrdinalIgnoreCase) || connectionString.Contains("pwd", StringComparison.OrdinalIgnoreCase);
 }

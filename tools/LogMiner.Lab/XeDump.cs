@@ -102,7 +102,7 @@ internal static class XeDump
         // how does the stream end when the session is stopped from outside?
         var sw = Stopwatch.StartNew();
         await Sql($"DROP EVENT SESSION {Session} ON SERVER;");
-        var end = await Task.WhenAny(stream, Task.Delay(5000)) == stream ? stream.IsFaulted ? "faulted: " + stream.Exception!.InnerException!.Message : await stream : "still open after 5 s";
+        var end = await Program.EndsWithinAsync(stream, TimeSpan.FromSeconds(5)) ? stream.IsFaulted ? "faulted: " + stream.Exception!.InnerException!.Message : await stream : "still open after 5 s";
         Console.WriteLine($"DROP EVENT SESSION -> {end} ({sw.ElapsedMilliseconds} ms); last packet type {packets.Last().Type}, {packets.Last().Data.Length} bytes");
         return 0;
     }

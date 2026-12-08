@@ -61,7 +61,7 @@ internal static class XeBench
                     arrived.Release();
                 }
             });
-            await Task.WhenAny(ready.Task, stream, Task.Delay(5000));
+            await Program.EndsWithinAsync(Task.WhenAny(ready.Task, stream), TimeSpan.FromSeconds(5));
             if (stream.IsFaulted) { Console.WriteLine(stream.Exception!.InnerException!.Message); return 1; }
 
             // what forces a dispatch?

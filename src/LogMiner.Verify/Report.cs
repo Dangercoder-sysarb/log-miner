@@ -29,7 +29,8 @@ public enum Verdict
     Verified,
     NotVerifiedYet,
     Different,
-    /// <summary>No key: rows cannot be told apart.</summary>
+    /// <summary>No key: rows cannot be told apart. Or not fully checked: the stream emptied more of its keys before a load of it ended than are
+    /// remembered (<see cref="VerifierOptions.EmptiedKeys"/>), so a change lost on one may not have shown.</summary>
     CannotBeVerified,
 }
 
@@ -65,7 +66,12 @@ public sealed class TableReport
     /// <summary>Where the state became complete for the first time ("first complete load at ..."), or null.</summary>
     public string? Baseline { get; init; }
     public long RowsInState { get; init; }
+    /// <summary>Memory the table's state holds: its rows and the keys it remembers as emptied.</summary>
     public long StateBytes { get; init; }
+    /// <summary>Keys the stream emptied before a load of the table ended, remembered now as empty.</summary>
+    public long EmptiedKeys { get; init; }
+    /// <summary>Where the table was not fully checked (more keys emptied before a load ended than are remembered), and why; null when it was.</summary>
+    public string? NotFullyChecked { get; init; }
     /// <summary>Messages of the table, repeats included.</summary>
     public long Events { get; init; }
     public long Changes { get; init; }
@@ -74,6 +80,8 @@ public sealed class TableReport
     public long Loads { get; init; }
     public long LoadsCompared { get; init; }
     public long LoadsStartedOver { get; init; }
+    /// <summary>Ends of loads whose begin is not in the stream (begun before its first message, or the begin was lost): not compared.</summary>
+    public long LoadsWithoutBegin { get; init; }
     public long ReplaysSkipped { get; init; }
     /// <summary>Column values whose JSON kind changed (a type change): counted, not differences.</summary>
     public long Retyped { get; init; }
@@ -99,6 +107,8 @@ public sealed class VerificationReport
     public long Unreadable { get; init; }
     public required IReadOnlyList<string> UnreadableExamples { get; init; }
     public long UnknownOperations { get; init; }
+    /// <summary>Heartbeats of databases: passed over, they are no changes.</summary>
+    public long Heartbeats { get; init; }
     /// <summary>What happened to whole databases: incarnations that changed.</summary>
     public required IReadOnlyList<string> Notes { get; init; }
     public required IReadOnlyList<TableReport> Tables { get; init; }
@@ -124,6 +134,8 @@ public sealed class VerificationReport
             if (t.WithoutKey > 0) sb.Append(c, $", events without a key {t.WithoutKey}");
             if (t.NotCheckable > 0) sb.Append(c, $", changes that could not be checked {t.NotCheckable}");
             if (t.Undecided > 0) sb.Append(c, $", undecided at the end {t.Undecided}");
+            if (t.LoadsWithoutBegin > 0) sb.Append(c, $", load ends without their begin {t.LoadsWithoutBegin}");
+            if (t.EmptiedKeys > 0) sb.Append(c, $", keys emptied before a load ended {t.EmptiedKeys}");
             if (t.Resets > 0) sb.Append(c, $", state reset {t.Resets} time(s)");
             sb.Append('\n');
             if (t.Differences == 0) continue;
@@ -137,6 +149,7 @@ public sealed class VerificationReport
             foreach (var u in UnreadableExamples) sb.Append("    ").Append(u).Append('\n');
         }
         if (UnknownOperations > 0) sb.Append(c, $"{UnknownOperations} message(s) with an operation this verifier does not know were passed over\n");
+        if (Heartbeats > 0) sb.Append(c, $"{Heartbeats} heartbeat(s) passed over\n");
         sb.Append(c, $"{Messages} messages");
         if (LastSequence != 0) sb.Append(c, $" (stream sequence {FirstSequence} to {LastSequence})");
         sb.Append(c, $", {Tables.Count} tables: {Count(Verdict.Verified)} verified, {Count(Verdict.NotVerifiedYet)} not verified yet, {Count(Verdict.CannotBeVerified)} cannot be verified, {Count(Verdict.Different)} DIFFERENT; {Rows} rows in {StateBytes} bytes of state\n");
@@ -157,6 +170,7 @@ public sealed class VerificationReport
             w.WriteNumber("differences", Differences);
             w.WriteNumber("unreadable", Unreadable);
             w.WriteNumber("unknown_operations", UnknownOperations);
+            w.WriteNumber("heartbeats", Heartbeats);
             w.WriteNumber("verified", Count(Verdict.Verified));
             w.WriteNumber("not_verified_yet", Count(Verdict.NotVerifiedYet));
             w.WriteNumber("cannot_be_verified", Count(Verdict.CannotBeVerified));
@@ -187,11 +201,14 @@ public sealed class VerificationReport
                 w.WriteNumber("loads", t.Loads);
                 w.WriteNumber("loads_compared", t.LoadsCompared);
                 w.WriteNumber("loads_started_over", t.LoadsStartedOver);
+                w.WriteNumber("loads_without_begin", t.LoadsWithoutBegin);
                 w.WriteNumber("replays_skipped", t.ReplaysSkipped);
                 w.WriteNumber("retyped", t.Retyped);
                 w.WriteNumber("without_key", t.WithoutKey);
                 w.WriteNumber("not_checkable", t.NotCheckable);
                 w.WriteNumber("undecided", t.Undecided);
+                w.WriteNumber("emptied_keys", t.EmptiedKeys);
+                if (t.NotFullyChecked is null) w.WriteNull("not_fully_checked"); else w.WriteString("not_fully_checked", t.NotFullyChecked);
                 w.WriteNumber("resets", t.Resets);
                 w.WriteNumber("differences", t.Differences);
                 w.WriteStartObject("by_kind");

@@ -12,7 +12,8 @@ namespace LogMiner.SqlServer;
 /// <summary>
 /// Reads snapshot chunks: <c>log end (L) → TOP (n) rows in key order WITH (READCOMMITTEDLOCK) → log end (H)</c>, one round trip.
 /// Locking read committed is forced even where RCSI is on (see <see cref="TableSnapshot"/> for why). A short lock timeout keeps
-/// a chunk from waiting long behind writers; the chunk is retried on the next pump. Values are converted to exactly the CLR
+/// a chunk from waiting long behind writers; the chunk is retried on the next pump. A chunk read again too often in a row is read under a shared lock
+/// on the table instead (<see cref="TableSnapshot.MaxReadsAgain"/>), which its writers wait for, with a shorter lock timeout. Values are converted to exactly the CLR
 /// types the log decoder produces (text is read as bytes and decoded like the log's), so snapshot rows and stream rows are indistinguishable to
 /// consumers. A table some of whose rows or values the login does not see (row-level security, masking) is refused: the stream has them all.
 /// </summary>
@@ -45,7 +46,11 @@ public sealed class SqlSnapshotSource(string connectionString, int lockTimeoutMs
         return columns;
     }
 
-    public async Task<SnapshotChunk> ReadChunkAsync(TableLayout table, object?[]? afterKey, int chunkSize, CancellationToken ct)
+    /// <summary>How long a reading under the table's lock waits for it: a request for the lock that waits holds up the writers that ask after it (SQL Server
+    /// grants locks in order), so not the 5 s of an ordinary reading. One that times out fails as any reading does, and is tried again after a pause.</summary>
+    internal const int TableLockTimeoutMs = 1000;
+
+    public async Task<SnapshotChunk> ReadChunkAsync(TableLayout table, object?[]? afterKey, int chunkSize, bool lockTable, CancellationToken ct)
     {
         await using var conn = new SqlConnection(connectionString);
         await conn.OpenAsync(ct);
@@ -55,12 +60,27 @@ public sealed class SqlSnapshotSource(string connectionString, int lockTimeoutMs
         var select = string.Join(", ", table.Visible.Select(c => SelectExpression(c, columns.GetValueOrDefault(c.Name))));
         var order = string.Join(", ", key.Select(k => SchemaLoader.Quote(k.Name)));
         var where = afterKey is null ? "" : "WHERE " + KeysetPredicate(key, afterKey, columns);
-        var sql = $"""
-            SET LOCK_TIMEOUT {lockTimeoutMs};
-            SELECT log_end_lsn FROM sys.dm_db_log_stats(DB_ID(@db));
-            SELECT TOP (@n) {select} FROM {name} WITH (READCOMMITTEDLOCK) {where} ORDER BY {order} OPTION (MAXDOP 1) /*logminer-snapshot*/;
-            SELECT log_end_lsn FROM sys.dm_db_log_stats(DB_ID(@db));
-            """;
+        // Under the table's lock: the shared lock is taken (and held, HOLDLOCK) before L is read, so every transaction that changed the table committed before
+        // L, and none commits before H is read and the lock released; the chunk then needs no second reading. DEADLOCK_PRIORITY LOW: should a deadlock come
+        // of it, the reading is the victim, never an application's transaction
+        var sql = lockTable
+            ? $"""
+               SET LOCK_TIMEOUT {Math.Min(lockTimeoutMs, TableLockTimeoutMs)};
+               SET DEADLOCK_PRIORITY LOW;
+               SET XACT_ABORT ON;
+               BEGIN TRANSACTION;
+               SELECT TOP (1) 1 FROM {name} WITH (TABLOCK, HOLDLOCK);
+               SELECT log_end_lsn FROM sys.dm_db_log_stats(DB_ID(@db));
+               SELECT TOP (@n) {select} FROM {name} WITH (TABLOCK, HOLDLOCK) {where} ORDER BY {order} OPTION (MAXDOP 1) /*logminer-snapshot locked*/;
+               SELECT log_end_lsn FROM sys.dm_db_log_stats(DB_ID(@db));
+               COMMIT;
+               """
+            : $"""
+               SET LOCK_TIMEOUT {lockTimeoutMs};
+               SELECT log_end_lsn FROM sys.dm_db_log_stats(DB_ID(@db));
+               SELECT TOP (@n) {select} FROM {name} WITH (READCOMMITTEDLOCK) {where} ORDER BY {order} OPTION (MAXDOP 1) /*logminer-snapshot*/;
+               SELECT log_end_lsn FROM sys.dm_db_log_stats(DB_ID(@db));
+               """;
         await using var cmd = new SqlCommand(sql, conn) { CommandTimeout = 120 };
         cmd.Parameters.AddWithValue("@db", table.Database);
         cmd.Parameters.AddWithValue("@n", chunkSize);
@@ -71,6 +91,7 @@ public sealed class SqlSnapshotSource(string connectionString, int lockTimeoutMs
         Lsn low, high;
         await using (var r = await cmd.ExecuteReaderAsync(ct))
         {
+            if (lockTable) await r.NextResultAsync(ct); // past the statement that took the lock
             await r.ReadAsync(ct);
             low = Lsn.Parse(r.GetString(0));
             await r.NextResultAsync(ct);
@@ -83,9 +104,10 @@ public sealed class SqlSnapshotSource(string connectionString, int lockTimeoutMs
             await r.NextResultAsync(ct);
             await r.ReadAsync(ct);
             high = Lsn.Parse(r.GetString(0));
+            while (await r.NextResultAsync(ct)) { } // through the commit that releases the lock: an error there is the reading's
         }
         object?[]? lastKey = rows.Count == 0 ? null : key.Select(k => rows[^1].Values[table.IndexOf(k.ColumnId)]).ToArray();
-        return new SnapshotChunk { Table = table, Low = low, High = high, Rows = rows, LastKey = lastKey };
+        return new SnapshotChunk { Table = table, Low = low, High = high, Rows = rows, LastKey = lastKey, Locked = lockTable };
     }
 
     /// <summary>(k1 > @k0) OR (k1 = @k0 AND k2 > @k1) OR ... - keyset pagination on a composite key. NULL sorts first (a unique clustered index

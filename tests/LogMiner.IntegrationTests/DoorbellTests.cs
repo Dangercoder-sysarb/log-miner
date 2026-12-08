@@ -206,7 +206,7 @@ public sealed class DoorbellTests : IAsyncLifetime
             await w.UntilAsync(() => w.Signal.Pushing, "attach");
             await Task.Delay(300);
             Assert.True(await KillAsync(program, "dm_io_virtual_file_stats"));
-            Assert.Same(w.Run, await Task.WhenAny(w.Run, Task.Delay(5000)));
+            Assert.True(await LogMiner.Tests.Waits.EndsWithinAsync(w.Run, TimeSpan.FromSeconds(5)), "the run had not ended 5 s after its connection was killed");
             Assert.IsType<SqlException>(w.Run.Exception?.InnerException);
             Assert.False(w.Signal.Pushing);
             try { await w.Run; } catch (SqlException) { }
@@ -305,10 +305,9 @@ public sealed class DoorbellTests : IAsyncLifetime
         var running = stream.RunAsync(() => { }, _ => throw new InvalidDataException("not understood"), stop.Token);
         using var writing = new CancellationTokenSource();
         var writer = Task.Run(async () => { while (!writing.IsCancellationRequested) { await InsertAsync(Interlocked.Increment(ref _nextId)); } });
-        var first = await Task.WhenAny(running, Task.Delay(10_000));
+        var ended = await LogMiner.Tests.Waits.EndsWithinAsync(running, TimeSpan.FromSeconds(10));
         await writing.CancelAsync();
         await writer;
-        var ended = first == running;
         await stop.CancelAsync();
         Assert.True(ended, "still reading 10 s after the error");
         await Assert.ThrowsAsync<InvalidDataException>(() => running);

@@ -2,8 +2,9 @@ using System.Diagnostics;
 using Hegel;
 using Hegel.Xunit;
 using LogMiner.Nats;
-using LogMiner.Service;
+using LogMiner.SqlServer;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Configuration;
 using NATS.Client.Core;
 using Xunit;
 
@@ -14,9 +15,9 @@ public sealed class ConfigurationTests : IDisposable
 {
     private readonly string _dir = Directory.CreateTempSubdirectory("lm-cfg-").FullName;
 
-    private static LogMinerSettings Settings(Action<SqlSettings> sql, string? connectionString = null)
+    private static SqlServerSourceSettings Settings(Action<SqlSettings> sql, string? connectionString = null)
     {
-        var s = new LogMinerSettings { ConnectionString = connectionString };
+        var s = new SqlServerSourceSettings { ConnectionString = connectionString };
         sql(s.Sql);
         return s;
     }
@@ -55,11 +56,11 @@ public sealed class ConfigurationTests : IDisposable
     [Fact]
     public void Nothing_set_is_shared_memory_on_Windows_and_an_error_elsewhere()
     {
-        Assert.Equal(SqlTarget.LocalDefault, SqlTarget.Resolve(new LogMinerSettings(), onWindows: true));
-        var e = Assert.Throws<ArgumentException>(() => SqlTarget.Resolve(new LogMinerSettings(), onWindows: false));
+        Assert.Equal(SqlTarget.LocalDefault, SqlTarget.Resolve(new SqlServerSourceSettings(), onWindows: true));
+        var e = Assert.Throws<ArgumentException>(() => SqlTarget.Resolve(new SqlServerSourceSettings(), onWindows: false));
         Assert.Contains("LogMiner__Sql__Host", e.Message, StringComparison.Ordinal);
         // a whole connection string is used as it is, anywhere
-        Assert.Equal("Data Source=x;Initial Catalog=master", SqlTarget.Resolve(new LogMinerSettings { ConnectionString = "Data Source=x;Initial Catalog=master" }, onWindows: false));
+        Assert.Equal("Data Source=x;Initial Catalog=master", SqlTarget.Resolve(new SqlServerSourceSettings { ConnectionString = "Data Source=x;Initial Catalog=master" }, onWindows: false));
     }
 
     [Theory]
@@ -91,6 +92,25 @@ public sealed class ConfigurationTests : IDisposable
         var e = Assert.Throws<ArgumentException>(() => SqlTarget.Resolve(s, onWindows: false));
         Assert.Contains(expected, e.Message, StringComparison.Ordinal);
         Assert.DoesNotContain(secret, e.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>SqlClient names a keyword it does not know, and a ';' in a password that is not in quotes makes the rest of it a keyword: its message would
+    /// show a piece of the password. Found by a review ("Pa55;word=SECRET" gave "Keyword not supported: 'word'").</summary>
+    [Theory]
+    [InlineData("connection string")]
+    [InlineData("options")]
+    public void A_connection_string_with_a_password_is_never_quoted(string where)
+    {
+        var s = where == "options"
+            ? Settings(q => { q.Host = "h"; q.Options = "Password=Pa55;word=S3CRET"; })
+            : Settings(_ => { }, connectionString: "Data Source=h;User ID=u;Password=Pa55;word=S3CRET");
+        var e = Assert.Throws<ArgumentException>(() => SqlTarget.Resolve(s, onWindows: false));
+        Assert.Contains($"{(where == "options" ? "LogMiner__Sql__Options" : "LogMiner__ConnectionString")} is not a valid connection string", e.Message, StringComparison.Ordinal);
+        var outsideTheWordPassword = e.Message.Replace("password", "", StringComparison.OrdinalIgnoreCase);
+        foreach (var piece in new[] { "word", "S3CRET", "Pa55" }) Assert.DoesNotContain(piece, outsideTheWordPassword, StringComparison.OrdinalIgnoreCase);
+        Assert.Null(e.InnerException); // nothing that could be logged with it either
+        // without a password, what SqlClient says still helps
+        Assert.Contains("nosuchkeyword", Assert.Throws<ArgumentException>(() => SqlTarget.Resolve(Settings(_ => { }, connectionString: "Data Source=h;NoSuchKeyword=1"), onWindows: false)).Message, StringComparison.OrdinalIgnoreCase);
     }
 
     [HegelTest]
@@ -157,11 +177,22 @@ public sealed class ConfigurationTests : IDisposable
     /// <summary>The real program: a configuration that cannot work ends it at once with exit code 2 and says why, never with a secret.</summary>
     [Theory]
     [InlineData("LogMiner__ConnectionString=Data Source=h;Password=S3cret-Value|LogMiner__Sql__Host=h", "are both set")]
+    [InlineData("LogMiner__ConnectionString=Data Source=h;User ID=u;Password=Pa55;S3cret-Value=x", "LogMiner__ConnectionString is not a valid connection string")]
     [InlineData("LogMiner__Sql__Host=h|LogMiner__Sql__User=u", "LogMiner__Sql__User and LogMiner__Sql__Password go together")]
     [InlineData("LogMiner__Sql__Host=h|LogMiner__Sql__Port=fourteen|LogMiner__Sql__User=u|LogMiner__Sql__Password=S3cret-Value", "LogMiner:Sql:Port")]
     [InlineData("LogMiner__Sql__Host=h|LogMiner__Sink__NatsJetStream__Password=S3cret-Value", "go together")]
     [InlineData("LogMiner__Sql__Host=h|LogMiner__Sink__NatsJetStream__TlsCaFile=/no/such/ca.pem", "TlsCaFile: the file /no/such/ca.pem is not there")]
     [InlineData("LogMiner__ServerName= |LogMiner__Sql__Host=h", "ServerName is not set: set LogMiner__ServerName")]
+    [InlineData("LogMiner__Sql__Host=h|LogMiner__Sink__Spool__Enabled=true|LogMiner__Sink__Spool__AckOn=Spooled", "State=SqlServer with Spool.AckOn=Spooled would release SQL Server's log behind a local-only copy")]
+    [InlineData("LogMiner__Sql__Host=h|LogMiner__Sink__Spool__Enabled=true|LogMiner__Sink__Spool__MaxBytes=1000|LogMiner__Sink__Spool__SegmentBytes=1000", "Spool.MaxBytes must be at least twice Spool.SegmentBytes")]
+    [InlineData("LogMiner__Sql__Host=h|LogMiner__HealthPort=8080|LogMiner__HealthAddress=localhost", "HealthAddress 'localhost' is not an IP address")]
+    [InlineData("LogMiner__Sql__Host=h|LogMiner__Source__Type=oracle", "unknown source type 'oracle'")]
+    [InlineData("LogMiner__Sql__Host=h|LogMiner__Sink__Type=kafka", "unknown sink type 'kafka'")]
+    [InlineData("LogMiner__Sql__Host=h|LogMiner__Heartbeat__IntervalSeconds=60|LogMiner__Routing__DestinationTemplate=cdc.{server}.{db}.{table}", "Heartbeat:DestinationTemplate: the heartbeat destination template 'cdc.{server}.{db}._heartbeat' has as many parts as the destination template 'cdc.{server}.{db}.{table}'")]
+    [InlineData("LogMiner__Sql__Host=h|LogMiner__Heartbeat__IntervalSeconds=60|LogMiner__Heartbeat__DestinationTemplate=cdc.{server}._heartbeat", "has no {db}")]
+    [InlineData("LogMiner__Sql__Host=h|LogMiner__Heartbeat__ActionQuery=UPDATE dbo.lm_heartbeat SET beat = 1", "Heartbeat:ActionQuery runs once per Heartbeat:IntervalSeconds, which is 0")]
+    [InlineData("LogMiner__Sql__Host=h|LogMiner__Heartbeat__IntervalSeconds=-1", "Heartbeat:IntervalSeconds must not be negative")]
+    [InlineData("LogMiner__Sql__Host=h|LogMiner__Heartbeat__IntervalSeconds=5000000|LogMiner__Heartbeat__ActionQuery=UPDATE dbo.lm_heartbeat SET beat = 1", "Heartbeat:IntervalSeconds must be at most 3600")]
     public async Task The_service_exits_with_2_and_names_the_setting(string environment, string expected)
     {
         var info = new ProcessStartInfo(Executables.Service) { UseShellExecute = false, RedirectStandardError = true, RedirectStandardOutput = true, CreateNoWindow = true, WorkingDirectory = _dir };
@@ -174,7 +205,33 @@ public sealed class ConfigurationTests : IDisposable
         var text = string.Concat(await output);
         Assert.True(p.ExitCode == 2, $"exit code {p.ExitCode}:\n{text}");
         Assert.Contains(expected, text, StringComparison.Ordinal);
-        Assert.DoesNotContain("S3cret-Value", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("S3cret-Value", text, StringComparison.OrdinalIgnoreCase); // SqlClient may quote a keyword in lower case
+    }
+
+    /// <summary>With heartbeats off (the default) their settings are not looked at: a destination template of four parts for tables stays as good as it was.</summary>
+    [Fact]
+    public void Heartbeat_settings_are_checked_when_heartbeats_are_on()
+    {
+        static string? Problem(params (string Key, string Value)[] settings)
+        {
+            var section = new ConfigurationBuilder()
+                .AddInMemoryCollection(settings.Append(("ServerName", "cfg")).Append(("Sql:Host", "h")).Select(s => new KeyValuePair<string, string?>("LogMiner:" + s.Item1, s.Item2))).Build().GetSection("LogMiner");
+            return new SqlServerSourceProvider().Problem(new LogMiner.Hosting.SourceContext
+            {
+                Settings = section, Section = section.GetSection("Source:Sqlserver"), Loggers = Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+                Log = Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance,
+            });
+        }
+        const string four = "cdc.{server}.{db}.{table}";
+        Assert.Null(Problem(("Routing:DestinationTemplate", four)));
+        Assert.Null(Problem(("Routing:DestinationTemplate", four), ("Heartbeat:DestinationTemplate", "anything goes while they are off")));
+        Assert.Contains("as many parts", Problem(("Routing:DestinationTemplate", four), ("Heartbeat:IntervalSeconds", "60")), StringComparison.Ordinal);
+        Assert.Null(Problem(("Routing:DestinationTemplate", four), ("Heartbeat:IntervalSeconds", "60"), ("Heartbeat:DestinationTemplate", "hb.{server}.{db}")));
+        Assert.Null(Problem(("Heartbeat:IntervalSeconds", "60"), ("Heartbeat:ActionQuery", "UPDATE dbo.lm_heartbeat SET beat = SYSUTCDATETIME()")));
+        Assert.Contains("ActionQueryTimeoutSeconds", Problem(("Heartbeat:IntervalSeconds", "60"), ("Heartbeat:ActionQueryTimeoutSeconds", "0")), StringComparison.Ordinal);
+        // an hour at most (found by a review: 5,000,000 s with an action query ended the engine, whose timer refuses more than 49 days)
+        Assert.Null(Problem(("Heartbeat:IntervalSeconds", "3600")));
+        Assert.Contains("at most 3600", Problem(("Heartbeat:IntervalSeconds", "3601")), StringComparison.Ordinal);
     }
 
     [Fact]

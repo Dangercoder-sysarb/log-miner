@@ -1,0 +1,6 @@
+# A PodMonitor for /metrics of both pods (the standby reports the log of the instance too), for a Prometheus Operator that does not scrape the pods'
+# prometheus.io annotations. Its targets get the labels namespace and pod: the rules group the two pods of an instance by namespace.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - podmonitor.yaml

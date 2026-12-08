@@ -34,7 +34,13 @@ public sealed class DurabilityProperties : IDisposable
         {
             Database = tc.Draw(Generators.Booleans(), "hasDb") ? tc.Draw(texts, "db") : null,
             Stream = tc.Draw(Generators.Booleans(), "hasStream") ? tc.Draw(texts, "stream") : null,
-            Position = tc.Draw(Generators.Booleans(), "hasPosition") ? new SourcePosition(new Lsn((uint)tc.Draw(Generators.Integers().Min(0), "vlf"), 2, 3), tc.Draw(Generators.Integers(), "seq")) : null,
+            Position = tc.Draw(Generators.Integers().Min(0).Max(2), "position") switch
+            {
+                0 => null,
+                1 => SqlServerPosition.Of(new Lsn((uint)tc.Draw(Generators.Integers().Min(0), "vlf"), 2, 3), tc.Draw(Generators.Integers(), "seq")),
+                _ => StreamPosition.FromBytes(tc.Draw(Generators.Binary().MinSize(SqlServerPosition.Size).MaxSize(SqlServerPosition.Size), "position bytes")), // any bytes of that length
+            },
+            Kind = tc.Draw(Generators.Booleans(), "heartbeat") ? SinkMessageKind.Heartbeat : SinkMessageKind.Change,
             Destination = tc.Draw(texts, "destination"), Key = tc.Draw(texts, "key"), MessageId = $"{n}:{tc.Draw(texts, "id")}",
             ContentType = tc.Draw(Generators.Booleans(), "hasType") ? tc.Draw(texts, "type") : null,
             Headers = tc.Draw(Generators.Lists(texts).MaxSize(3), "headers").Select((h, i) => new KeyValuePair<string, string>("h" + i, h)).ToArray(),
@@ -54,7 +60,7 @@ public sealed class DurabilityProperties : IDisposable
         Assert.Equal(buffer.WrittenCount, consumed);
         Assert.Equal((r.Seq, r.AppendedUnixMs, r.Batch), (got!.Seq, got.AppendedUnixMs, got.Batch));
         var g = got.Message;
-        Assert.Equal((m.Database, m.Destination, m.Key, m.MessageId, m.ContentType), (g.Database, g.Destination, g.Key, g.MessageId, g.ContentType));
+        Assert.Equal((m.Database, m.Destination, m.Key, m.MessageId, m.ContentType, m.Kind), (g.Database, g.Destination, g.Key, g.MessageId, g.ContentType, g.Kind));
         if (m.Stream is not null && m.Position is not null) Assert.Equal((m.Stream, m.Position), (g.Stream, g.Position)); // a position counts within a stream only
         Assert.Equal(m.Headers, g.Headers);
         Assert.Equal(m.Payload.ToArray(), g.Payload.ToArray());
@@ -76,6 +82,24 @@ public sealed class DurabilityProperties : IDisposable
         var buffer = new ArrayBufferWriter<byte>();
         SpoolCodec.Write(new SpoolRecord(1, 1, fits), buffer);
         Assert.True(SpoolCodec.TryRead(buffer.WrittenSpan, out _, out _));
+    }
+
+    /// <summary>A spool keeps positions in the layout of SQL Server's (commit LSN, sequence): one of another length would need a record an older
+    /// version cannot read, so it is refused, and says why. Without a stream a position is not kept (as before), so nothing is refused for it.</summary>
+    [Fact]
+    public async Task A_position_of_another_length_is_refused()
+    {
+        foreach (var length in new[] { 0, 8, 13, 15, 32 })
+        {
+            var m = new SinkMessage { Stream = "s", Position = StreamPosition.FromBytes(new byte[length]), Destination = "d", Key = "k", MessageId = "m" + length, Payload = new byte[1] };
+            Assert.Contains($"message m{length} has a position of {length} bytes", SpoolCodec.Problem(m), StringComparison.Ordinal);
+            Assert.Throws<ArgumentException>(() => SpoolCodec.Write(new SpoolRecord(1, 1, m), new ArrayBufferWriter<byte>()));
+            await using var spool = new SpoolSink(new MemorySink(), new SpoolOptions { Directory = NewDirectory() });
+            await spool.StartAsync(CancellationToken.None);
+            var refused = await Assert.ThrowsAsync<InvalidOperationException>(async () => await spool.SendAsync([m], CancellationToken.None));
+            Assert.Contains("position of", refused.Message, StringComparison.Ordinal);
+        }
+        Assert.Null(SpoolCodec.Problem(new SinkMessage { Position = StreamPosition.FromBytes(new byte[8]), Destination = "d", Key = "k", MessageId = "m", Payload = new byte[1] }));
     }
 
     /// <summary>A destination that takes the first messages and then answers no more.</summary>

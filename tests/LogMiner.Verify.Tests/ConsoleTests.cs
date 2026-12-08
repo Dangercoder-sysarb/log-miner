@@ -145,6 +145,67 @@ public sealed class ConsoleTests : IDisposable
         Assert.Contains($"{stream[lost].Table.Db.Server}/{stream[lost].Table.Db.Name}/{stream[lost].Table.Schema}.{stream[lost].Table.Name}: DIFFERENT", damaged.Output, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// A stream that allows roll-ups and keeps only the newest heartbeat of each database has a hole wherever a heartbeat it replaced was. The server keeps no
+    /// subject of what it removed (measured on nats-server 2.15.3: the deleted sequences, and "no message found" for each), so those cannot be told from
+    /// a deleted change, and they are not called gone; a change that is missing is still found by the comparisons. Found by a review: with roll-ups, "inside
+    /// the stream are gone" came on every run.
+    /// </summary>
+    [Fact]
+    public async Task Heartbeats_a_roll_up_replaced_are_not_called_gone()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        var (sim, loads) = History();
+        var stream = sim.Out;
+        var lost = Enumerable.Range(0, loads).Last(i =>
+        {
+            if (!stream[i].IsChange || !stream[i].Table.Keyed || stream.Count(e => e.Id == stream[i].Id) > 1) return false;
+            var oracle = new Oracle();
+            for (var j = 0; j < loads; j++) if (j != i) oracle.Add(stream[j]);
+            oracle.CompareWithTables(sim.Dbs.SelectMany(d => d.Tables));
+            return oracle.Seen is not null;
+        });
+        var sequences = new ulong[stream.Count];
+        var beats = 0;
+        await using (var nats = new NatsConnection(new NatsOpts { Url = Url, HeaderEncoding = Encoding.UTF8 }))
+        {
+            var js = new NatsJSContext(nats);
+            await js.CreateStreamAsync(new StreamConfig("CDC", ["cdc.>"]) { DuplicateWindow = TimeSpan.FromMilliseconds(100), AllowRollupHdrs = true });
+            var seen = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+            for (var i = 0; i < stream.Count; i++)
+            {
+                if (seen.TryGetValue(stream[i].Id, out var at) && DateTime.UtcNow - at < TimeSpan.FromMilliseconds(400)) await Task.Delay(400);
+                var ack = await js.PublishAsync(stream[i].Subject, stream[i].Payload, headers: new NatsHeaders { ["Nats-Msg-Id"] = stream[i].Id, ["lm-op"] = stream[i].Op.ToString() });
+                ack.EnsureSuccess();
+                (sequences[i], seen[stream[i].Id]) = (ack.Seq, DateTime.UtcNow);
+                if (i % 40 != 39) continue;
+                // a heartbeat of the database, rolled up: the stream keeps the newest of its subject (four parts: never a table's)
+                var db = stream[i].Table.Db;
+                var subject = "cdc." + string.Join(".", new[] { db.Server, db.Name }.Select(p => new string([.. p.Select(c => char.IsAsciiLetterOrDigit(c) ? c : '_')]))) + "._heartbeat";
+                var beat = $$"""{"op":"h","key":null,"before":null,"after":null,"source":{"server":{{Sim.Quote(db.Server)}},"db":{{Sim.Quote(db.Name)}},"incarnation":"X","lsn":"00000001:00000001:0001"},"heartbeat":{"read_at":"2026-12-06T10:15:00.125Z","last_commit_lsn":null,"interval_ms":60000},"ts_ms":{{i}}}""";
+                (await js.PublishAsync(subject, Encoding.UTF8.GetBytes(beat), headers: new NatsHeaders { ["Nats-Msg-Id"] = $"hb{i}", ["Nats-Rollup"] = "sub" })).EnsureSuccess();
+                beats++;
+            }
+            var state = (await js.GetStreamAsync("CDC")).Info.State;
+            Assert.True(state.NumDeleted > 0, $"{beats} heartbeats, {state.NumDeleted} deleted"); // the ones that were replaced
+        }
+
+        var rolled = await RunAsync("--url", Url, "--stream", "CDC");
+        Assert.True(rolled.ExitCode == 0, rolled.Output + rolled.Error);
+        Assert.DoesNotContain("are gone", rolled.Output, StringComparison.Ordinal);
+        Assert.Contains("message(s) inside the stream are not there any more: it allows roll-ups and keeps only the newest heartbeat of each database", rolled.Output, StringComparison.Ordinal);
+        Assert.Contains("heartbeat(s) passed over", rolled.Output, StringComparison.Ordinal);
+
+        // a change deleted besides: the comparisons find it, and the holes are still not called gone
+        await using (var nats = new NatsConnection(new NatsOpts { Url = Url }))
+            Assert.True((await new NatsJSContext(nats).DeleteMessageAsync("CDC", new StreamMsgDeleteRequest { Seq = sequences[lost] })).Success);
+        var damaged = await RunAsync("--url", Url, "--stream", "CDC");
+        Assert.True(damaged.ExitCode == 1, $"deleted: {stream[lost]}\n{damaged.Output}{damaged.Error}");
+        Assert.Contains("RESULT: DIFFERENT", damaged.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("are gone", damaged.Output, StringComparison.Ordinal);
+    }
+
     /// <summary>How fast the program reads a stream from a server on this machine: the number goes to perf-console.txt beside the tests.</summary>
     [Fact]
     public async Task A_stream_of_a_hundred_thousand_messages_is_read_to_its_end()
@@ -182,6 +243,49 @@ public sealed class ConsoleTests : IDisposable
         Assert.Contains($"{3 * Rows + 4} messages", run.Output, StringComparison.Ordinal);
         Assert.Contains($"rows in state {Rows} ", run.Output, StringComparison.Ordinal);
         File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "perf-console.txt"), FormattableString.Invariant($"{3 * Rows + 4} messages from a local nats-server in {seconds:F1} s, start of the process included: {(3 * Rows + 4) / seconds:F0} messages/s"));
+    }
+
+    /// <summary>A table that empties more keys before its first load ends than --emptied-keys allows is not fully checked: the program says so on standard
+    /// error when it happens, the report has it as "cannot be verified" from where to where (also after the loads that followed), --strict exits with
+    /// 3, and with the default limit the same stream is verified.</summary>
+    [Fact]
+    public async Task A_table_not_fully_checked_is_said_so_and_is_never_verified()
+    {
+        if (Exe is null) return;
+        await StartServerAsync();
+        static string Source(string rest) => $"\"source\":{{\"server\":\"srv\",\"db\":\"db\",\"incarnation\":\"06E4\",\"schema\":\"dbo\",\"table\":\"orders\",\"lsn\":\"0000002A:00000001:0001\"{rest}}}";
+        static string Marker(string load, string phase, string rows = "") => $"{{\"op\":\"l\",\"key\":null,\"before\":null,\"after\":null,\"load\":{{\"id\":\"{load}\",\"phase\":\"{phase}\"{rows}}},{Source($",\"snapshot\":\"{load}\"")}}}";
+        static string Change(string op, int id, int block) => $"{{\"op\":\"{op}\",\"key\":{{\"id\":{id}}},\"before\":{(op == "d" ? $"{{\"id\":{id},\"v\":1}}" : "null")},\"after\":{(op == "c" ? $"{{\"id\":{id},\"v\":1}}" : "null")},{Source($",\"commit_lsn\":\"0000002A:{block:X8}:0001\",\"seq\":0")}}}";
+        static string Row(string load) => $"{{\"op\":\"r\",\"key\":{{\"id\":9}},\"before\":null,\"after\":{{\"id\":9,\"v\":1}},{Source($",\"snapshot\":\"{load}\"")}}}";
+        await using (var nats = new NatsConnection(new NatsOpts { Url = Url }))
+        {
+            var js = new NatsJSContext(nats);
+            await js.CreateStreamAsync(new StreamConfig("CDC", ["cdc.>"]));
+            // while the first load runs, three rows the stream never showed are deleted (one transaction each); then two loads
+            string[] messages = [Marker("L1", "begin"), Change("d", 1, 16), Change("d", 2, 17), Change("d", 3, 18), Change("c", 9, 19), Marker("L1", "end", ",\"rows\":0"),
+                Marker("L2", "begin"), Row("L2"), Marker("L2", "end", ",\"rows\":1"), Marker("L3", "begin"), Row("L3"), Marker("L3", "end", ",\"rows\":1")];
+            foreach (var m in messages) (await js.PublishAsync("cdc.srv.db.dbo.orders", Encoding.UTF8.GetBytes(m))).EnsureSuccess();
+        }
+        var limited = await RunAsync("--url", Url, "--stream", "CDC", "--emptied-keys", "2");
+        Assert.True(limited.ExitCode == 0, limited.Output + limited.Error);
+        Assert.Contains("srv/db/dbo.orders: NOT FULLY CHECKED from stream sequence 5:", limited.Error, StringComparison.Ordinal);
+        Assert.Contains("srv/db/dbo.orders: cannot be verified - not fully checked from stream sequence 5 to stream sequence 6 (", limited.Output, StringComparison.Ordinal);
+        Assert.Contains("RESULT: no difference; not every table is verified", limited.Output, StringComparison.Ordinal);
+        var strict = await RunAsync("--url", Url, "--stream", "CDC", "--emptied-keys", "2", "--strict", "--json");
+        Assert.True(strict.ExitCode == 3, strict.Output + strict.Error);
+        using (var doc = JsonDocument.Parse(strict.Output))
+        {
+            var table = doc.RootElement.GetProperty("tables")[0];
+            Assert.Equal(("cannot_be_verified", 2), (table.GetProperty("verdict").GetString(), table.GetProperty("loads_compared").GetInt32()));
+            Assert.StartsWith("not fully checked from stream sequence 5 to", table.GetProperty("not_fully_checked").GetString(), StringComparison.Ordinal);
+        }
+        var whole = await RunAsync("--url", Url, "--stream", "CDC", "--strict");
+        Assert.True(whole.ExitCode == 0 && whole.Output.Contains("RESULT: verified", StringComparison.Ordinal) && !whole.Error.Contains("NOT FULLY CHECKED", StringComparison.Ordinal), whole.Output + whole.Error);
+        Assert.Equal(2, (await RunAsync("--url", Url, "--stream", "CDC", "--emptied-keys", "-1")).ExitCode);
+        // the limit for all tables together says which limit it was
+        var total = await RunAsync("--url", Url, "--stream", "CDC", "--emptied-keys-total", "2");
+        Assert.True(total.ExitCode == 0 && total.Error.Contains("srv/db/dbo.orders: NOT FULLY CHECKED from stream sequence 5: the keys remembered for all tables whose loads had not ended reached 2 (--emptied-keys-total)", StringComparison.Ordinal), total.Output + total.Error);
+        Assert.Equal(2, (await RunAsync("--url", Url, "--stream", "CDC", "--emptied-keys-total", "-1")).ExitCode);
     }
 
     [Fact]

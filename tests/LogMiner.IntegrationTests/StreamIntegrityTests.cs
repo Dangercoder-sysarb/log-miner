@@ -80,8 +80,10 @@ public class StreamIntegrityTests
         Assert.Equal(all[^1].Lsn, (await ReadAsync(h, all[^1].Lsn))[0].Lsn); // the last record is still there
         await Assert.ThrowsAsync<LogTruncatedException>(() => ReadAsync(h, new Lsn(1, 16, 1)));
         await Assert.ThrowsAsync<LogTruncatedException>(() => ReadAsync(h, new Lsn(all[0].Lsn.Vlf, all[0].Lsn.Block - 1, 1)));
-        var beyond = await Assert.ThrowsAsync<SqlException>(() => ReadAsync(h, new Lsn(all[^1].Lsn.Vlf + 1000, 16, 1)));
+        // refused by the reader's own check (50004), as the log having gone back: the engine ends the run on it
+        var beyond = await Assert.ThrowsAsync<LogWentBackException>(() => ReadAsync(h, new Lsn(all[^1].Lsn.Vlf + 1000, 16, 1)));
         Assert.Contains("put back to an earlier state", beyond.Message, StringComparison.Ordinal);
+        Assert.Equal(EngineLogReader.WentBackError, Assert.IsType<SqlException>(beyond.InnerException).Number);
         Assert.Equal(all.Select(r => r.Lsn), all.Select(r => r.Lsn).Order().Distinct());
         // cut anywhere, the reads together see the same records
         foreach (var max in new[] { 2, 3, 7, 50 })

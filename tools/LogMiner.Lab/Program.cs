@@ -12,15 +12,23 @@ namespace LogMiner.Lab;
 /// </summary>
 internal static partial class Program
 {
+    // no default instance: the one a default would find (the local one) may hold databases somebody needs
     internal static string ConnectionString(string db = "master") =>
         Environment.GetEnvironmentVariable("LOGMINER_LAB_CS") is { Length: > 0 } other ? new SqlConnectionStringBuilder(other) { InitialCatalog = db, ApplicationName = "logminer-lab" }.ConnectionString
-        : $"Data Source=localhost;Initial Catalog={db};Integrated Security=true;TrustServerCertificate=true;Application Name=logminer-lab";
+        : throw new InvalidOperationException(NoInstance);
+
+    private const string NoInstance = "refusing to run: LOGMINER_LAB_CS is not set. Set it to a throwaway lab instance, never to a server with databases anybody needs.";
 
     private static async Task<int> Main(string[] args)
     {
         if (args.Length == 0)
         {
             Console.Error.WriteLine("usage: lab sql <file.sql> [--db name] [--maxbin N]");
+            return 2;
+        }
+        if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("LOGMINER_LAB_CS")))
+        {
+            Console.Error.WriteLine(NoInstance);
             return 2;
         }
         try
@@ -57,6 +65,15 @@ internal static partial class Program
     {
         var i = Array.IndexOf(args, name);
         return i >= 0 && i + 1 < args.Length ? args[i + 1] : null;
+    }
+
+    /// <summary>Whether the task ends, in whatever state, within the limit; the delay's timer is cancelled as soon as either has ended (CA2027).</summary>
+    internal static async Task<bool> EndsWithinAsync(Task task, TimeSpan limit)
+    {
+        using var timer = new CancellationTokenSource();
+        var first = await Task.WhenAny(task, Task.Delay(limit, timer.Token));
+        await timer.CancelAsync();
+        return first == task;
     }
 
     internal static async Task ExecAsync(string sql)

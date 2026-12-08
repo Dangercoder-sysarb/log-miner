@@ -145,6 +145,38 @@ public class EventProperties
         Assert.Equal(text, ValueDecoder.DecodeText(ValueDecoder.EncodingFor(codePage).GetBytes(text), codePage));
     }
 
+    /// <summary>The runtime's own shortest form of these two reads back as their lower neighbour on .NET 10.0.1 (found by the property below; every
+    /// power of two checked: only these). Powers of two are ordinary values (a float column holding 2^-25).</summary>
+    [Theory]
+    [InlineData(0x3E60000000000000L)] // 2^-25: "2.980232238769531E-08" reads back as the double below it
+    [InlineData(0x0410000000000000L)] // 2^-958: "4.104536801298376E-289", the same
+    public void Doubles_whose_shortest_form_reads_back_wrong_come_out_exactly(long bits)
+    {
+        var d = BitConverter.Int64BitsToDouble(bits);
+        Assert.Equal(bits, BitConverter.DoubleToInt64Bits(double.Parse(Json(d), CultureInfo.InvariantCulture)));
+        var negative = -d;
+        Assert.Equal(BitConverter.DoubleToInt64Bits(negative), BitConverter.DoubleToInt64Bits(double.Parse(Json(negative), CultureInfo.InvariantCulture)));
+    }
+
+    [Fact]
+    public void Every_power_of_two_and_its_neighbours_come_out_exactly()
+    {
+        for (long exponent = 1; exponent < 2047; exponent++)
+            foreach (var mantissa in new long[] { 0, 1, 0xFFFFFFFFFFFFF })
+            {
+                var bits = (exponent << 52) | mantissa;
+                var d = BitConverter.Int64BitsToDouble(bits);
+                Assert.Equal(bits, BitConverter.DoubleToInt64Bits(double.Parse(Json(d), CultureInfo.InvariantCulture)));
+            }
+        for (var exponent = 1; exponent < 255; exponent++)
+            foreach (var mantissa in new[] { 0, 1, 0x7FFFFF })
+            {
+                var bits = (exponent << 23) | mantissa;
+                var f = BitConverter.Int32BitsToSingle(bits);
+                Assert.Equal(bits, BitConverter.SingleToInt32Bits(float.Parse(Json(f), CultureInfo.InvariantCulture)));
+            }
+    }
+
     [HegelTest(TestCases = 2000)]
     public void Numbers_come_out_exactly(TestCase tc)
     {
@@ -186,6 +218,26 @@ public class EventProperties
         });
         Assert.Equal(parts.Count, message.Destination.Split('.').Length);
         Assert.All(message.Destination, c => Assert.True(char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.'));
+    }
+
+    /// <summary>Where a database's changes go, as a pattern (<see cref="EventEncoder.DestinationsOf"/>, for <see cref="ISink.NewestChangesAsync"/>): every change
+    /// of the database matches it part by part, each part is a whole wildcard or has none (a NATS filter), and its heartbeats, whose subject has another
+    /// number of parts, never match it.</summary>
+    [HegelTest(TestCases = 2000)]
+    public void A_databases_changes_match_where_its_changes_go(TestCase tc)
+    {
+        var parts = tc.Draw(Generators.Lists(Generators.SampledFrom(new[] { "cdc", "{server}", "{db}", "{schema}", "{table}", "{op}", "a-{db}_b", "{schema}_{table}" })).MinSize(1).MaxSize(6), "parts");
+        var template = string.Join('.', parts);
+        if (EventEncoder.TemplateProblem(template) is not null) return;
+        var (server, db) = (tc.Draw(Names, "server"), tc.Draw(Names, "db"));
+        var encoder = new EventEncoder(new EncoderOptions { ServerName = server, DestinationTemplate = template, HeartbeatDestinationTemplate = parts.Count == 3 ? "hb.{server}.{db}.x" : "hb.{server}.{db}" });
+        var pattern = encoder.DestinationsOf(db).Split('.');
+        Assert.All(pattern, p => Assert.True(p == "*" || !p.Contains('*', StringComparison.Ordinal), p));
+        bool Matches(string subject) => subject.Split('.') is var s && s.Length == pattern.Length && s.Zip(pattern).All(x => x.Second == "*" || x.First == x.Second);
+        var op = tc.Draw(Generators.SampledFrom(new[] { ChangeOp.Create, ChangeOp.Update, ChangeOp.Delete, ChangeOp.Read }), "op");
+        var change = encoder.Encode(new ChangeEvent { Table = Table(db, tc.Draw(Names, "schema"), tc.Draw(Names, "table")), Op = op, Lsn = new Lsn(1, 1, 1), CommitLsn = new Lsn(1, 1, 1), Sequence = 0 });
+        Assert.True(Matches(change.Destination), $"{change.Destination} does not match {string.Join('.', pattern)}");
+        Assert.False(Matches(encoder.EncodeHeartbeat(db, "inc", new Lsn(1, 1, 1), DateTimeOffset.UnixEpoch, default, TimeSpan.FromSeconds(1), 1).Destination));
     }
 
     /// <summary>An event that is too large for the destination must not stop its database: its largest values are marked, the key never is,

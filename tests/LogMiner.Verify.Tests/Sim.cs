@@ -85,6 +85,8 @@ internal sealed class SimLoad
     /// <summary>Rows read and not yet published, and the keys changed since they were read.</summary>
     public List<(string Key, List<(string, string)> KeyObject, List<(string, string)> Image)>? Chunk;
     public readonly HashSet<string> Touched = new(StringComparer.Ordinal);
+    /// <summary>A transaction since the chunk was read brought a row onto a key and a row left that key: the reading is discarded and read again.</summary>
+    public bool ReadAgain;
     public bool ReadAll;
     public long Published;
     public int Attempt, Reads;
@@ -124,7 +126,7 @@ internal sealed class SimDb
 /// <summary>
 /// Tables that change, and the stream a miner publishes about them, exactly under its guarantees: changes in commit order with full images;
 /// historical loads between a begin and an end marker, read in chunks while changes go on, a chunk's rows published at a later place in the
-/// stream unless something changed them meanwhile; loads that are interrupted and start over; a miner that restarts and sends changes again
+/// stream unless something changed them meanwhile, and the chunk read again where a transaction meanwhile brought a row onto a key and one left it; loads that are interrupted and start over; a miner that restarts and sends changes again
 /// from an earlier point; a delivery that repeats its last messages, whatever they are; DDL without events; databases that come back as
 /// another incarnation.
 /// </summary>
@@ -288,16 +290,25 @@ internal sealed class Sim
         }
     }
 
-    private void Transaction(SimDb db)
+    /// <summary>A transaction of at least two changes, where it can: where its messages begin in <see cref="Out"/>, and how many there are (a stream
+    /// whose head is cut inside it begins after the first).</summary>
+    public (int Start, int Count) TransactionOfSeveral()
+    {
+        var start = Out.Count;
+        Transaction(_t.Pick(Dbs), least: 2);
+        return (start, Out.Count - start);
+    }
+
+    private void Transaction(SimDb db, int least = 1)
     {
         var commit = NextLsn(db);
         var seq = _t.Next(2);
         var events = new List<Ev>();
-        for (var ops = 1 + _t.Next(4); ops > 0; ops--)
+        for (var ops = least + _t.Next(4); ops > 0; ops--)
         {
             var t = _t.Pick(db.Tables);
             var keys = t.Rows.Keys.ToList();
-            var op = _t.Next(10);
+            var op = _t.Next(12);
             if (op is 6 or 7 && keys.Count >= 2 && t.Keyed)
             {
                 // two rows of a heap change keys in one statement: the first gets a key the second still has. Swapped, or shifted along
@@ -330,6 +341,40 @@ internal sealed class Sim
                 events.Add(new Ev { Table = t, Incarnation = db.Incarnation, Op = 'd', Key = KeyObject(t, row), Before = Image(t, row, 12), Lsn = commit, CommitLsn = commit, Seq = seq });
                 Cover("delete");
             }
+            else if (op is 10 && t.Keyed && keys.Count > 0 && t.Cols.Any(c => !t.KeyCols.Contains(c.Name)))
+            {
+                // a MERGE on a heap that inserts a row onto the key of a row it deletes, the insert logged first (138aaa9, KeyChangeTests), the rows
+                // differing in a value both images carry (alike ones are a false difference the verifier writes down)
+                var key = _t.Pick(keys);
+                var old = t.Rows[key];
+                var row = new Dictionary<string, string>(old, StringComparer.Ordinal);
+                var others = t.Cols.Where(c => !t.KeyCols.Contains(c.Name)).ToList();
+                foreach (var c in others) if (_t.Chance(2)) row[c.Name] = Value(c.Type);
+                var differ = _t.Pick(others);
+                for (var attempt = 0; attempt < 8 && (row[differ.Name] == "null" || old[differ.Name] == "null" || Oracle.Canonical(row[differ.Name]) == Oracle.Canonical(old[differ.Name])); attempt++)
+                    row[differ.Name] = Value(differ.Type);
+                if (row[differ.Name] == "null" || old[differ.Name] == "null" || Oracle.Canonical(row[differ.Name]) == Oracle.Canonical(old[differ.Name])) continue;
+                Touch(t, old);
+                t.Rows[key] = row;
+                events.Add(new Ev { Table = t, Incarnation = db.Incarnation, Op = 'c', Key = KeyObject(t, row), After = Image(t, row, 0), Lsn = commit, CommitLsn = commit, Seq = seq });
+                seq += 1 + _t.Next(2);
+                events.Add(new Ev { Table = t, Incarnation = db.Incarnation, Op = 'd', Key = KeyObject(t, old), Before = Image(t, old, 0), Lsn = commit, CommitLsn = commit, Seq = seq });
+                Cover("merge-inserts-first");
+            }
+            else if (op is 11 && t.Keyed && keys.Count > 0)
+            {
+                // a row deleted and another inserted on its key in the same transaction (an application that replaces a row)
+                var key = _t.Pick(keys);
+                var old = t.Rows[key];
+                Touch(t, old);
+                t.Rows.Remove(key);
+                events.Add(new Ev { Table = t, Incarnation = db.Incarnation, Op = 'd', Key = KeyObject(t, old), Before = Image(t, old, 12), Lsn = commit, CommitLsn = commit, Seq = seq });
+                seq += 1 + _t.Next(2);
+                var row = Insert(t, [.. t.KeyCols.Select(k => old[k])]);
+                Touch(t, row);
+                events.Add(new Ev { Table = t, Incarnation = db.Incarnation, Op = 'c', Key = KeyObject(t, row), After = Image(t, row, 12), Lsn = commit, CommitLsn = commit, Seq = seq });
+                Cover("replaced");
+            }
             else if (op is 4 && t.Keyed && NewKey(t) is { } moved)
             {
                 var row = t.Rows[_t.Pick(keys)];
@@ -348,6 +393,13 @@ internal sealed class Sim
             seq += 1 + _t.Next(2); // not contiguous: changes to rows that are not captured have numbers, too
         }
         foreach (var e in events) e.Id = $"{db.Server}:{db.Name}:{db.Incarnation}:{e.CommitLsn}:{e.Seq}";
+        // The miner reads a chunk again where a transaction committed while it was read brought a row onto a key and a row left that key later in it
+        // (design.md, section 4: Snapshot.Observe), on a table whose key is not the clustered index whatever the chunk read. These tables move rows
+        // to other keys and MERGE with the insert first, as such a table does. Before, the chunk's rows went out (the miner before d706328, where the
+        // chunk did not hold the key), and a load could end without reading a row such a transaction left on its key.
+        foreach (var t in db.Tables)
+            if (t.Keyed && t.Load?.Chunk is not null && CameAndLeft(events.Where(e => e.Table == t)))
+                t.Load.ReadAgain = true;
         // the miner may stop in the middle of publishing a transaction: it comes back, sends again from an earlier point, and goes on
         var cut = events.Count >= 2 && _t.Chance(8) ? 1 + _t.Next(events.Count - 1) : -1;
         for (var i = 0; i < events.Count; i++)
@@ -356,6 +408,22 @@ internal sealed class Sim
             Emit(events[i]);
         }
         if (events.Count > 1) Cover("transaction-of-several");
+    }
+
+    /// <summary>Did a row come onto a key, and a row leave that key after it, in these changes of one table's transaction? As Snapshot.Observe has it.</summary>
+    private static bool CameAndLeft(IEnumerable<Ev> changes)
+    {
+        var came = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var e in changes)
+        {
+            string KeyOf(List<(string Name, string Json)> image) => string.Join("\u0001", e.Table.KeyCols.Select(k => Oracle.Canonical(image.First(c => c.Name == k).Json)));
+            var to = e.After is null ? null : string.Join("\u0001", e.Key!.Select(k => Oracle.Canonical(k.Json)));
+            var from = e.Before is null ? null : KeyOf(e.Before);
+            var moves = from is not null && to is not null && from != to;
+            if (from is not null && (to is null || moves) && came.Remove(from)) return true;
+            if (to is not null && (from is null || moves)) came.Add(to);
+        }
+        return false;
     }
 
     /// <summary>An update of a row: of some of its values, and of its key when it gets a new one (the caller files the row under it).</summary>
@@ -389,7 +457,7 @@ internal sealed class Sim
     private void StartOver(SimTable t)
     {
         var load = t.Load!;
-        (load.Cursor, load.Chunk, load.ReadAll, load.Published) = (null, null, false, 0);
+        (load.Cursor, load.Chunk, load.ReadAll, load.Published, load.ReadAgain) = (null, null, false, 0, false);
         load.Touched.Clear();
         load.Attempt++;
         Marker(t, "begin");
@@ -399,7 +467,14 @@ internal sealed class Sim
     private void Advance(SimTable t)
     {
         var load = t.Load!;
-        if (load.Chunk is not null)
+        if (load.Chunk is not null && load.ReadAgain)
+        {
+            // the reading is discarded, and the chunk read again later: nothing of it goes out
+            (load.Cursor, load.ReadAll, load.Chunk, load.ReadAgain) = (load.CursorBefore, false, null, false);
+            load.Touched.Clear();
+            Cover("chunk-read-again");
+        }
+        else if (load.Chunk is not null)
         {
             // the stream has reached the place the chunk was read at: its rows, unless something changed them since (that change is in the stream)
             var n = 0;

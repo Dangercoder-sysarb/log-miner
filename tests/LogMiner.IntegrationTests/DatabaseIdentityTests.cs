@@ -194,7 +194,7 @@ public sealed class DatabaseIdentityTests : IAsyncLifetime
         yield return ("release", () => ReplDoneClient.MarkDistributedAsync(conn, database, new Lsn(1, 1, 1), new Lsn(1, 1, 2), CancellationToken.None));
         yield return ("recovery fork", () => DatabaseIdentity.RecoveryForkAsync(conn, database.Id, database.Name, CancellationToken.None));
         yield return ("identity", () => DatabaseIdentity.VerifyAsync(conn, database, CancellationToken.None));
-        yield return ("historical load", () => new SqlSnapshotSource(TestServer.ConnectionString()).ReadChunkAsync(table, null, 10, CancellationToken.None));
+        yield return ("historical load", () => new SqlSnapshotSource(TestServer.ConnectionString()).ReadChunkAsync(table, null, 10, lockTable: false, CancellationToken.None));
     }
 
     private async Task AllRefusedAsync(string state, string back, int error)

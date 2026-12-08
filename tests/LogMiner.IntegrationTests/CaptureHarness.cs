@@ -120,6 +120,21 @@ internal sealed class CaptureHarness : IAsyncDisposable
     public async Task RestartAsync() =>
         Capture = new DatabaseCapture(_dbId, Db, _incarnation, await Store.LoadAsync(Db, CancellationToken.None), StartPosition.Earliest);
 
+    /// <summary>A start as the engine makes it (CaptureEngine.TakeOverAsync with StartPosition Auto): from the durable checkpoint, or without one from where
+    /// SQL Server holds the log (<see cref="CaptureEngine.ResolveStartAsync"/>), which is then the start point.</summary>
+    public async Task StartAsTheEngineDoesAsync()
+    {
+        if (await Store.LoadAsync(Db, CancellationToken.None) is { } position)
+        {
+            Capture = new DatabaseCapture(_dbId, Db, _incarnation, position, StartPosition.Auto);
+            return;
+        }
+        await using var conn = new SqlConnection(TestServer.ConnectionString());
+        await conn.OpenAsync();
+        var (start, holdFrom) = await CaptureEngine.ResolveStartAsync(conn, new DatabaseRef(_dbId, Db, _incarnation), StartPosition.Auto, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, CancellationToken.None);
+        Capture = new DatabaseCapture(_dbId, Db, _incarnation, null, start, holdFrom);
+    }
+
     private sealed class GapRecorder(List<CaptureGap> gaps) : IGapLog
     {
         public Task RecordAsync(CaptureGap gap, bool resync, CancellationToken ct) { gaps.Add(gap); return Task.CompletedTask; }
@@ -165,7 +180,7 @@ internal sealed class CaptureHarness : IAsyncDisposable
             layout = new TableLayout(layout.DatabaseId, layout.Database, layout.ObjectId, layout.Schema, layout.Table, layout.PartitionId, layout.Compression,
                 layout.Columns.Select(c => c.Name == "id" ? c with { KeyOrdinal = 1 } : c).ToArray());
         }
-        var chunk = await new SqlSnapshotSource(TestServer.ConnectionString()).ReadChunkAsync(layout, null, 1_000_000, CancellationToken.None);
+        var chunk = await new SqlSnapshotSource(TestServer.ConnectionString()).ReadChunkAsync(layout, null, 1_000_000, lockTable: false, CancellationToken.None);
         foreach (var r in chunk.Rows)
         {
             var row = new Dictionary<string, string>();

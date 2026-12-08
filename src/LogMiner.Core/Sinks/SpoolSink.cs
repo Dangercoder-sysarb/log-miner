@@ -34,6 +34,14 @@ public sealed class SpoolOptions
     /// <summary>How many recent message ids are remembered for de-duplication. Older duplicates pass through (the destination's
     /// own de-duplication, e.g. Nats-Msg-Id, catches them).</summary>
     public int DedupeWindowMessages { get; init; } = 1_000_000;
+    /// <summary>
+    /// What the directory holds at start that may have been acknowledged because it was on this disk (a run with <see cref="SpoolAck.Spooled"/> left it) is
+    /// not forwarded before the source sends something or has checked its receipts (<see cref="SpoolSink.VerifyAsync"/>), or this long: a destination that
+    /// lost what it acknowledged of a database is found out before those records are stored behind its new end, and they are dropped for it (the source
+    /// sends them again from where it goes back to). Zero: forwarded at once; a destination found later to have lost what it acknowledged of a database
+    /// whose records were forwarded then cannot tell how much (a recorded gap, <see cref="StreamQuery.Lost"/>). The service holds for 5 minutes.
+    /// </summary>
+    public TimeSpan HoldAtStart { get; init; }
 }
 
 public sealed class SpoolCorruptedException(string message) : Exception(message);
@@ -54,6 +62,11 @@ public sealed class SpoolCorruptedException(string message) : Exception(message)
 /// follows it: then what is damaged had been on disk, and that - like a missing segment or any other damage - fails closed.</item>
 /// <item><b>Delivered mode</b> acknowledges nothing that is only in the spool: what an earlier run left is dropped on start and sent again by the
 /// source. (Sent from here it could come long after what another instance has published meanwhile.)</item>
+/// <item><b>A destination that lost what it acknowledged</b> of a database (<see cref="VerifyAsync"/>: lost, or another destination): the source goes back
+/// and sends that database's changes again, so its records still in the spool are dropped, durably before the answer is returned (the position written
+/// back then no longer says that anything was lost), and its messages are not de-duplicated against what was in the spool any more. Forwarded, they would
+/// be stored behind the destination's new end, before what is sent again, and a consumer that keeps a high-water mark would pass over what is sent again.
+/// What was delivered is not remembered for de-duplication after a restart either: the destination may have lost it since.</item>
 /// </list>
 /// </summary>
 public sealed class SpoolSink : ISink
@@ -72,7 +85,9 @@ public sealed class SpoolSink : ISink
     private const int IndexEvery = 256;
     private const uint CursorMagic = 0x31534D4C, CursorMagicV2 = SpoolCodec.Magic;
     private const string CursorFile = "cursor.lmc";
-    /// <summary>Present while the directory may hold records that were acknowledged because they are in it (Spooled mode).</summary>
+    /// <summary>Present while the directory may hold records that were acknowledged because they are in it (Spooled mode). Empty while a run with
+    /// <see cref="SpoolAck.Spooled"/> may be writing them (and as earlier versions left it); a run with <see cref="SpoolAck.Delivered"/> writes in it the last
+    /// record that was there when it started: what comes after that was written with AckOn=Delivered, and nothing of it was acknowledged unless delivered.</summary>
     private const string SpooledMarker = "spooled.lmc";
 
     private readonly ISink _inner;
@@ -92,6 +107,12 @@ public sealed class SpoolSink : ISink
     private long _nextSeq = 1;
     private long _queuedBytes, _diskBytes;
     private long _writtenSeq, _durableSeq, _deliveredSeq, _persistedCursor;
+    /// <summary>With <see cref="SpoolAck.Delivered"/> over a directory a run with <see cref="SpoolAck.Spooled"/> left (the marker): the last record that was
+    /// in it. Those may have been acknowledged because they were on this disk, so until they are delivered a heartbeat would claim too much.</summary>
+    private long _spooledThrough;
+    /// <summary>Records after <see cref="_spooledThrough"/> up to this one were in the directory at start, written by a run with <see cref="SpoolAck.Delivered"/>
+    /// and not delivered: never acknowledged, so the source sends them again, and they are not forwarded (as without the marker, where they are deleted).</summary>
+    private long _discardThrough;
     private long _oldestPendingAppendedMs;
     private volatile Exception? _fatal;
     private string? _lastError;
@@ -99,6 +120,21 @@ public sealed class SpoolSink : ISink
     private CancellationTokenSource _cts = new();
     private Task? _writer, _forwarder, _persister;
     private FileStream? _lock;
+    /// <summary>What an earlier run with AckOn=Spooled spooled and the destination did not have yet, of each stream of each database: its change of the
+    /// highest position, and its last record (also when this run has AckOn=Delivered: those records are forwarded all the same, and positions were saved when
+    /// they were on this disk).</summary>
+    private readonly Dictionary<string, Dictionary<string, (SinkMessage Highest, long LastSeq, SinkMessage Last)>> _undelivered = new(StringComparer.Ordinal);
+    /// <summary>Databases the destination lost what it acknowledged of, and the last record in the spool when that was found: their records up to it are
+    /// never forwarded (the source sends them again), and their messages are not de-duplicated in this run. Kept in <see cref="DroppedFile"/>.</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _dropped = new(StringComparer.Ordinal);
+    private const string DroppedFile = "dropped.lmc";
+    /// <summary>Databases a record of which was handed to the destination since start (under <see cref="_dropLock"/>, with the check for dropped ones).</summary>
+    private readonly HashSet<string> _handed = new(StringComparer.Ordinal);
+    private readonly Lock _dropLock = new();
+    /// <summary>Completes when what the directory held at start may be forwarded (<see cref="SpoolOptions.HoldAtStart"/>).</summary>
+    private readonly TaskCompletionSource _hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    /// <summary>Recovery found records that may have been acknowledged because they were on this disk and are not delivered.</summary>
+    private bool _leftovers;
 
     public SpoolSink(ISink inner, SpoolOptions options)
     {
@@ -112,7 +148,127 @@ public sealed class SpoolSink : ISink
     public ValueTask<IReadOnlyDictionary<string, string>> AuditAsync(IReadOnlyCollection<string> databases, CancellationToken ct) => _inner.AuditAsync(databases, ct);
     // what was only spooled has no receipt of the destination's yet
     public string? ReceiptOf(string database) => _o.AckOn == SpoolAck.Delivered ? _inner.ReceiptOf(database) : null;
-    public ValueTask<IReadOnlyDictionary<string, ReceiptState>> VerifyAsync(IReadOnlyDictionary<string, string> receipts, CancellationToken ct) => _inner.VerifyAsync(receipts, ct);
+
+    /// <summary>The destination's answer. A database whose receipt it does not stand by (lost, or another destination) is gone back for, never taken on from
+    /// its position, so its records still in the spool are dropped before the answer is returned (<see cref="Drop"/>). The source has checked its receipts
+    /// then: what the directory held at start may be forwarded.</summary>
+    public async ValueTask<IReadOnlyDictionary<string, ReceiptState>> VerifyAsync(IReadOnlyDictionary<string, string> receipts, CancellationToken ct)
+    {
+        var states = await _inner.VerifyAsync(receipts, ct);
+        var gone = states.Where(s => s.Value is ReceiptState.Lost or ReceiptState.OtherDestination).Select(s => s.Key).ToList();
+        if (gone.Count > 0) Drop(gone);
+        _hold.TrySetResult();
+        return states;
+    }
+
+    /// <summary>
+    /// The destination does not have what it acknowledged of these databases: the source goes back (to its safe position, to the newest change the destination
+    /// still holds, or to where the log begins, with a gap) and sends their changes again, or does not take them on until it can; never from their positions.
+    /// So their records in the spool now are not forwarded: stored behind the destination's new end, before what is sent again, they would make a consumer
+    /// that keeps a high-water mark pass over that. A record a run with <see cref="SpoolAck.Spooled"/> acknowledged on this disk is sent again as well, or is
+    /// in the gap: the source goes back below it, or the destination holds it already (it holds every change up to its newest). Written to the directory
+    /// before this returns: once the position written back is saved nothing says any more that anything was lost, and after a restart the records would be
+    /// forwarded again. (A destination that got back what it had lost would find the source on its old position again: not one that went back.)
+    /// </summary>
+    private void Drop(IReadOnlyCollection<string> databases)
+    {
+        long through;
+        lock (_appendLock) through = _nextSeq - 1;
+        lock (_dropLock)
+        {
+            foreach (var database in databases)
+            {
+                _dropped.AddOrUpdate(database, through, (_, before) => Math.Max(before, through));
+                _undelivered.Remove(database);
+            }
+            WriteDropped(_dropped.ToArray());
+        }
+    }
+
+    private void WriteDropped(KeyValuePair<string, long>[] entries)
+    {
+        if (entries.Length == 0) { File.Delete(System.IO.Path.Combine(_o.Directory, DroppedFile)); return; }
+        WriteAtomic(DroppedFile, w =>
+        {
+            foreach (var (database, through) in entries)
+            {
+                var name = System.Text.Encoding.UTF8.GetBytes(database);
+                BinaryPrimitives.WriteInt64LittleEndian(w(8), through);
+                BinaryPrimitives.WriteInt32LittleEndian(w(4), name.Length);
+                name.CopyTo(w(name.Length));
+            }
+        });
+    }
+
+    /// <summary>What <see cref="Drop"/> wrote (empty: nothing); a file that cannot be read fails closed (what it names would be forwarded).</summary>
+    private static Dictionary<string, long> ReadDropped(string directory)
+    {
+        var dropped = new Dictionary<string, long>(StringComparer.Ordinal);
+        var path = System.IO.Path.Combine(directory, DroppedFile);
+        if (!File.Exists(path)) return dropped;
+        var data = ReadAtomic(path) ?? throw new SpoolCorruptedException($"{path} is damaged: the records it names must not be forwarded");
+        for (var at = 0; at < data.Length;)
+        {
+            if (data.Length - at < 12) throw new SpoolCorruptedException($"{path} is damaged: the records it names must not be forwarded");
+            var through = BinaryPrimitives.ReadInt64LittleEndian(data.AsSpan(at));
+            var length = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(at + 8));
+            if (length < 0 || data.Length - at - 12 < length) throw new SpoolCorruptedException($"{path} is damaged: the records it names must not be forwarded");
+            dropped[System.Text.Encoding.UTF8.GetString(data, at + 12, length)] = through;
+            at += 12 + length;
+        }
+        return dropped;
+    }
+
+    private static bool IsDropped(IReadOnlyDictionary<string, long> dropped, SpoolRecord r) => r.Message.Database is { } d && dropped.TryGetValue(d, out var through) && r.Seq <= through;
+
+    /// <summary>
+    /// What the destination holds, and what an earlier run with AckOn=Spooled spooled that it did not have yet when this one began (also when this run has
+    /// AckOn=Delivered: the records that run left are forwarded all the same): a position is saved when its changes are on this disk, so the newest change
+    /// of a stream may be here only (the destination unreachable for a while). The newest is the highest of what it spooled of the stream and of the
+    /// destination's answer: a change sent again after its de-duplication window (<see cref="SpoolOptions.DedupeWindowMessages"/>; a restart remembers only
+    /// what is still on disk and not delivered) is spooled again, after newer ones, and the destination may hold a newer one than the spool's last (found when
+    /// the destinations' answers became the highest they hold: before, the spool's last change of the stream was the answer). The spool forwards in order, so
+    /// what it holds of a database comes after everything the destination holds of it: a change of another identity of the database spooled after its last
+    /// record of the stream (or after everything the destination holds of the stream) is stored after it, too.
+    /// <para>Asked how far back a destination went that lost what it acknowledged (<see cref="StreamQuery.Lost"/>), what the spool holds is not what the
+    /// destination holds (and it was dropped: <see cref="Drop"/>): the destination's answer alone. Unless a record of the database was handed to it since this
+    /// spool started: what a run before spooled may then be stored behind the destination's new end, so that its newest change says nothing about what it
+    /// holds before that (left out: it cannot tell, a recorded gap). Found by a review: the spool answered with a change it had not delivered, and the stream
+    /// went back to its safe position only, while the destination had gone back further; what it lost before the safe position was neither published again
+    /// nor recorded as a gap.</para>
+    /// </summary>
+    public async ValueTask<IReadOnlyDictionary<string, StreamHolding>> NewestChangesAsync(IReadOnlyDictionary<string, StreamQuery> streams, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(streams);
+        var inner = await _inner.NewestChangesAsync(streams, ct);
+        var lost = streams.Where(s => s.Value.Lost).Select(s => s.Key).ToList();
+        if (_undelivered.Count == 0 && lost.Count == 0) return inner;
+        var answers = new Dictionary<string, StreamHolding>(inner, StringComparer.Ordinal);
+        lock (_dropLock)
+        {
+            foreach (var database in lost)
+                if (_handed.Contains(database)) answers.Remove(database);
+            foreach (var (database, query) in streams)
+            {
+                if (query.Lost || !_undelivered.TryGetValue(database, out var spooled)) continue;
+                var told = inner.TryGetValue(database, out var held);
+                if (held?.Failure is not null) continue;
+                (SinkMessage Highest, long LastSeq, SinkMessage Last)? own = spooled.TryGetValue(query.Stream, out var o) ? o : null, other = null;
+                foreach (var (stream, s) in spooled)
+                    if (stream != query.Stream && (other is null || s.LastSeq > other.Value.LastSeq)) other = s;
+                // without its own newest change here, it says no more than the destination (which may hold nothing of the stream, or cannot tell)
+                if (own is null && (!told || held!.Newest is null || other is null)) continue;
+                // the destination's, when it is higher (a destination that does not say where its change is: the spool's, which it stores after it)
+                var newest = own is not { } spooledOwn ? held!.Newest
+                    : held?.Newest is { Position: { } theirs } h && theirs > spooledOwn.Highest.Position!.Value ? h : Held(spooledOwn.Highest);
+                var later = other is { } x && (own is not { } mine || x.LastSeq > mine.LastSeq) ? Held(x.Last) : own is null ? held?.Later : null;
+                answers[database] = new StreamHolding(newest, later);
+            }
+        }
+        return answers;
+    }
+
+    private static HeldChange Held(SinkMessage m) => new(m.MessageId, m.Headers, m.Payload, m.Position);
     public long DurableSeq => Interlocked.Read(ref _durableSeq);
     public long DeliveredSeq => Interlocked.Read(ref _deliveredSeq);
     public long LastSeq { get { lock (_appendLock) return _nextSeq - 1; } }
@@ -137,12 +293,29 @@ public sealed class SpoolSink : ISink
         Directory.CreateDirectory(_o.Directory);
         _lock = new FileStream(System.IO.Path.Combine(_o.Directory, "lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose); // one process per directory
         var marker = System.IO.Path.Combine(_o.Directory, SpooledMarker);
-        if (_o.AckOn == SpoolAck.Spooled) { if (!File.Exists(marker)) File.WriteAllText(marker, ""); }
+        long? spooled = null; // the last record a run with AckOn=Spooled may have acknowledged because it was on this disk (null: whatever is there)
+        if (_o.AckOn == SpoolAck.Spooled) { if (!File.Exists(marker) || ReadMarker(_o.Directory) is not null) WriteMarker(null); } // what this run writes
         else if (!File.Exists(marker)) DiscardUnacknowledged();
-        Recover();
-        if (_o.AckOn == SpoolAck.Delivered && _deliveredSeq >= _nextSeq - 1) File.Delete(marker);
+        else spooled = ReadMarker(_o.Directory);
+        var spooledBefore = _o.AckOn == SpoolAck.Delivered && File.Exists(marker);
+        Recover(_o.AckOn == SpoolAck.Spooled || spooledBefore, spooledBefore ? spooled ?? long.MaxValue : long.MaxValue);
+        if (spooledBefore)
+        {
+            // What a run with AckOn=Delivered wrote after that was not acknowledged unless delivered: the source sends it again, and it is not forwarded, as
+            // without the marker (found by a review: forwarded at the next start, it was stored before a change the destination had acknowledged and lost
+            // after the last saved position, which the source sent again from there; a consumer that keeps a high-water mark passed over that change).
+            _spooledThrough = Math.Min(spooled ?? long.MaxValue, _nextSeq - 1);
+            _discardThrough = _nextSeq - 1;
+            // before anything is written with AckOn=Delivered; also when the marker names records beyond the recovered end, which a crash lost (they do not
+            // exist, and the records written next get their sequence numbers: never acknowledged unless delivered, as the dropped ones above). Written, or
+            // deleted below, as the drop's clamp is: not made durable by an fsync of the directory (docs/design.md, Not covered).
+            if (spooled is null || spooled > _spooledThrough) WriteMarker(_spooledThrough);
+            if (_deliveredSeq >= _spooledThrough) File.Delete(marker); // everything that may have been acknowledged on this disk is delivered
+        }
         await _inner.StartAsync(ct);
         _cts = new CancellationTokenSource();
+        if (!_leftovers || _o.HoldAtStart <= TimeSpan.Zero) _hold.TrySetResult();
+        else _ = Task.Delay(_o.HoldAtStart, _cts.Token).ContinueWith(_ => _hold.TrySetResult(), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         _writer = Task.Run(() => WriterLoopAsync(_cts.Token), CancellationToken.None);
         _forwarder = Task.Run(() => ForwarderLoopAsync(_cts.Token), CancellationToken.None);
         _persister = Task.Run(() => PersisterLoopAsync(_cts.Token), CancellationToken.None);
@@ -153,17 +326,25 @@ public sealed class SpoolSink : ISink
     {
         if (!File.Exists(System.IO.Path.Combine(directory, SpooledMarker))) return false;
         var cursor = ReadCursor(directory) ?? 0;
+        var spooled = ReadMarker(directory) ?? long.MaxValue; // after it: written with AckOn=Delivered, acknowledged only when delivered
+        var dropped = ReadDropped(directory); // never forwarded: the source sent them again
         foreach (var file in Directory.GetFiles(directory, "*.seg"))
         {
             var data = File.ReadAllBytes(file).AsSpan();
             while (SpoolCodec.TryRead(data, out var r, out var consumed))
             {
-                if (r!.Seq > cursor) return true;
+                if (r!.Seq > cursor && r.Seq <= spooled && !IsDropped(dropped, r)) return true;
                 data = data[consumed..];
             }
         }
         return false;
     }
+
+    /// <summary>What <see cref="SpooledMarker"/> says: the last record that may have been acknowledged because it was on this disk (null: whatever is there).</summary>
+    private static long? ReadMarker(string directory) =>
+        ReadAtomic(System.IO.Path.Combine(directory, SpooledMarker)) is { Length: 8 } data ? BinaryPrimitives.ReadInt64LittleEndian(data) : null;
+
+    private void WriteMarker(long? through) => WriteAtomic(SpooledMarker, w => { if (through is { } t) BinaryPrimitives.WriteInt64LittleEndian(w(8), t); });
 
     /// <summary>Nothing in the directory was acknowledged: the source still has it, and sends it again. Sequence numbers go on.</summary>
     private void DiscardUnacknowledged()
@@ -176,17 +357,23 @@ public sealed class SpoolSink : ISink
             var data = File.ReadAllBytes(file).AsSpan();
             while (SpoolCodec.TryRead(data, out var r, out var consumed)) { last = Math.Max(last, r!.Seq); data = data[consumed..]; }
         }
+        File.Delete(System.IO.Path.Combine(_o.Directory, DroppedFile)); // what it names is deleted below, or was
         if (files.Length == 0) return;
         WriteAtomic(CursorFile, w => BinaryPrimitives.WriteInt64LittleEndian(w(8), last)); // first: what is deleted next counts as dealt with
         foreach (var file in files) File.Delete(file);
     }
 
-    private void Recover()
+    /// <param name="acknowledgedOnDisk">What is in the directory may have been acknowledged because it was on this disk (AckOn=Spooled now, or a run with it
+    /// left the directory): the newest change of each stream that is not delivered yet is kept for <see cref="NewestChangesAsync"/>.</param>
+    /// <param name="discardAfter">Records after this one were written with AckOn=Delivered (<see cref="SpooledMarker"/>): what of them is not delivered is not
+    /// forwarded.</param>
+    private void Recover(bool acknowledgedOnDisk, long discardAfter)
     {
         var cursor = ReadCursor(_o.Directory);
         // from the very first record on: without it a missing first segment could not be told from one that was delivered
         if (cursor is null && !Directory.EnumerateFiles(_o.Directory, "*.seg").Any()) WriteAtomic(CursorFile, w => BinaryPrimitives.WriteInt64LittleEndian(w(8), 0));
         _persistedCursor = cursor ?? 0; // damaged: send everything again (duplicates, never loss)
+        foreach (var (database, through) in ReadDropped(_o.Directory)) _dropped[database] = through;
         var files = Directory.GetFiles(_o.Directory, "*.seg")
             .Select(f => (Path: f, First: long.TryParse(System.IO.Path.GetFileNameWithoutExtension(f), NumberStyles.None, CultureInfo.InvariantCulture, out var s) ? s : -1))
             .OrderBy(f => f.First).ToList();
@@ -207,7 +394,18 @@ public sealed class SpoolSink : ISink
                 if (seg.FirstSeq == 0) seg.FirstSeq = rec.Seq;
                 if ((rec.Seq - seg.FirstSeq) % IndexEvery == 0) seg.Index.Add((rec.Seq, offset));
                 seg.LastSeq = rec.Seq;
-                Remember(rec.Message.MessageId);
+                // Only what is not delivered (beyond the cursor, which every record read is unless the cursor is: _deliveredSeq below): what was delivered is
+                // the destination's, which may have lost it since (found by a review: a change sent again after a destination lost what it acknowledged was
+                // taken for one in the spool, acknowledged and never stored), and a dropped or discarded record is not forwarded.
+                var pending = rec.Seq > _persistedCursor && rec.Seq <= discardAfter && !IsDropped(_dropped, rec);
+                if (pending) Remember(rec.Message.MessageId);
+                if (pending && acknowledgedOnDisk) _leftovers = true;
+                if (pending && acknowledgedOnDisk && rec.Message is { Kind: SinkMessageKind.Change, Database: { } db, Stream: { } stream, Position: { } position })
+                {
+                    if (!_undelivered.TryGetValue(db, out var streams)) _undelivered[db] = streams = new(StringComparer.Ordinal);
+                    streams[stream] = streams.TryGetValue(stream, out var s) && s.Highest.Position!.Value >= position ? s with { LastSeq = rec.Seq, Last = rec.Message }
+                        : (rec.Message, rec.Seq, rec.Message);
+                }
                 expected = rec.Seq + 1;
                 offset += consumed;
             }
@@ -236,6 +434,25 @@ public sealed class SpoolSink : ISink
         _nextSeq = Math.Max(lastSeq, _persistedCursor) + 1;
         _writtenSeq = _durableSeq = _nextSeq - 1;
         _deliveredSeq = Math.Max(_persistedCursor, firstAvailable - 1);
+        // a stream whose last record was delivered had every record delivered (forwarded in order)
+        foreach (var (db, streams) in _undelivered.ToArray())
+        {
+            foreach (var (stream, s) in streams.ToArray()) if (s.LastSeq <= _deliveredSeq) streams.Remove(stream);
+            if (streams.Count == 0) _undelivered.Remove(db);
+        }
+        // A drop names the last record handed out when it was made, which may have been in the write queue then, not on the disk: a crash that lost it gives
+        // its sequence number to a new record, of the dropped database too, which would be passed over and counted as delivered (with AckOn=Spooled
+        // acknowledged at its fsync: never stored, no gap; found by a review). What lies beyond the recovered end does not exist. The clamp is written before
+        // anything new is written (a temporary file, fsync'd and renamed; or the file deleted when nothing of it is left): a later start would otherwise clamp
+        // against a later end and swallow the new records all the same. Neither the rename nor the delete is made durable by an fsync of the directory: a
+        // power loss that brings the older file back after new records got those numbers swallows them all the same (docs/design.md, Not covered).
+        var clamped = false;
+        foreach (var (database, through) in _dropped.ToArray())
+            if (through > _nextSeq - 1) (_dropped[database], clamped) = (_nextSeq - 1, true);
+        // the forwarder has passed what they name
+        var passed = _dropped.Where(d => d.Value <= _deliveredSeq).Select(d => d.Key).ToList();
+        foreach (var database in passed) _dropped.TryRemove(database, out _);
+        if (passed.Count > 0 || clamped) WriteDropped(_dropped.ToArray());
         DeleteDeliveredSegments(keepActive: false);
         OpenActive();
     }
@@ -283,6 +500,8 @@ public sealed class SpoolSink : ISink
 
     public async ValueTask<Task> SendAsync(IReadOnlyList<SinkMessage> messages, CancellationToken ct)
     {
+        _hold.TrySetResult(); // the source sends: it has taken over the streams it found at its start
+        if (messages.Any(m => m.Kind == SinkMessageKind.Heartbeat)) return await HeartbeatAsync(messages, ct);
         if (_fatal is { } f) throw new InvalidOperationException("spool failed", f);
         long bytes = 0;
         foreach (var m in messages)
@@ -304,8 +523,10 @@ public sealed class SpoolSink : ISink
         {
             foreach (var m in messages)
             {
-                if (_o.Deduplicate && _recentIds.Contains(m.MessageId))
-                    continue; // already in the spool (replay after a restart); the acknowledgement below still waits for it
+                // already in the spool (replay after a restart); the acknowledgement below still waits for it. Not for a database whose records were dropped:
+                // the copy in the spool is never forwarded
+                if (_o.Deduplicate && !(m.Database is { } d && _dropped.ContainsKey(d)) && _recentIds.Contains(m.MessageId))
+                    continue;
                 var rec = new SpoolRecord(_nextSeq++, now, m);
                 Remember(m.MessageId);
                 Interlocked.Add(ref _queuedBytes, m.Size);
@@ -316,6 +537,26 @@ public sealed class SpoolSink : ISink
         }
         return Wait(waitSeq);
     }
+
+    /// <summary>
+    /// Heartbeats do not go through the spool: it forwards strictly in order, so one that the destination refuses would hold up every database behind
+    /// it. With <see cref="SpoolAck.Delivered"/> what was sent before one was acknowledged because the destination has it, so it goes to the destination
+    /// directly, behind it. With <see cref="SpoolAck.Spooled"/> an acknowledgement only means that it is on this disk, and a heartbeat would claim that
+    /// the destination has what it may not have yet: refused. So also with <see cref="SpoolAck.Delivered"/> while records that a run with
+    /// <see cref="SpoolAck.Spooled"/> left are not delivered yet: their sources moved on behind them, and a heartbeat would reach the destination before them.
+    /// </summary>
+    private ValueTask<Task> HeartbeatAsync(IReadOnlyList<SinkMessage> messages, CancellationToken ct)
+    {
+        if (messages.Any(m => m.Kind != SinkMessageKind.Heartbeat)) throw new ArgumentException("a heartbeat goes alone, not in a call with changes", nameof(messages));
+        if (_o.AckOn == SpoolAck.Spooled)
+            throw new InvalidOperationException("the spool acknowledges what is on its own disk (AckOn=Spooled), so it takes no heartbeat: it would claim more than the destination has");
+        if (_spooledThrough - DeliveredSeq is > 0 and var left)
+            throw new InvalidOperationException($"the spool still holds {left} record(s) that a run with AckOn=Spooled acknowledged because they were on its own disk: until they are delivered it takes no heartbeat, which would claim more than the destination has");
+        return _inner.SendAsync(messages, ct);
+    }
+
+    public string? HeartbeatRetention => _inner.HeartbeatRetention;
+    public string? UnsupportedRetention => _inner.UnsupportedRetention;
 
     /// <summary>Adds an id to the bounded de-duplication window. Caller holds _appendLock (or runs during recovery).</summary>
     private void Remember(string id)
@@ -427,6 +668,7 @@ public sealed class SpoolSink : ISink
         using var reader = new DiskReader(this);
         try
         {
+            await _hold.Task.WaitAsync(ct);
             while (!ct.IsCancellationRequested)
             {
                 // retire acknowledgements in order
@@ -467,8 +709,18 @@ public sealed class SpoolSink : ISink
                     if (batch.Count == 0) batch = reader.Read(next, limit);
                     if (batch.Count > 0)
                     {
+                        // what was dropped is passed over (a batch of nothing else counts as delivered); what is handed over is noted, in one step with the
+                        // check: a destination found later to have lost what it acknowledged of the database may have stored it behind its new end
+                        var send = new List<SinkMessage>(batch.Count);
+                        lock (_dropLock)
+                            foreach (var r in batch)
+                            {
+                                if (IsDropped(_dropped, r) || (r.Seq > _spooledThrough && r.Seq <= _discardThrough)) continue;
+                                if (r.Message.Database is { } handed) _handed.Add(handed);
+                                send.Add(r.Message);
+                            }
                         Task ack;
-                        try { ack = await _inner.SendAsync(batch.Select(r => r.Message).ToArray(), ct).AsTask().WaitAsync(ct); }
+                        try { ack = send.Count == 0 ? Task.CompletedTask : await _inner.SendAsync(send, ct).AsTask().WaitAsync(ct); }
                         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
                         {
                             // Nothing of this batch was handed over. Handing over anything later now would let it overtake

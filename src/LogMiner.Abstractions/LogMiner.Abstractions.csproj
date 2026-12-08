@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- What a source or a sink of its own project needs to plug into the service (docs/extending.md): the contracts, and nothing that captures.
+       Configuration and logging abstractions come with the framework (.NET 11 has Microsoft.Extensions.*.Abstractions in Microsoft.NETCore.App). -->
+  <PropertyGroup>
+    <RootNamespace>LogMiner.Hosting</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\LogMiner.Core\LogMiner.Core.csproj" />
+  </ItemGroup>
+</Project>

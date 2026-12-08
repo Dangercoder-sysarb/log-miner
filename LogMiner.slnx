@@ -1,14 +1,18 @@
 <Solution>
   <Folder Name="/src/">
+    <Project Path="src/LogMiner.Abstractions/LogMiner.Abstractions.csproj" />
     <Project Path="src/LogMiner.Core/LogMiner.Core.csproj" />
     <Project Path="src/LogMiner.Nats/LogMiner.Nats.csproj" />
+    <Project Path="src/LogMiner.Postgres/LogMiner.Postgres.csproj" />
     <Project Path="src/LogMiner.Service/LogMiner.Service.csproj" />
     <Project Path="src/LogMiner.SqlServer/LogMiner.SqlServer.csproj" />
+    <Project Path="src/LogMiner.SqlServer.Hosting/LogMiner.SqlServer.Hosting.csproj" />
     <Project Path="src/LogMiner.Verify/LogMiner.Verify.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/LogMiner.Core.Tests/LogMiner.Core.Tests.csproj" />
     <Project Path="tests/LogMiner.IntegrationTests/LogMiner.IntegrationTests.csproj" />
+    <Project Path="tests/LogMiner.TestPlugins/LogMiner.TestPlugins.csproj" />
     <Project Path="tests/LogMiner.Verify.Tests/LogMiner.Verify.Tests.csproj" />
   </Folder>
   <Folder Name="/tools/">

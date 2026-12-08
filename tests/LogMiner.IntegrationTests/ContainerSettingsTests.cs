@@ -58,7 +58,8 @@ public sealed class ContainerSettingsTests : IAsyncLifetime, IDisposable
             authorization {
               users: [
                 { user: "lm", password: "{{_natsPassword}}", permissions: {
-                    publish: { allow: [ "cdc.>", "$JS.API.STREAM.INFO.POD", "$JS.API.STREAM.CREATE.POD", "$JS.API.STREAM.MSG.GET.POD" ] },
+                    publish: { allow: [ "cdc.>", "$JS.API.STREAM.INFO.POD", "$JS.API.STREAM.CREATE.POD", "$JS.API.STREAM.MSG.GET.POD",
+                                        "$JS.API.CONSUMER.CREATE.POD.>", "$JS.API.CONSUMER.MSG.NEXT.POD.>", "$JS.API.CONSUMER.DELETE.POD.>" ] },
                     subscribe: { allow: [ "_INBOX.>" ] } } }
                 { user: "lm-verify", password: "{{_natsPassword}}", permissions: {
                     publish: { allow: [ "$JS.API.STREAM.INFO.POD", "$JS.API.CONSUMER.CREATE.POD.>", "$JS.API.CONSUMER.DELETE.POD.>", "$JS.API.CONSUMER.MSG.NEXT.POD.>" ] },
@@ -141,6 +142,7 @@ public sealed class ContainerSettingsTests : IAsyncLifetime, IDisposable
         ["LogMiner__ReleaseIntervalMs"] = "500",
         ["LogMiner__CheckpointIntervalMs"] = "200",
         ["LogMiner__HealthPort"] = _health.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        ["LogMiner__HealthAddress"] = "127.0.0.1", // here a process on this host; in a pod it listens on every interface (the default)
         ["LogMiner__Sink__NatsJetStream__Url"] = $"nats://127.0.0.1:{_port}",
         ["LogMiner__Sink__NatsJetStream__Stream"] = "POD",
         ["LogMiner__Sink__NatsJetStream__User"] = "lm",

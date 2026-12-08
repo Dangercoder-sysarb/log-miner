@@ -33,8 +33,12 @@ public sealed record SpoolRecord(long Seq, long AppendedUnixMs, SinkMessage Mess
 /// body = seq i64, appendedUnixMs i64, batch i64, flags u8, database str?, (stream str, commitLsn 10B, sequence i32)?, destination str, key str,
 ///        messageId str, contentType str?, headerCount u16, (name str, value str)*, payloadLength i32, payload
 /// str  = i32 byte length (-1 = null) + UTF-8
+/// flags: 1 = a stream and a position follow, 2 = a heartbeat (<see cref="SinkMessageKind"/>)
 /// </code>
 /// A record is valid only if magic, length bounds and CRC all check out; the first invalid record ends the valid data.
+/// <para>The position is kept in the layout records had before positions were opaque: a <see cref="SqlServerPosition"/> (14 bytes) is written as its
+/// first 10 bytes (the commit LSN) and its last 4 as a little-endian i32 (the sequence), and read back to the same bytes. A message whose position
+/// has another length is refused (<see cref="Problem"/>): a layout for it would make records an older version cannot read.</para>
 /// </summary>
 public static class SpoolCodec
 {
@@ -43,6 +47,7 @@ public static class SpoolCodec
     public const int HeaderSize = 12;
     public const int MaxBodySize = 64 * 1024 * 1024;
     private const byte HasPosition = 1;
+    private const byte IsHeartbeat = 2;
 
     /// <summary>Why the message cannot be spooled (it could not be read back), or null.</summary>
     public static string? Problem(SinkMessage m)
@@ -50,7 +55,10 @@ public static class SpoolCodec
         var size = 3 * (m.Destination.Length + m.Key.Length + m.MessageId.Length + (long)(m.Stream?.Length ?? 0) + (m.Database?.Length ?? 0) + (m.ContentType?.Length ?? 0)) + m.Payload.Length + 256L;
         foreach (var (k, v) in m.Headers) size += 8 + 3L * (k.Length + v.Length);
         return size > MaxBodySize ? $"message {m.MessageId} is larger than a spool record can be ({m.Payload.Length} bytes)"
-             : m.Headers.Count > ushort.MaxValue ? $"message {m.MessageId} has too many headers" : null;
+             : m.Headers.Count > ushort.MaxValue ? $"message {m.MessageId} has too many headers"
+             : m.Stream is not null && m.Position is { Length: not SqlServerPosition.Size } position
+                ? $"message {m.MessageId} has a position of {position.Length} bytes: the spool keeps positions of {SqlServerPosition.Size} bytes only (SQL Server's commit LSN and sequence)"
+             : null;
     }
 
     public static void Write(SpoolRecord r, IBufferWriter<byte> output)
@@ -61,16 +69,15 @@ public static class SpoolCodec
         WriteI64(body, r.Seq);
         WriteI64(body, r.AppendedUnixMs);
         WriteI64(body, r.Batch);
-        var flags = m.Stream is not null && m.Position is not null ? HasPosition : (byte)0;
+        var flags = (byte)((m.Stream is not null && m.Position is not null ? HasPosition : 0) | (m.Kind == SinkMessageKind.Heartbeat ? IsHeartbeat : 0));
         body.GetSpan(1)[0] = flags; body.Advance(1);
         WriteStr(body, m.Database);
-        if (flags == HasPosition)
+        if ((flags & HasPosition) != 0)
         {
             WriteStr(body, m.Stream);
-            var span = body.GetSpan(Lsn.BinarySize);
-            m.Position!.Value.CommitLsn.WriteBinary(span);
-            body.Advance(Lsn.BinarySize);
-            WriteI32(body, m.Position.Value.Sequence);
+            var position = m.Position!.Value.Bytes; // SqlServerPosition.Size bytes (Problem)
+            body.Write(position[..Lsn.BinarySize]);
+            WriteI32(body, BinaryPrimitives.ReadInt32BigEndian(position[Lsn.BinarySize..]));
         }
         WriteStr(body, m.Destination);
         WriteStr(body, m.Key);
@@ -110,13 +117,15 @@ public static class SpoolCodec
             var batch = magic == Magic ? ReadI64(body, ref p) : 0;
             var flags = body[p++];
             string? stream = null;
-            SourcePosition? pos = null;
+            StreamPosition? pos = null;
             var db = ReadStr(body, ref p);
             if ((flags & HasPosition) != 0)
             {
                 stream = ReadStr(body, ref p);
-                var lsn = Lsn.FromBinary(body.Slice(p, Lsn.BinarySize)); p += Lsn.BinarySize;
-                pos = new SourcePosition(lsn, ReadI32(body, ref p));
+                Span<byte> position = stackalloc byte[SqlServerPosition.Size];
+                body.Slice(p, Lsn.BinarySize).CopyTo(position); p += Lsn.BinarySize;
+                BinaryPrimitives.WriteInt32BigEndian(position[Lsn.BinarySize..], ReadI32(body, ref p));
+                pos = StreamPosition.FromBytes(position);
             }
             var destination = ReadStr(body, ref p) ?? "";
             var key = ReadStr(body, ref p) ?? "";
@@ -131,7 +140,7 @@ public static class SpoolCodec
             record = new SpoolRecord(seq, appended, new SinkMessage
             {
                 Database = db, Stream = stream, Position = pos, Destination = destination, Key = key, MessageId = id, ContentType = contentType,
-                Headers = headers, Payload = payload,
+                Headers = headers, Payload = payload, Kind = (flags & IsHeartbeat) != 0 ? SinkMessageKind.Heartbeat : SinkMessageKind.Change,
             }, batch);
             consumed = HeaderSize + (int)length;
             return true;

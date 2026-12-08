@@ -289,7 +289,7 @@ public static class SelfTest
     private static async Task<Dictionary<string, Dictionary<string, string>>> RowsAsync(DatabaseCapture capture, SqlSnapshotSource snapshots, string table, CancellationToken ct)
     {
         var layout = capture.Schema!.Tables.First(t => t.Table == table);
-        var chunk = await snapshots.ReadChunkAsync(layout, null, 10_000, ct);
+        var chunk = await snapshots.ReadChunkAsync(layout, null, 10_000, lockTable: false, ct);
         var rows = new Dictionary<string, Dictionary<string, string>>();
         foreach (var r in chunk.Rows)
         {
