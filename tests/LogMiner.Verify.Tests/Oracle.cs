@@ -39,9 +39,17 @@ internal sealed class Oracle
         public readonly HashSet<(Table, string)> Touched = [];
         /// <summary>Keys a row moved onto in this transaction that nothing was known about: a row may have been there, and leave next.</summary>
         public readonly HashSet<(Table, string)> OntoUnknown = [];
-        /// <summary>Of those, the keys a row came onto from another key (or onto a row that may not be there): if a row alike leaves the key
-        /// next, which of the two left nobody can tell (see <see cref="Table.Maybe"/>).</summary>
+        /// <summary>The keys a row came onto from another key while nothing was known about them (also in <see cref="OntoUnknown"/>), or onto a row
+        /// that may not be there (the first of its rows): if a row alike leaves the key next, which of the two left nobody can tell (see
+        /// <see cref="Table.Maybe"/>).</summary>
         public readonly HashSet<(Table, string)> MovedOnto = [];
+        /// <summary>Keys where the stream has said who was on them in this transaction: a row that may have been there left (or was kept as one that
+        /// may not be there), or a row left the key and none is there (also a row the replica never had). Nothing more may be there unseen, and
+        /// without a row in the replica the key is empty.</summary>
+        public readonly HashSet<(Table, string)> Spent = [];
+        /// <summary>0 before the database's first message, 1 in its first transaction when that came first (its beginning may not be in the stream,
+        /// so what it emptied is not known to be empty), 2 after.</summary>
+        public int Head;
     }
 
     private readonly Dictionary<SimDb, Db> _dbs = [];
@@ -91,13 +99,16 @@ internal sealed class Oracle
         if (!e.IsChange && !db.Ids.Add(e.Id)) return; // delivered again
         if (db.Incarnation != e.Incarnation)
         {
+            if (db.Incarnation is not null) db.Head = 2; // the stream went on: the new incarnation's first transaction is whole
             // another database under the name: nothing known holds
             foreach (var other in _tables.Where(x => x.Key.Db == e.Table.Db)) { other.Value.Rows.Clear(); other.Value.Loads.Clear(); other.Value.Maybe.Clear(); other.Value.Complete = false; }
             (db.Incarnation, db.Position, db.Transaction) = (e.Incarnation, null, null);
             db.Touched.Clear();
             db.OntoUnknown.Clear();
             db.MovedOnto.Clear();
+            db.Spent.Clear();
         }
+        if (e.Op is 'l' or 'r') db.Head = 2;
         if (e.Op == 'l')
         {
             if (e.Phase == "begin") t.Loads.Add(e.Snapshot!);
@@ -120,7 +131,11 @@ internal sealed class Oracle
         }
         var position = (e.CommitLsn!, e.Seq);
         if (db.Position is { } last && (string.CompareOrdinal(position.Item1, last.Commit) < 0 || (position.Item1 == last.Commit && position.Seq <= last.Seq))) return;
-        if (db.Transaction != e.CommitLsn) EndTransaction(db);
+        if (db.Transaction != e.CommitLsn)
+        {
+            EndTransaction(db);
+            db.Head = db.Head == 0 ? 1 : 2;
+        }
         (db.Transaction, db.Position) = (e.CommitLsn, position);
         if (e.Key is null) return;
         var names = e.Key.Select(k => k.Name).ToList();
@@ -132,38 +147,74 @@ internal sealed class Oracle
             var before = Row(e.Before);
             if (t.Rows.TryGetValue(kb, out var rows) && rows.Count > 0)
             {
-                if (leaves && db.MovedOnto.Contains((t, kb)) && !Contradict(rows[^1], before))
+                var mayBe = t.Maybe.Contains(kb) && db.MovedOnto.Contains((t, kb)); // a row came onto one that may not be there, the first of the rows
+                if (leaves && db.MovedOnto.Contains((t, kb)) && !Contradict(rows[^1], before) && (!mayBe || !Contradict(rows[0], before)))
                 {
-                    // the row that came onto this key in this transaction leaves again, or one alike that was there unseen does: whether a row
-                    // stays here nobody can tell (two rows that exchange their keys in one statement, or one that moves there and on in two)
+                    // the row that came onto this key in this transaction leaves again, or one alike that was there unseen (or may not be there)
+                    // does: whether a row stays here nobody can tell (two rows that exchange their keys in one statement, or one that moves there
+                    // and on in two). Once: what leaves after it is the row that stayed
                     rows.RemoveRange(0, rows.Count - 1);
                     t.Maybe.Add(kb);
+                    db.MovedOnto.Remove((t, kb));
+                    db.OntoUnknown.Remove((t, kb));
+                    db.Spent.Add((t, kb));
                 }
                 else
                 {
-                    // the row this is the before image of; if none is, the stream said something else about this row before
-                    var which = rows.FindIndex(r => !Contradict(r, before));
-                    if (which < 0 && db.OntoUnknown.Remove((t, kb))) { which = -2; db.MovedOnto.Remove((t, kb)); } // the row that was there unseen
+                    // the row this is the before image of; if none is, the stream said something else about this row before. Where rows came onto
+                    // one that may not be there, one that came if it can be: that one is there (had the one that may not be there left while two
+                    // came, two would stay)
+                    var came = mayBe ? rows.FindLastIndex(r => !Contradict(r, before)) : -1;
+                    var which = came > 0 ? came : rows.FindIndex(r => !Contradict(r, before));
+                    if (which < 0 && db.OntoUnknown.Remove((t, kb))) { which = -2; db.MovedOnto.Remove((t, kb)); db.Spent.Add((t, kb)); } // the row that was there unseen
                     else if (which < 0) { See($"a before image differs: {e}", chain: true); which = rows.Count - 1; }
                     if (which >= 0) rows.RemoveAt(which);
-                    if (rows.Count == 0) { t.Rows.Remove(kb); t.Maybe.Remove(kb); }
+                    if (mayBe && which == 0)
+                    {
+                        // the row that may not have been there was, and it is what left: the one that came stays
+                        t.Maybe.Remove(kb);
+                        db.MovedOnto.Remove((t, kb));
+                        db.Spent.Add((t, kb));
+                    }
+                    else if (mayBe && leaves && which > 0)
+                    {
+                        // the one that came leaves as itself: the one that may not be there was not, or it would have left when this one came
+                        rows.RemoveAt(0);
+                        db.MovedOnto.Remove((t, kb));
+                    }
+                    if (rows.Count == 0)
+                    {
+                        t.Rows.Remove(kb);
+                        t.Maybe.Remove(kb);
+                        // a row left the key and none is there: nothing unseen may be there until the transaction ends (the row it had, the one
+                        // inserted, or the one that came and left as itself)
+                        if (leaves) { db.OntoUnknown.Remove((t, kb)); db.Spent.Add((t, kb)); }
+                    }
                 }
             }
             else if (t.Complete) See($"a change of a row that a complete replica lacks: {e}", chain: true);
-            else { db.OntoUnknown.Remove((t, kb)); db.MovedOnto.Remove((t, kb)); }
+            else if (db.Spent.Contains((t, kb)) && db.Head != 1) See($"a change of a row on a key this transaction emptied: {e}", chain: true);
+            else
+            {
+                db.OntoUnknown.Remove((t, kb));
+                db.MovedOnto.Remove((t, kb));
+                // a row the replica never had left the key: none is there now, and nothing unseen may be until the transaction ends
+                if (leaves) db.Spent.Add((t, kb));
+            }
         }
         if (e.After is not null)
         {
             if (!t.Rows.TryGetValue(ka, out var rows))
             {
                 t.Rows.Add(ka, rows = []);
-                if (!t.Complete && e.Op == 'u') db.OntoUnknown.Add((t, ka));
-                if (!t.Complete && e.Op == 'u' && leaves) db.MovedOnto.Add((t, ka));
+                // a row inserted on such a key is as one that came from another: a row may have been there (a MERGE that inserts first). But a
+                // row alike that leaves next is the one inserted, so it is not as one that moved there
+                if (!t.Complete && !db.Spent.Contains((t, ka))) db.OntoUnknown.Add((t, ka));
+                if (!t.Complete && e.Op == 'u' && leaves && !db.Spent.Contains((t, ka))) db.MovedOnto.Add((t, ka));
             }
             else if (t.Maybe.Contains(ka) && (e.Op == 'c' || leaves))
             {
-                // the row there may not be: as on a key nothing was known about
-                db.OntoUnknown.Add((t, ka));
+                // the row there may not be: if it is, it leaves next, with its values (it is the first row of the key)
                 db.MovedOnto.Add((t, ka));
             }
             rows.Add(Row(e.After));
@@ -184,6 +235,7 @@ internal sealed class Oracle
         db.Touched.Clear();
         db.OntoUnknown.Clear();
         db.MovedOnto.Clear();
+        db.Spent.Clear();
         db.Transaction = null;
     }
 

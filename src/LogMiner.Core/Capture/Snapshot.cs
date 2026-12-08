@@ -38,11 +38,25 @@ public interface ISnapshotSource
 /// emits in commit order. Requires locking read committed (a version read under RCSI can lag a commit whose log record is
 /// already written) and fully durable commits (delayed durability makes a commit visible before its log record is flushed).
 /// No long transaction, no table lock; resumable by key; on any fault the current chunk is simply re-read.
+/// <para>One more reason to read a chunk again: a transaction in [L, H) brought a row onto a key and a row left that key later in it. Its changes cannot
+/// say whether a row stays there (on a heap, two rows alike that exchange their keys publish what one row moved there and back publishes; a MERGE
+/// that inserts a row alike the one it deletes, what an insert deleted again does), so a consumer whose copy lacked those rows (a first load, or a
+/// gap's) could end without one: read again, the chunk's rows come after the changes. Only where it can matter, so that inserts and deletes of new
+/// keys on a clustered table never hold a load up: the key is among the chunk's rows, or the transaction shows a key that is not the clustered index
+/// (a u that moves a row, or a second row arriving on a key before one left it), where the key may have been empty when the chunk was read.</para>
 /// </summary>
 public sealed class TableSnapshot(TableLayout table, string snapshotId, int chunkSize)
 {
     private readonly HashSet<string> _touched = new(StringComparer.Ordinal);
     private bool _unknownTouched;
+    // keys a row came onto and a row left later in one transaction, of transactions that showed nothing of a key that is not the clustered index
+    private readonly HashSet<string> _cameAndLeft = new(StringComparer.Ordinal);
+    private bool _readAgain;
+    // the transaction being observed: per key whether a row came onto it since one last left; such keys; whether it showed a nonclustered key
+    private Lsn _transaction;
+    private readonly Dictionary<string, bool> _came = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _transactionCameAndLeft = new(StringComparer.Ordinal);
+    private bool _nonclustered;
     private SnapshotChunk? _pending;
 
     public TableLayout Table { get; private set; } = table;
@@ -83,6 +97,10 @@ public sealed class TableSnapshot(TableLayout table, string snapshotId, int chun
         _pending = chunk;
         _touched.Clear();
         _unknownTouched = false;
+        EndTransaction();
+        _transaction = default;
+        _cameAndLeft.Clear();
+        _readAgain = false;
         if (chunk is not null) { Table = chunk.Table; _chunkSeq++; ConsecutiveFailures = 0; }
     }
 
@@ -105,18 +123,57 @@ public sealed class TableSnapshot(TableLayout table, string snapshotId, int chun
         Done = true;
     }
 
-    /// <summary>Called for every change the stream emits before H: records keys committed inside [L, H).</summary>
+    /// <summary>Called for every change the stream emits before H, in order: records keys committed inside [L, H).</summary>
     internal void Observe(Lsn commitLsn, TableLayout table, RowImage? before, RowImage? after)
     {
         if (_pending is null || table.ObjectId != Table.ObjectId || commitLsn < _pending.Low || commitLsn >= _pending.High) return;
-        foreach (var image in new[] { before, after })
-            if (image is null) { }
-            else if (KeyOf(image) is { } key) _touched.Add(key);
-            else _unknownTouched = true; // some row of the chunk may have changed, and it cannot be told which
+        string? from = null, to = null;
+        if (before is not null && (from = KeyOf(before)) is not null) _touched.Add(from);
+        if (after is not null && (to = KeyOf(after)) is not null) _touched.Add(to);
+        // some row of the chunk may have changed, and it cannot be told which
+        if ((before is not null && from is null) || (after is not null && to is null)) { _unknownTouched = true; return; }
+        if (commitLsn != _transaction)
+        {
+            EndTransaction();
+            _transaction = commitLsn;
+        }
+        var moves = before is not null && after is not null && from != to;
+        if (moves) _nonclustered = true;
+        if (from is not null && (after is null || moves))
+        {
+            // a row leaves the key: one came onto it earlier in this transaction
+            if (_came.GetValueOrDefault(from)) _transactionCameAndLeft.Add(from);
+            _came[from] = false;
+        }
+        if (to is not null && (before is null || moves))
+        {
+            // a row comes onto the key: a second one before a row left it is a heap's (or a table clustered on other columns)
+            if (_came.GetValueOrDefault(to)) _nonclustered = true;
+            _came[to] = true;
+        }
+    }
+
+    private void EndTransaction()
+    {
+        if (_transactionCameAndLeft.Count > 0)
+        {
+            if (_nonclustered) _readAgain = true;
+            else _cameAndLeft.UnionWith(_transactionCameAndLeft);
+        }
+        _came.Clear();
+        _transactionCameAndLeft.Clear();
+        _nonclustered = false;
     }
 
     /// <summary>The pending chunk cannot be used: read it again.</summary>
-    internal bool MustReadAgain => _unknownTouched;
+    internal bool MustReadAgain
+    {
+        get
+        {
+            EndTransaction();
+            return _unknownTouched || _readAgain || (_cameAndLeft.Count > 0 && _pending is { } chunk && chunk.Rows.Any(r => KeyOf(r) is { } key && _cameAndLeft.Contains(key)));
+        }
+    }
 
     /// <summary>Rows that survive (no commit to their key in [L, H)). Progress is NOT advanced here: only
     /// <see cref="Acknowledge"/> (after the sink acknowledged the rows) moves the resume key, so a failed send re-reads the chunk.</summary>

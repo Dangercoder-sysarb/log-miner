@@ -700,7 +700,7 @@ public sealed class JetStreamSinkTests(ITestOutputHelper output) : IDisposable
     /// checked on one managed elsewhere that removes messages by itself (work-queue retention: what its consumers acknowledged; a limit per subject), which
     /// cannot tell. Found by a review: every receipt a consumer had taken was a loss there, a gap and a load per database at every start. Found by the review
     /// of that: answered as one gone for an ordinary reason (Unknown), it was not compared without a word, and nothing said that such a stream is not
-    /// supported; now the answer says so (the source reports NOT COMPARED), and so does the sink from its connect (the source logs it, the health shows it).
+    /// supported; now the answer says so (the source reports NOT COMPARED), and so does the sink from its connect (the source logs it; the sink's last error says it after the connect).
     /// </summary>
     [Theory]
     [InlineData("limits", ReceiptState.Lost)]

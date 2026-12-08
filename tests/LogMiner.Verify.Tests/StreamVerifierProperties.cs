@@ -155,8 +155,11 @@ public class StreamVerifierProperties
     /// column was dropped before anything showed it again;</item>
     /// <item>a lost update of a column that was retyped since the stream last showed the row: what the stream had is of the old JSON kind, the
     /// next image of the new one, and by the rules that is a retyped value, not a difference;</item>
-    /// <item>in a table without a complete load, a change of a row whose key another row moved onto earlier in the same transaction: the
-    /// row that was there may be one the stream never showed;</item>
+    /// <item>in a table without a complete load, a change of a row whose key another row moved onto or was inserted on earlier in the same
+    /// transaction (a MERGE on a heap logs such an insert first), until the stream has said who was on that key: the row that was there may be
+    /// one the stream never showed;</item>
+    /// <item>in a table without a complete load, a change lost on a key the stream emptied in an earlier transaction, before a row is inserted or
+    /// moved there: that key is taken for one nothing is known about;</item>
     /// <item>changes of a row the stream had said nothing about yet in a table without a complete load: "only once the key's state is known";</item>
     /// <item>in a table without a complete load, a row moves onto a key nothing was known about and a row alike leaves it in the same transaction
     /// (two rows that exchange their keys, or one that moves there and on): whether a row stays there is not known until a load reads the key,

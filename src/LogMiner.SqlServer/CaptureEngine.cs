@@ -58,6 +58,7 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
     private readonly ConcurrentDictionary<string, string> _notOpened = new();
     private readonly ConcurrentDictionary<string, byte> _notCompared = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _notComparedWhy = new(StringComparer.Ordinal); // logged once per run and database
+    private readonly ConcurrentDictionary<string, byte> _receiptNotCheckedTold = new(StringComparer.Ordinal); // logged once per run and database, apart
     private long _serverStarted; // ticks of SQL Server's start when the run began (0: not known yet): a server that started again may have come back from older disks
     private readonly ConcurrentDictionary<string, DateTimeOffset> _missing = new(); // captured before, gone or closed now: looked for more often for a while
     private readonly ConcurrentDictionary<string, DatabaseCapture> _pumping = new(); // by name: what identifies a stream at the destination
@@ -983,19 +984,27 @@ public sealed class CaptureEngine(CaptureOptions options, ILogActivitySignal sig
         // supported): it goes on from its position, and a loss of the destination's is not noticed for it (found by a review: that was said nowhere, while
         // docs/nats.md promised NOT COMPARED).
         foreach (var name in compared) _notCompared.TryRemove(name, out _);
-        var uncompared = notCompared.Where(n => positions.ContainsKey(n.Database) && !rewritten.Contains(n.Database))
-            .Select(n => (n.Database, Why: $"{n.Why}; whether the server went back to an earlier state is told from the log alone (a position that went back with it is not noticed)"))
-            .Concat(receiptsNotChecked.Where(n => positions.ContainsKey(n) && !rewritten.Contains(n))
-                .Select(n => (Database: n, Why: $"{sink.Name} does not hold the message of its receipt any more and removes messages by itself, so whether it lost what it acknowledged cannot be told; " +
-                                                "it goes on from its position, and a loss of the destination's is not noticed for it")))
-            .ToList();
+        var receiptsUnchecked = receiptsNotChecked.Where(n => positions.ContainsKey(n) && !rewritten.Contains(n)).ToList();
+        var uncompared = notCompared.Where(n => positions.ContainsKey(n.Database) && !rewritten.Contains(n.Database)).ToList();
+        foreach (var name in receiptsUnchecked) _notCompared[name] = 0;
         foreach (var (name, _) in uncompared) _notCompared[name] = 0;
-        // once per run and database, the first few by name and the rest counted: after a while without changes every database of a stream with a MaxAge is here
-        var fresh = uncompared.Where(n => _notComparedWhy.TryAdd(n.Database, n.Why)).ToList();
-        foreach (var (name, why) in fresh.Take(5))
-            _log.LogWarning("{Database}: NOT COMPARED with the destination: {Why}", name, why);
+        // Once per run and database, the first few by name and the rest counted, in two lists: first those whose receipt the destination could not check, as a
+        // loss of the destination's is not noticed for them; then those it said nothing comparable of, whatever the reason (after a while without changes every
+        // database of a stream with a MaxAge is among these: a database with a rarer reason past the first five is only counted, the health line says so). Found by a review: the first were named only while fewer than five of the others were not compared in the
+        // same take-over, and one in both lists only with the other reason.
+        var fresh = receiptsUnchecked.Where(n => _receiptNotCheckedTold.TryAdd(n, 0)).ToList();
+        foreach (var name in fresh.Take(5))
+            _log.LogWarning("{Database}: NOT COMPARED with the destination: {Sink} does not hold the message of its receipt any more and removes messages by itself, so whether it lost what it acknowledged " +
+                            "cannot be told; it goes on from its position, and a loss of the destination's is not noticed for it", name, sink.Name);
         if (fresh.Count > 5)
-            _log.LogWarning("{Count} database(s) in all were not compared with the destination (the first ones above; NotCompared in health): a position that went back with the server, or a loss of the destination's, may not be noticed for them", fresh.Count);
+            _log.LogWarning("{Count} database(s) in all were not compared with the destination, as it does not hold the message of their receipts any more and removes messages by itself (the first ones above; " +
+                            "NotCompared in health): a loss of the destination's is not noticed for them", fresh.Count);
+        var freshOthers = uncompared.Where(n => _notComparedWhy.TryAdd(n.Database, n.Why)).ToList();
+        foreach (var (name, why) in freshOthers.Take(5))
+            _log.LogWarning("{Database}: NOT COMPARED with the destination: {Why}; whether the server went back to an earlier state is told from the log alone (a position that went back with it is not noticed)", name, why);
+        if (freshOthers.Count > 5)
+            _log.LogWarning("{Count} database(s) in all were not compared with the destination, as it said nothing comparable of them (the first ones above; NotCompared in health): a position that went back with the server " +
+                            "is not noticed for them", freshOthers.Count);
         foreach (var (id, (name, incarnation, published)) in found)
         {
             if (_captures.ContainsKey(id) || held.ContainsKey(name)) continue;

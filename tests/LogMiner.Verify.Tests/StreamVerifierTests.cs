@@ -430,6 +430,517 @@ public class StreamVerifierTests
         }
     }
 
+    /// <summary>
+    /// One statement inserts a row onto key 2 and deletes the row that had it, or moves that row on to key 3, the insert logged first: a MERGE on a
+    /// heap with a nonclustered primary key (measured, tests/LogMiner.IntegrationTests/KeyChangeTests.cs, a hash join), here while the table's first
+    /// load runs. The row that had key 2 was there unseen; its change is no before image that differs, and the next loads' rows are no missing
+    /// insert. Before, the verifier took the inserted row for the only one on key 2 and reported both on the real stream (BeforeImage, then
+    /// LoadRowNotInStream).
+    /// </summary>
+    [Theory]
+    [InlineData("deleted")]
+    [InlineData("moved on")]
+    public void A_row_inserted_onto_a_key_whose_unseen_row_leaves_in_the_same_transaction_is_no_difference(string leaves)
+    {
+        Marker("begin");
+        Change("c", "{\"id\":2}", null, "{\"id\":2,\"v\":\"m\"}", block: ++_block, seq: 0);
+        if (leaves == "deleted") Change("d", "{\"id\":2}", "{\"id\":2,\"v\":\"b\"}", null, block: _block, seq: 1);
+        else Change("u", "{\"id\":3}", "{\"id\":2,\"v\":\"b\"}", "{\"id\":3,\"v\":\"b\"}", block: _block, seq: 1);
+        Marker("end", rows: 0);
+        Assert.True(T().Differences == 0, _v.Report().ToText());
+        (string Key, string Row)[] table = leaves == "deleted" ? [("2", "m")] : [("2", "m"), ("3", "b")];
+        foreach (var load in new[] { "L2", "L3" })
+        {
+            Marker("begin", load);
+            foreach (var (key, v) in table) Row($"{{\"id\":{key}}}", $"{{\"id\":{key},\"v\":\"{v}\"}}", load);
+            Marker("end", load, rows: table.Length);
+            Assert.True(T().Differences == 0 && T().RowsInState == table.Length, $"{load}: {_v.Report().ToText()}");
+        }
+        Assert.Equal((Verdict.Verified, 2L), (T().Verdict, T().LoadsCompared));
+    }
+
+    /// <summary>The same once the table's state is complete: the row on key 2 is known, so a delete of another row there is a change that is missing.</summary>
+    [Fact]
+    public void A_row_inserted_onto_a_known_key_whose_delete_names_another_row_is_a_difference()
+    {
+        Marker("begin");
+        Row("{\"id\":2}", "{\"id\":2,\"v\":\"a\"}");
+        Marker("end", rows: 1);
+        Change("c", "{\"id\":2}", null, "{\"id\":2,\"v\":\"m\"}", block: ++_block, seq: 0);
+        Change("d", "{\"id\":2}", "{\"id\":2,\"v\":\"b\"}", null, block: _block, seq: 1);
+        Assert.Equal((1L, 1L), (T().Differences, T().ByKind[DifferenceKind.BeforeImage]));
+    }
+
+    private static string Id(int id) => $"{{\"id\":{id}}}";
+    private static string Values(int id, string v) => $"{{\"id\":{id},\"v\":\"{v}\"}}";
+
+    /// <summary>The table's first load has left key 2 one where a row may have stayed (row 1 moved there and on, or two alike rows exchanged keys).</summary>
+    private void MaybeOnTwo()
+    {
+        Marker("begin");
+        Change("u", Id(2), Values(1, "x"), Values(2, "x"), block: ++_block, seq: 0);
+        Change("u", Id(1), Values(2, "x"), Values(1, "x"), block: _block, seq: 1);
+        Marker("end", rows: 0);
+    }
+
+    /// <summary>
+    /// Once the stream has told more about a key where a row may have stayed, a loss on it shows as it did before such a row was kept. Found by a
+    /// review of that change: every row that left the key in the same transaction set the mark again, though at most one may have been there besides
+    /// the row that came, and a row that came onto a key where one may not be took it for a key nothing was known about, so a before image that was
+    /// neither row passed without a word. In each story the key has no row in any history, or the before image is of no row that can be there.
+    /// </summary>
+    [Theory]
+    [InlineData("two leave, a load")]                // one row came, two alike left: none is there; its insert is lost, and the next load reads it
+    [InlineData("two leave, an update")]             // the same, and an update of the row shows the lost insert
+    [InlineData("two leave, another comes and goes")] // and a row moves onto the empty key and away again: nothing may be there unseen any more
+    [InlineData("inserted and deleted")]             // where a row may not be, one is inserted and deleted: none is there; its insert is lost, an update shows it
+    [InlineData("inserted and deleted, the other leaves")] // and then the row that may not be there leaves: it was not there, or it had left when the other came
+    [InlineData("inserted, an update of neither")]   // inserted, and an update in between is lost: the next before image is neither row
+    [InlineData("inserted, a delete of neither")]
+    [InlineData("moved there, on as neither")]       // a row moves there, an update in between is lost, and it moves on
+    public void What_the_stream_tells_of_a_key_where_a_row_may_have_stayed_is_not_passed_over(string story)
+    {
+        switch (story)
+        {
+            case "two leave, a load" or "two leave, an update" or "two leave, another comes and goes":
+                Marker("begin");
+                Change("u", Id(2), Values(1, "x"), Values(2, "x"), block: ++_block, seq: 0);
+                Change("d", Id(2), Values(2, "x"), null, block: _block, seq: 1);
+                Change("d", Id(2), Values(2, "x"), null, block: _block, seq: 2);
+                if (story == "two leave, another comes and goes")
+                {
+                    Change("u", Id(2), Values(3, "x"), Values(2, "x"), block: _block, seq: 3);
+                    Change("d", Id(2), Values(2, "x"), null, block: _block, seq: 4);
+                }
+                Marker("end", rows: 0);
+                Assert.True((T().Differences, T().RowsInState) == (0, 0), _v.Report().ToText()); // none is there
+                // the insert of row 2 is lost
+                if (story == "two leave, an update")
+                {
+                    Change("u", Id(2), Values(2, "x"), Values(2, "y"));
+                    Assert.True((T().Differences, T().ByKind[DifferenceKind.RowNotThere]) == (1, 1), _v.Report().ToText());
+                    break;
+                }
+                Marker("begin", "L2");
+                Row(Id(2), Values(2, "x"), "L2");
+                Marker("end", "L2", rows: 1);
+                Assert.True((T().Differences, T().ByKind[DifferenceKind.LoadRowNotInStream]) == (1, 1), _v.Report().ToText());
+                break;
+            case "inserted and deleted":
+                MaybeOnTwo();
+                Change("c", Id(2), null, Values(2, "a"), block: ++_block, seq: 0);
+                Change("d", Id(2), Values(2, "a"), null, block: _block, seq: 1);
+                Change("c", Id(7), null, Values(7, "q"));
+                Assert.True((T().Differences, T().RowsInState) == (0, 2), _v.Report().ToText()); // rows 1 and 7
+                // the insert of row 2 "a" is lost
+                Change("u", Id(2), Values(2, "a"), Values(2, "b"));
+                Assert.True((T().Differences, T().ByKind[DifferenceKind.RowNotThere]) == (1, 1), _v.Report().ToText());
+                break;
+            case "inserted and deleted, the other leaves":
+                MaybeOnTwo();
+                Change("c", Id(2), null, Values(2, "a"), block: ++_block, seq: 0);
+                Change("d", Id(2), Values(2, "a"), null, block: _block, seq: 1);
+                Change("d", Id(2), Values(2, "x"), null, block: _block, seq: 2);
+                Assert.True((T().Differences, T().ByKind[DifferenceKind.RowNotThere]) == (1, 1), _v.Report().ToText());
+                break;
+            case "inserted, an update of neither":
+                MaybeOnTwo();
+                Change("c", Id(2), null, Values(2, "a"), block: ++_block, seq: 0);
+                // a -> b is lost
+                Change("u", Id(2), Values(2, "b"), Values(2, "c"), block: _block, seq: 1);
+                Change("c", Id(7), null, Values(7, "q"));
+                Assert.True((T().Differences, T().ByKind[DifferenceKind.BeforeImage]) == (1, 1), _v.Report().ToText());
+                break;
+            case "inserted, a delete of neither":
+                MaybeOnTwo();
+                Change("c", Id(2), null, Values(2, "a"), block: ++_block, seq: 0);
+                // a -> b is lost
+                Change("d", Id(2), Values(2, "b"), null, block: _block, seq: 1);
+                Change("c", Id(7), null, Values(7, "q"));
+                Assert.True((T().Differences, T().ByKind[DifferenceKind.BeforeImage]) == (1, 1), _v.Report().ToText());
+                // and the key is empty: an insert is no missing delete
+                Change("c", Id(2), null, Values(2, "n"));
+                Change("c", Id(8), null, Values(8, "q"));
+                Assert.True(T().Differences == 1, _v.Report().ToText());
+                break;
+            default:
+                MaybeOnTwo();
+                Change("c", Id(5), null, Values(5, "y"));
+                Change("u", Id(2), Values(5, "y"), Values(2, "y"), block: ++_block, seq: 0);
+                // y -> z is lost
+                Change("u", Id(5), Values(2, "z"), Values(5, "z"), block: _block, seq: 1);
+                Change("c", Id(7), null, Values(7, "q"));
+                Assert.True((T().Differences, T().ByKind[DifferenceKind.BeforeImage]) == (1, 1), _v.Report().ToText());
+                // where the stream says it left, nothing stays: the next load does not read key 2
+                Marker("begin", "L2");
+                foreach (var (key, v) in new[] { (1, "x"), (5, "z"), (7, "q") }) Row(Id(key), Values(key, v), "L2");
+                Marker("end", "L2", rows: 3);
+                Assert.True(T().Differences == 1, _v.Report().ToText());
+                break;
+        }
+    }
+
+    /// <summary>What may be so on a key where a row may have stayed is still taken for so (<see cref="What_the_stream_tells_of_a_key_where_a_row_may_have_stayed_is_not_passed_over"/>
+    /// must not go further): a row alike inserted there and one alike leaving in the same transaction (the one that may not be there leaves, or the
+    /// one inserted does), and a row moved there while the one that may not be there leaves, so it was there.</summary>
+    [Theory]
+    [InlineData("inserted alike, one leaves", true)]
+    [InlineData("inserted alike, one leaves", false)]
+    [InlineData("moved there alike, one leaves", true)]
+    [InlineData("moved there alike, one leaves", false)]
+    [InlineData("moved there, the one that may not be leaves", true)]
+    public void Alike_rows_that_come_and_go_where_a_row_may_have_stayed_leave_it_undecided(string story, bool loadReadsIt)
+    {
+        MaybeOnTwo();
+        var table = new List<(int, string)> { (1, "x") };
+        switch (story)
+        {
+            case "inserted alike, one leaves":
+                Change("c", Id(2), null, Values(2, "x"), block: ++_block, seq: 0);
+                Change("d", Id(2), Values(2, "x"), null, block: _block, seq: 1);
+                if (loadReadsIt) table.Add((2, "x"));
+                break;
+            case "moved there alike, one leaves":
+                Change("c", Id(5), null, Values(5, "x"));
+                Change("u", Id(2), Values(5, "x"), Values(2, "x"), block: ++_block, seq: 0);
+                Change("u", Id(6), Values(2, "x"), Values(6, "x"), block: _block, seq: 1);
+                table.Add((6, "x"));
+                if (loadReadsIt) table.Add((2, "x"));
+                break;
+            default:
+                // a heap's two rows exchange keys: row 5 comes to 2 while the row there moves on to 6
+                Change("c", Id(5), null, Values(5, "y"));
+                Change("u", Id(2), Values(5, "y"), Values(2, "y"), block: ++_block, seq: 0);
+                Change("u", Id(6), Values(2, "x"), Values(6, "x"), block: _block, seq: 1);
+                table.AddRange([(2, "y"), (6, "x")]);
+                break;
+        }
+        Marker("begin", "L2");
+        foreach (var (key, v) in table) Row(Id(key), Values(key, v), "L2");
+        Marker("end", "L2", rows: table.Count);
+        Assert.True(T().Differences == 0 && T().RowsInState == table.Count, _v.Report().ToText());
+    }
+
+    /// <summary>The oracle of <see cref="StreamVerifierProperties.Nothing_is_missed"/> sees what the stream tells of a key where a row may have stayed
+    /// (<see cref="What_the_stream_tells_of_a_key_where_a_row_may_have_stayed_is_not_passed_over"/>), so that property asks the verifier for it, and
+    /// nothing where alike rows leave the key undecided; the verifier says the same of the same messages.</summary>
+    [Theory]
+    [InlineData("two leave, a load", true)]
+    [InlineData("two leave, another comes and goes", true)]
+    [InlineData("inserted and deleted", true)]
+    [InlineData("inserted and deleted, the other leaves", true)]
+    [InlineData("inserted, a delete of neither", true)]
+    [InlineData("moved there, on as neither", true)]
+    [InlineData("exchanged", false)] // the next load reads both rows
+    [InlineData("inserted alike, one leaves", false)]
+    [InlineData("moved there, the one that may not be leaves", false)]
+    [InlineData("moved there alike, updated", false)] // which of the two is updated nobody can tell (found by Nothing_is_missed: the oracle took the first)
+    public void The_oracle_sees_the_same_on_a_key_where_a_row_may_have_stayed(string story, bool seen)
+    {
+        var db = new SimDb { Server = "srv", Name = "db" };
+        var t = new SimTable { Db = db, Schema = "dbo", Name = "t", Cols = [new SimCol("id", ColType.Int), new SimCol("v", ColType.Text)], KeyCols = ["id"], KeyKind = 0 };
+        db.Tables.Add(t);
+        var (oracle, verifier, block, n) = (new Oracle(), new StreamVerifier(), 0x10, 0);
+        void Add(Ev e)
+        {
+            e.Id = e.IsChange ? $"{e.CommitLsn}:{e.Seq}" : $"m{n}";
+            oracle.Add(e);
+            verifier.Add(e.Subject, e.Payload, e.Id, (ulong)++n);
+        }
+        static List<(string, string)> Key(int id) => [("id", id.ToString(CultureInfo.InvariantCulture))];
+        static List<(string, string)>? Image(int id, string? v) => v is null ? null : [("id", id.ToString(CultureInfo.InvariantCulture)), ("v", $"\"{v}\"")];
+        // the before image is of row `from`; seq > 0: in the transaction of the change before
+        void Change(char op, int key, int from, string? before, string? after, int seq = 0)
+        {
+            if (seq == 0) block++;
+            var lsn = $"0000002A:{block:X8}:0001";
+            Add(new Ev { Table = t, Incarnation = "i1", Op = op, Key = Key(key), Before = Image(from, before), After = Image(key, after), Lsn = lsn, CommitLsn = lsn, Seq = seq });
+        }
+        void Load(string load, params (int Key, string V)[] rows)
+        {
+            Add(new Ev { Table = t, Incarnation = "i1", Op = 'l', Snapshot = load, Phase = "begin" });
+            foreach (var (key, v) in rows) Add(new Ev { Table = t, Incarnation = "i1", Op = 'r', Key = Key(key), After = Image(key, v), Snapshot = load });
+            Add(new Ev { Table = t, Incarnation = "i1", Op = 'l', Snapshot = load, Phase = "end", Rows = rows.Length });
+        }
+        if (story.StartsWith("two leave", StringComparison.Ordinal))
+        {
+            Add(new Ev { Table = t, Incarnation = "i1", Op = 'l', Snapshot = "L1", Phase = "begin" });
+            Change('u', 2, 1, "x", "x");
+            Change('d', 2, 2, "x", null, seq: 1);
+            Change('d', 2, 2, "x", null, seq: 2);
+            if (story == "two leave, another comes and goes")
+            {
+                Change('u', 2, 3, "x", "x", seq: 3);
+                Change('d', 2, 2, "x", null, seq: 4);
+            }
+            Add(new Ev { Table = t, Incarnation = "i1", Op = 'l', Snapshot = "L1", Phase = "end", Rows = 0 });
+            Load("L2", (2, "x")); // its insert was lost
+        }
+        else
+        {
+            // key 2 may have a row "x" (MaybeOnTwo)
+            Add(new Ev { Table = t, Incarnation = "i1", Op = 'l', Snapshot = "L1", Phase = "begin" });
+            Change('u', 2, 1, "x", "x");
+            Change('u', 1, 2, "x", "x", seq: 1);
+            Add(new Ev { Table = t, Incarnation = "i1", Op = 'l', Snapshot = "L1", Phase = "end", Rows = 0 });
+            switch (story)
+            {
+                case "inserted and deleted":
+                    Change('c', 2, 2, null, "a");
+                    Change('d', 2, 2, "a", null, seq: 1);
+                    Change('u', 2, 2, "a", "b"); // the insert of "a" in between was lost
+                    break;
+                case "inserted and deleted, the other leaves":
+                    Change('c', 2, 2, null, "a");
+                    Change('d', 2, 2, "a", null, seq: 1);
+                    Change('d', 2, 2, "x", null, seq: 2);
+                    break;
+                case "inserted, a delete of neither":
+                    Change('c', 2, 2, null, "a");
+                    Change('d', 2, 2, "b", null, seq: 1);
+                    break;
+                case "moved there, on as neither":
+                    Change('c', 5, 5, null, "y");
+                    Change('u', 2, 5, "y", "y");
+                    Change('u', 5, 2, "z", "z", seq: 1);
+                    break;
+                case "exchanged":
+                    Load("L2", (1, "x"), (2, "x"));
+                    break;
+                case "inserted alike, one leaves":
+                    Change('c', 2, 2, null, "x");
+                    Change('d', 2, 2, "x", null, seq: 1);
+                    Load("L2", (1, "x"), (2, "x"));
+                    break;
+                case "moved there alike, updated":
+                    Change('c', 5, 5, null, "x");
+                    Change('u', 2, 5, "x", "x");
+                    Change('u', 2, 2, "x", "x", seq: 1);
+                    Load("L2", (1, "x"), (2, "x"));
+                    break;
+                default:
+                    Change('c', 5, 5, null, "y");
+                    Change('u', 2, 5, "y", "y");
+                    Change('u', 6, 2, "x", "x", seq: 1);
+                    Load("L2", (1, "x"), (2, "y"), (6, "x"));
+                    break;
+            }
+            Change('c', 7, 7, null, "q"); // the transaction before is over
+        }
+        Assert.True((oracle.Seen is not null) == seen, $"the oracle sees: {oracle.Seen ?? "nothing"}");
+        Assert.True((verifier.Differences > 0) == seen, verifier.Report().ToText());
+    }
+
+    /// <summary>
+    /// Plays a story on a table whose first load runs meanwhile, to the oracle of <see cref="StreamVerifierProperties.Nothing_is_missed"/> and to the
+    /// verifier alike. Transactions are parted by " / ", their changes by spaces: "c2x" inserts row 2 with v "x", "d2x" deletes it (its before image),
+    /// "u5x>2x" changes row 5 "x" into row 2 "x"; "r2x" in place of a transaction is a row that load reads. Then that load ends, having read those rows,
+    /// and what follows " | " comes after its end (the table is complete then). A second load reads <paramref name="table"/> ("2x 3y"). What each said
+    /// before the second load and after it.
+    /// </summary>
+    private static (string? SeenFirst, TableReport First, string? Seen, TableReport Last, string Text) Play(string story, string table)
+    {
+        var db = new SimDb { Server = "srv", Name = "db" };
+        var t = new SimTable { Db = db, Schema = "dbo", Name = "t", Cols = [new SimCol("id", ColType.Int), new SimCol("v", ColType.Text)], KeyCols = ["id"], KeyKind = 0 };
+        db.Tables.Add(t);
+        var (oracle, verifier, block, n) = (new Oracle(), new StreamVerifier(), 0x10, 0);
+        void Add(Ev e)
+        {
+            e.Id = e.IsChange ? $"{e.CommitLsn}:{e.Seq}" : $"m{n}";
+            oracle.Add(e);
+            verifier.Add(e.Subject, e.Payload, e.Id, (ulong)++n);
+        }
+        static List<(string, string)> Key(char id) => [("id", new string(id, 1))];
+        static List<(string, string)> Image(char id, char v) => [("id", new string(id, 1)), ("v", $"\"{v}\"")];
+        void Marker(string load, string phase, long rows = -1) => Add(new Ev { Table = t, Incarnation = "i1", Op = 'l', Snapshot = load, Phase = phase, Rows = rows });
+        Marker("L1", "begin");
+        var parts = story.Split(" | ");
+        var loaded = 0;
+        for (var part = 0; part < parts.Length; part++)
+        {
+            if (part == 1) Marker("L1", "end", rows: loaded);
+            foreach (var transaction in parts[part].Split(" / "))
+            {
+                if (transaction.StartsWith('r'))
+                {
+                    foreach (var r in transaction.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+                        Add(new Ev { Table = t, Incarnation = "i1", Op = 'r', Key = Key(r[1]), After = Image(r[1], r[2]), Snapshot = "L1" });
+                    loaded += transaction.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+                    continue;
+                }
+                var lsn = $"0000002A:{++block:X8}:0001";
+                var seq = 0;
+                foreach (var c in transaction.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var e = new Ev { Table = t, Incarnation = "i1", Op = c[0], Lsn = lsn, CommitLsn = lsn, Seq = seq++ };
+                    if (c[0] == 'c') (e.Key, e.After) = (Key(c[1]), Image(c[1], c[2]));
+                    else if (c[0] == 'd') (e.Key, e.Before) = (Key(c[1]), Image(c[1], c[2]));
+                    else (e.Key, e.Before, e.After) = (Key(c[4]), Image(c[1], c[2]), Image(c[4], c[5]));
+                    Add(e);
+                }
+            }
+        }
+        if (parts.Length == 1) Marker("L1", "end", rows: loaded);
+        var (seenFirst, first, firstText) = (oracle.Seen, verifier.Report().Tables.Single(), verifier.Report().ToText());
+        var read = table.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        Marker("L2", "begin");
+        foreach (var r in read) Add(new Ev { Table = t, Incarnation = "i1", Op = 'r', Key = Key(r[0]), After = Image(r[0], r[1]), Snapshot = "L2" });
+        Marker("L2", "end", rows: read.Length);
+        return (seenFirst, first, oracle.Seen, verifier.Report().Tables.Single(),
+            $"the oracle sees: {seenFirst ?? "nothing"}, after the second load: {oracle.Seen ?? "nothing"}\nafter the first load:\n{firstText}\nafter the second:\n{verifier.Report().ToText()}");
+    }
+
+    /// <summary>
+    /// A row came onto a key nothing was known about: inserted (a MERGE on a heap logs that insert before the delete of the row that had the key,
+    /// 138aaa9) or moved there (9baae53). Once the stream has said who was on that key, nothing unseen is supposed there again in the transaction: the
+    /// row unseen left, the row that came left as itself, or the row the stream had there left first. And a row inserted there that leaves with its
+    /// own values is the one inserted, not one that may not be there. Found with the merge of 138aaa9 into the corrections of 7a72fab: for an insert
+    /// the doubt came back on such a key, so a before image of no row that can be there passed (or showed only at the next load, as another kind),
+    /// and a row was kept as one that may not be there on a key that can hold none, so a lost insert of it passed without a word. The stories with
+    /// "u" were so on next too. The property's oracle did the same. Each story: its first difference, at once ("now") or at the next load ("load"), or
+    /// none ("no"), from the verifier and from the oracle.
+    /// </summary>
+    [Theory]
+    [InlineData("c2x d2x", "2x", "load")]                                   // inserted and deleted again: no row; its insert, lost later, shows
+    [InlineData("c2x u2x>3x", "2x 3x", "load")]                             // inserted and moved on: the same
+    [InlineData("c2x d2x d2x", "2x", "RowNotThere, then load")]             // and a row alike left after it: none is there, so no row could (below)
+    [InlineData("c2x d2x d2x", "", "RowNotThere")]                          // its insert in between is lost, and the table ends without the row
+    [InlineData("c2m d2q d2m c2x d2x", "2x", "load")]                       // the row unseen left, then the one inserted: nothing unseen is there now
+    [InlineData("c2m d2q d2m c2n d2r", "", "now")]
+    [InlineData("c2x d2x c2y d2y c2z d2w", "", "now")]
+    [InlineData("c2x / d2x c2x d2x", "2x", "load")]                         // the row the stream had left first
+    [InlineData("c2x / d2x c2a d2b", "", "now")]
+    [InlineData("c2x / d2x / c2x d2x", "2x", "load")]                       // or in a transaction before
+    [InlineData("c2b / c1a / u1a>2a u2a>3a d2b c2n d2q", "", "now")]        // the row the stream had left after the one that came
+    [InlineData("c2m d2q u2m>2n d2r", "", "now")]                           // the row unseen left, the one inserted was updated
+    [InlineData("c5m / c6x / u5m>2m d2q d2m u6x>2x d2x", "2x", "load")]     // the same where the rows moved there
+    [InlineData("c5m / c6n / u5m>2m d2q d2m u6n>2n d2r", "", "now")]
+    [InlineData("c2x / c5x / d2x u5x>2x d2x", "2x", "load")]
+    [InlineData("c5x / c6y / c7z / u5x>2x d2x u6y>2y d2y u7z>2z d2w", "", "now")] // one moved there may not be; the next leaves as itself
+    [InlineData("c2m d2b", "2m", "no")]                                     // a MERGE inserts onto the key of a row unseen that it deletes (138aaa9)
+    [InlineData("c2m u2b>3b", "2m 3b", "no")]                               // or moves on
+    [InlineData("c3c u3c>6c", "6c", "no")]                                  // an insert whose key changes, on a heap (KeyChangeTests)
+    [InlineData("c3c d3c c6c", "6c", "no")]                                 // the same on a clustered key
+    [InlineData("c2x u2x>2y", "2y", "no")]                                  // inserted and updated
+    [InlineData("u1x>2x u2x>1x", "1x 2x", "no")]                            // alike rows exchanged keys
+    [InlineData("u1x>2x u2x>1x", "1x", "no")]                               // or one changed and changed back: the same messages (9baae53)
+    [InlineData("u1x>2x u2x>1x / c5x / c6y / u5x>2x u6y>2y u2x>7x", "1x 2y 7x", "no")] // two came where one may not be, one alike left: one that came
+    // the row unseen left first, and no row had come yet (a review of heapkey): an insert there has no row unseen beside it either
+    [InlineData("d2q c2a d2b", "", "now")]                                  // the update of 2a to 2b in between is lost
+    [InlineData("u2q>3q c2a d2b", "3q", "now")]
+    [InlineData("d2q c2a u2b>3b", "3b", "now")]
+    [InlineData("d2y u3x>2x d2x | d2x", "", "RowNotThere")]                 // nor is a row that moved there, and left, one that may not be there
+    [InlineData("d2y u3x>2x d2x | u2x>2y", "2y", "RowNotThere")]
+    [InlineData("d2y u3x>2x d2x", "2x", "load")]
+    [InlineData("u2y>1y u3x>2x u2x>3x | d2x", "1y 3x", "RowNotThere")]      // the same with moves only
+    [InlineData("d2y u3x>2x d2x | c2x d2x", "", "no")]                      // the histories with the insert: nothing to say
+    [InlineData("d2y u3x>2x d2x", "", "no")]
+    // a key emptied in the transaction holds no row: a before image of one there is of a row whose arrival is lost (a review of heapkey)
+    [InlineData("r2x / d2x u2x>5x d5x", "5x", "RowNotThere")]               // the insert of 2x again before it moved is lost
+    [InlineData("r2x / d2x d2x", "", "RowNotThere")]
+    [InlineData("r2x / d2x c2x u2x>5x d5x", "5x", "no")]                    // the history with that insert
+    [InlineData("r2x / d2x c2x d2x", "", "no")]
+    [InlineData("c9z / d2q d2q", "9z", "RowNotThere")]
+    public void Once_the_stream_has_said_who_was_on_a_key_nothing_unseen_is_supposed_there_again(string story, string table, string shows)
+    {
+        var (seenFirst, first, seen, last, text) = Play(story, table);
+        switch (shows)
+        {
+            case "now":
+                Assert.True(first.Differences == 1 && first.ByKind[DifferenceKind.BeforeImage] == 1 && seenFirst is not null, text);
+                break;
+            case "RowNotThere":
+                Assert.True(first.Differences == 1 && first.ByKind[DifferenceKind.RowNotThere] == 1 && seenFirst is not null, text);
+                break;
+            case "RowNotThere, then load":
+                // and the row the table has the next load reads is one the stream never inserted
+                Assert.True(first.Differences == 1 && first.ByKind[DifferenceKind.RowNotThere] == 1 && seenFirst is not null && last.Differences == 2 && last.ByKind[DifferenceKind.LoadRowNotInStream] == 1, text);
+                break;
+            case "load":
+                Assert.True(first.Differences == 0 && last.Differences == 1 && last.ByKind[DifferenceKind.LoadRowNotInStream] == 1 && seenFirst is null && seen is not null, text);
+                break;
+            default:
+                Assert.True(last.Differences == 0 && last.Verdict == Verdict.Verified && seen is null, text);
+                break;
+        }
+    }
+
+    /// <summary>
+    /// A stream whose first message of a database is a change may have lost the beginning of that change's transaction (its head is gone: limits, or a
+    /// consumer that came later). There a key the stream saw emptied may hold a row that came in the part that is gone: a heap's rows 1 and 2 shifted
+    /// (u 1a>2a gone, then u 2b>3b) and row a moved on (u 2a>5a). Nothing is said of a before image on such a key in that transaction; in any later one
+    /// it is a row whose arrival is lost. Oracle and verifier alike.
+    /// </summary>
+    [Theory]
+    [InlineData("u2b>3b u2a>5a", false)]
+    [InlineData("u2b>3b d2a", false)]
+    [InlineData("c9z / u2b>3b u2a>5a", true)]
+    [InlineData("c9z / u2b>3b d2a", true)]
+    public void A_key_emptied_in_a_transaction_whose_beginning_the_stream_may_not_hold_is_not_taken_for_empty(string story, bool reported)
+    {
+        var db = new SimDb { Server = "srv", Name = "db" };
+        var t = new SimTable { Db = db, Schema = "dbo", Name = "t", Cols = [new SimCol("id", ColType.Int), new SimCol("v", ColType.Text)], KeyCols = ["id"], KeyKind = 0 };
+        db.Tables.Add(t);
+        var (oracle, verifier, block, n) = (new Oracle(), new StreamVerifier(), 0x10, 0);
+        static List<(string, string)> Key(char id) => [("id", new string(id, 1))];
+        static List<(string, string)> Image(char id, char v) => [("id", new string(id, 1)), ("v", $"\"{v}\"")];
+        foreach (var transaction in story.Split(" / "))
+        {
+            var lsn = $"0000002A:{++block:X8}:0001";
+            var seq = 3; // not the first change of its transaction
+            foreach (var c in transaction.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var e = new Ev { Table = t, Incarnation = "i1", Op = c[0], Lsn = lsn, CommitLsn = lsn, Seq = seq++ };
+                if (c[0] == 'c') (e.Key, e.After) = (Key(c[1]), Image(c[1], c[2]));
+                else if (c[0] == 'd') (e.Key, e.Before) = (Key(c[1]), Image(c[1], c[2]));
+                else (e.Key, e.Before, e.After) = (Key(c[4]), Image(c[1], c[2]), Image(c[4], c[5]));
+                e.Id = $"{e.CommitLsn}:{e.Seq}";
+                oracle.Add(e);
+                verifier.Add(e.Subject, e.Payload, e.Id, (ulong)++n);
+            }
+        }
+        var report = verifier.Report();
+        Assert.True((verifier.Differences > 0) == reported && (oracle.Seen is not null) == reported, $"the oracle sees: {oracle.Seen ?? "nothing"}\n{report.ToText()}");
+        if (reported) Assert.True(report.Tables.Single().ByKind[DifferenceKind.RowNotThere] == 1, report.ToText());
+    }
+
+    /// <summary>
+    /// The cost of taking a row inserted onto a key nothing was known about, that leaves with its own values, for the one inserted
+    /// (<see cref="Once_the_stream_has_said_who_was_on_a_key_nothing_unseen_is_supposed_there_again"/>): a MERGE on a heap that inserts row 2 and deletes
+    /// a row 2 alike that the stream never showed, the insert logged first, publishes c 2x, d 2x, the same as a row inserted and deleted again. The row
+    /// it inserted is taken for gone, and the next load's row 2 is reported as a missing insert; or, when the transaction changes that row again, its
+    /// before image is reported at once, as a BeforeImage (another row came onto the key since) or a RowNotThere (the key is taken for empty): false
+    /// differences, chosen over keeping the row as one that may not be there, which let a lost insert on a key that can hold no row pass without a
+    /// word. Not measured: KeyChangeTests has the MERGE with rows that differ, none that deletes a row alike the one it inserts. (The BeforeImage form
+    /// was found by a review of heapkey; the RowNotThere form came with telling a key the transaction emptied.)
+    /// </summary>
+    [Theory]
+    [InlineData("c2x d2x", "2x", "load")]
+    [InlineData("c3x d3x u1y>3y u3x>1x", "1x 3y", "now")] // and the rows on 1 and 3 exchange their keys
+    [InlineData("c2x d2x d2x", "", "RowNotThere")]        // and the row it inserted is deleted
+    public void A_MERGE_that_inserts_a_row_alike_one_unseen_it_deletes_is_reported_as_a_difference(string story, string table, string shows)
+    {
+        var (_, first, _, last, text) = Play(story, table);
+        if (shows == "load") Assert.True(first.Differences == 0 && last.Differences == 1 && last.ByKind[DifferenceKind.LoadRowNotInStream] == 1, text);
+        else Assert.True(first.Differences == 1 && first.ByKind[shows == "now" ? DifferenceKind.BeforeImage : DifferenceKind.RowNotThere] == 1, text);
+    }
+
+    /// <summary>
+    /// What the verifier still cannot tell before a table's first load ends: a key the stream emptied in an earlier transaction is taken for one
+    /// nothing is known about, so a row inserted (138aaa9) or moved (9baae53) onto it may have a row unseen there. A change lost between the two
+    /// transactions then passes: the delete of the row it brought is taken for the row unseen leaving, or a row alike that came and left is kept as
+    /// one that may not be there and the next load's row settles it. On next before the merge the first was a BeforeImage, as an insert there had
+    /// no row unseen. Telling them would take remembering every key emptied until a load ends: without bound on a table that gets no load.
+    /// </summary>
+    [Theory]
+    [InlineData("c2x / d2x / c2a d2b", "2a")]          // the insert of 2b in between is lost
+    [InlineData("c2x / c5x / d2x / u5x>2x d2x", "2x")] // an insert of 2x after it is lost
+    public void A_change_lost_on_a_key_emptied_in_an_earlier_transaction_is_not_told_before_a_first_load_ends(string story, string table)
+    {
+        var (_, first, seen, last, text) = Play(story, table);
+        Assert.True(first.Differences == 0 && last.Differences == 0 && seen is null, text);
+    }
+
     [Fact]
     public void A_key_too_long_to_keep_still_tells_its_rows_apart()
     {
