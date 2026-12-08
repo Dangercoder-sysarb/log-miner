@@ -1703,10 +1703,13 @@ public class CapturePipelineProperties
                 Cover("compared-on-restart");
             }
             // what the engine does before anything is sent (CaptureEngine.CheckReceiptsAsync)
-            // through the sink, as the engine asks: a spool drops what it holds of a database whose receipt is lost, and answers with what the destination holds
+            // through the sink, as the engine asks: a spool drops what it holds of a database whose receipt is lost, and answers with what the destination holds.
+            // What it holds and has not delivered is read before it is asked: its forwarder passes over what it dropped at once, which a read after the answer
+            // raced (the fixed case below then found "not lost while the spool held" now and then)
+            var undelivered = _useSpool && _spool is { } spool && spool.DeliveredSeq < spool.LastSeq; // none yet in the constructor
             if (position?.Receipt is { } receipt && Sync(() => Sink.VerifyAsync(new Dictionary<string, string> { ["db"] = receipt }, CancellationToken.None).AsTask())["db"] == ReceiptState.Lost)
             {
-                if (_useSpool) Cover((_lostWithUndelivered |= _spool!.DeliveredSeq < _spool.LastSeq) ? "lost-receipt(spool, records not delivered)" : "lost-receipt(spool)");
+                if (_useSpool) Cover((_lostWithUndelivered |= undelivered) ? "lost-receipt(spool, records not delivered)" : "lost-receipt(spool)");
                 // how far back the destination went: its newest change of the stream
                 var held = Sync(() => Sink.NewestChangesAsync(new Dictionary<string, StreamQuery> { ["db"] = _encoder.QueryOf("db", position.Incarnation, position.Receipt, position.LastCommitLsn) with { Lost = true } }, CancellationToken.None).AsTask());
                 var decision = Reconciliation.AfterLoss(position, held.TryGetValue("db", out var holding), holding);
@@ -1832,9 +1835,12 @@ public class CapturePipelineProperties
             Assert.True(_remote.LoseBeyondSync(_remote.Stored.Count - 1) > 0);
             _powerFailures++;
             Sync(async () => await _spool!.DisposeAsync());
+            // what the Spooled run handed over again after the restore went with it: stored once the destination is up, it would be behind its new end
+            // before the take-over asked (a restored destination that a Spooled run forwards to is not covered, docs/design.md)
+            Assert.Equal(0, _remote.Pending);
             _spoolDelivered = true;
             _remote.Paused = false;
-            OpenSpool();
+            OpenSpool(TimeSpan.FromMinutes(5)); // the service's hold: only the take-over's check of the receipts ends it, however long it takes to come
             _remote.NewProducer();
             _capture = NewCapture();
             Assert.True(_lostWithUndelivered, "the receipt was not lost while the spool held what the Spooled run left");
@@ -2037,13 +2043,13 @@ public class CapturePipelineProperties
         /// </summary>
         private bool _withoutReceipt;
 
-        private void OpenSpool()
+        private void OpenSpool(TimeSpan? hold = null)
         {
             _spool = new SpoolSink(_remote, new SpoolOptions
             {
                 Directory = _spoolDir, AckOn = _spoolDelivered ? SpoolAck.Delivered : SpoolAck.Spooled, SegmentBytes = 4096, ForwardBatchMessages = 3, LiveQueueMessages = 4,
                 CursorFlushInterval = TimeSpan.FromMilliseconds(5), RetryMin = TimeSpan.FromMilliseconds(1), RetryMax = TimeSpan.FromMilliseconds(5),
-                HoldAtStart = TimeSpan.FromSeconds(3), // the service holds for 5 minutes; the take-over comes at once here
+                HoldAtStart = hold ?? TimeSpan.FromSeconds(3), // the service holds for 5 minutes; the take-over comes at once here
             });
             Sync(() => _spool.StartAsync(CancellationToken.None));
         }
