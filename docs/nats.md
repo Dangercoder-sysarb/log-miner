@@ -389,7 +389,7 @@ for each message, in stream order (one database's messages in order):
       c, u, d:
           pos = (source.commit_lsn, source.seq)          # strings compare in log order
           if pos <= position[stream]: acknowledge; continue    # a duplicate: applied before, changes nothing below
-          if source.commit_lsn != that of the table's previous change:      # per table, for one transaction
+          if (source.incarnation, source.commit_lsn) != that of the table's previous change:   # per table, for one transaction
               aside = {}, written = {}, came = {}, mine = {}
           load = the table's open load, if it has one
           u, d: take away the row before; b = its key (a d: key; a u: the key columns' values in before)
