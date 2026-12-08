@@ -61,7 +61,8 @@ public sealed class FaultySink : ISink
     public int Sends { get; private set; }
 
     private volatile bool _paused;
-    /// <summary>The destination is down: nothing handed over is stored or answered until it is up again.</summary>
+    /// <summary>The destination is down: nothing handed over is stored or answered until it is up again. What a client that goes away meanwhile handed
+    /// over goes with it (<see cref="DisposeAsync"/>).</summary>
     public bool Paused
     {
         get => _paused;
@@ -290,8 +291,22 @@ public sealed class FaultySink : ISink
         if (++b.Done == b.Count) completions.Add((b, b.Failed));
     }
 
-    /// <summary>The remote outlives its clients (a restarted spool disposes its inner sink); stop it explicitly.</summary>
-    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    /// <summary>The remote outlives its clients (a restarted spool disposes its inner sink); stop it explicitly. A client that goes away while the
+    /// destination is down takes with it what it handed over and the destination did not take (a client's buffer while it cannot connect): it is never
+    /// stored, also not once the destination is up again, when another process has taken over and asked it what it holds. Found as a flaky fixed case of
+    /// the pipeline model: a spool whose hand-overs failed when the destination was restored handed its records over again, and they were stored behind
+    /// the restored end after the spool had ended, ahead of what the next process sent again ("out of order"), or making the destination's newest change say
+    /// that it held everything up to the position (2 changes never delivered).</summary>
+    public ValueTask DisposeAsync()
+    {
+        lock (_gate)
+            if (_paused)
+            {
+                foreach (var p in _pending) p.Batch.Tcs.TrySetException(new IOException("the producer ended while the destination was down"));
+                _pending.Clear();
+            }
+        return ValueTask.CompletedTask;
+    }
 
     public void Shutdown()
     {
