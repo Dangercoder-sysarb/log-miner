@@ -985,10 +985,17 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
   every transaction that changed the table committed before L, none commits before H, and nothing makes that reading be read again. Its cost: the
   table's writers wait for one chunk's reading. The lock waits 1 s at most (a request that waits holds up the writers that ask after it); one that
   times out fails the reading as any failure does, with the backoff, and after about half an hour of them the table's load fails, the request ends
-  `partial`, and the log says so (an error). No row is given up on the way: a chunk is emitted only from a reading nothing voided. What an operator
-  sees: `logminer_load_chunks_read_again_total` and `logminer_load_chunks_read_locked_total` move, and the log has a warning naming the database,
-  the load and the table, at most one a minute per database (monitoring.md, *Historical loads*). Nothing to do for a load that gets on; a table whose
-  writers cannot spare the lock is loaded when it is quieter (request it again).
+  `partial` (or `failed`, when no table of it was loaded), and the log says so (an error). No row is given up on the way: a chunk is emitted only
+  from a reading nothing voided. After a fault (the destination down, say) the chunk is read again without the lock the first time, and locked
+  again only if that reading is discarded too: before, the count survived the fault and every retry took the lock for a chunk nothing
+  acknowledged (a review; `After_a_fault_a_chunk_is_read_without_the_table_lock_before_it_takes_it_again`). What an operator sees:
+  `logminer_load_chunks_read_again_total` and `logminer_load_chunks_read_locked_total` move, and the log has warnings naming the database, the
+  load and the table: a chunk read again, at most one line a minute per load and table; the first chunk of a load read under the lock, once per
+  load and table; and a reading that fails, the first time in a row and every tenth, with the error and whether it waited for the lock
+  (monitoring.md, *Historical loads*). Before, the limit was per database, nothing said a chunk was read under the lock, and a failed reading said
+  nothing at all: a locked reading that waited behind a long transaction held the writers up at every attempt for half an hour, the counters
+  standing still (a review; `A_chunk_read_under_the_table_lock_and_a_reading_that_fails_are_said_in_the_log`). Nothing to do for a load that gets
+  on; a table whose writers cannot spare the lock is loaded when it is quieter (request it again).
 * **Errors:** a failing chunk read (lock timeout, dropped table) never faults the stream. The load retries with backoff and
   fails on its own after 5 consecutive failures (about half an hour of what the server reports: locks, deadlocks, maintenance). A load that
   did not deliver everything is an error in the log, not information.

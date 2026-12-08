@@ -294,7 +294,7 @@ error 50004: `the log ends at ..., before ... which was read earlier`), which `l
 ## Historical loads in the stream
 
 A load is requested in the state database (see the [README](../README.md#historical-loads)), or by a gap. It runs inside the database's live
-stream, without locking the table, and publishes on the table's subject:
+stream, without locking the table except for a chunk read again three times in a row (below), and publishes on the table's subject:
 
 ```json
 { "op": "l", "key": null, "before": null, "after": null, "load": { "id": "req1.dbo.orders", "phase": "begin" },

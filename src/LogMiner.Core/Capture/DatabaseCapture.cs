@@ -387,7 +387,7 @@ public sealed class DatabaseCapture
         _preparing.Clear();
         _caughtUp = false;
         _lastLsn = default;
-        _snapshot?.Start(null); // a chunk read before the fault is re-read later (rows already emitted are idempotent upserts)
+        _snapshot?.AfterFault(); // a chunk read before the fault is re-read later (rows already emitted are idempotent upserts), first without the table's lock
         var cp = _durable ?? _baseline;
         if (_progress is { } p && (cp is null || p.LastCommitLsn > cp.LastCommitLsn)) cp = p;
         if (cp is not null)
@@ -965,6 +965,7 @@ public sealed class DatabaseCapture
         if (s is null || s.Pending is not null || s.Done || s.RetryAt > DateTimeOffset.UtcNow) return;
         var layout = _schema?.FindTable(s.Table.ObjectId);
         SnapshotChunk chunk;
+        var locked = s.LockNextRead;
         try
         {
             if (layout is null) throw new InvalidOperationException($"{s.Table} is no longer captured (dropped, or CDC disabled)");
@@ -974,12 +975,27 @@ public sealed class DatabaseCapture
                     if (!_ready.Any(r => ReferenceEquals(r.Marker, s)))
                         _ready.Add(new Ready(default, default, [new ChangeEvent { Table = layout, Op = ChangeOp.LoadBegin, Lsn = _lastLsn, CommitLsn = _lastLsn, Sequence = 0, SnapshotId = s.SnapshotId, SnapshotRead = s.AttemptId, Incarnation = Incarnation }],
                             IsSnapshot: true, OnAcknowledged: () => s.Begun = true, Marker: s));
-            chunk = await snapshots.ReadChunkAsync(layout, s.NextAfterKey, s.ChunkSize, s.LockNextRead, ct);
+            if (locked && !s.LockNoted)
+            {
+                // said apart from the lines about readings read again, which come at most once a minute: the lock holds the table's writers up
+                s.LockNoted = true;
+                _notices.Enqueue($"{Name}: historical load {s.SnapshotId}: a chunk of {s.Table.Schema}.{s.Table.Table} is read under a shared lock on the table, as " +
+                                 $"{s.ReadsAgainInARow} reading(s) of it in a row were discarded ({s.LastReadAgain}): its writers wait for that reading, up to 1 s for the lock; " +
+                                 "said once for this load and table (logminer_load_chunks_read_locked_total counts each)");
+            }
+            chunk = await snapshots.ReadChunkAsync(layout, s.NextAfterKey, s.ChunkSize, locked, ct);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             // a failing table read must not fault the stream: the load retries with backoff and fails on its own after a few tries
-            s.ChunkFailed(ex, DateTimeOffset.UtcNow);
+            var now = DateTimeOffset.UtcNow;
+            s.ChunkFailed(ex, now);
+            // said the first time in a row and every tenth: before, nothing was, and a reading that waits for the table's lock behind a long transaction
+            // held its writers up at every attempt for half an hour while the counters stood still (a review)
+            if (s.ConsecutiveFailures == 1 || s.ConsecutiveFailures % 10 == 0 || s.Done)
+                _notices.Enqueue($"{Name}: historical load {s.SnapshotId}: reading a chunk of {s.Table.Schema}.{s.Table.Table}{(locked ? " under a shared lock on the table" : "")} failed, " +
+                                 $"{s.ConsecutiveFailures} time(s) in a row: {s.Error}; " + (s.Done ? "the load of the table has failed"
+                                     : string.Create(System.Globalization.CultureInfo.InvariantCulture, $"it is read again in {(s.RetryAt - now).TotalSeconds:0.#} s{(locked ? ", under the lock again: each attempt holds the table's writers up for up to 1 s" : "")}")));
             if (s.Done)
             {
                 lock (_gate) if (ReferenceEquals(_snapshot, s)) _snapshot = null;
@@ -1022,21 +1038,19 @@ public sealed class DatabaseCapture
 
     /// <summary>Chunks of historical loads whose reading was discarded to read them again (<see cref="TableSnapshot.ReadAgain"/>).</summary>
     public long ChunksReadAgain { get; private set; }
-    private long _readAgainNotedAt;
-    private int _readAgainUnnoted;
 
     /// <summary>A chunk read again says so in the log, but not for every reading of a busy table: the first at once, then at most one line a minute per
-    /// database, with how many readings were discarded since (the counters count them all). Before, nothing said it: a table where such transactions
-    /// commit during every reading held its load, and every load queued behind it, with nothing to see but a request staying "running" (a review of
-    /// 40ff5e8).</summary>
+    /// load and table, with how many readings were discarded since (the counters count them all). Before, nothing said it: a table where such
+    /// transactions commit during every reading held its load, and every load queued behind it, with nothing to see but a request staying "running" (a
+    /// review of 40ff5e8). The limit was per database, so a second table of it read again within the minute was never named (a review).</summary>
     private void NoteReadAgain(TableSnapshot s, string why)
     {
         var now = System.Diagnostics.Stopwatch.GetTimestamp();
-        if (_readAgainNotedAt != 0 && System.Diagnostics.Stopwatch.GetElapsedTime(_readAgainNotedAt, now) < TimeSpan.FromMinutes(1)) { _readAgainUnnoted++; return; }
-        var more = _readAgainUnnoted;
-        (_readAgainNotedAt, _readAgainUnnoted) = (now, 0);
+        if (s.ReadAgainNotedAt != 0 && System.Diagnostics.Stopwatch.GetElapsedTime(s.ReadAgainNotedAt, now) < TimeSpan.FromMinutes(1)) { s.ReadAgainUnnoted++; return; }
+        var more = s.ReadAgainUnnoted;
+        (s.ReadAgainNotedAt, s.ReadAgainUnnoted) = (now, 0);
         _notices.Enqueue($"{Name}: historical load {s.SnapshotId}: a chunk of {s.Table.Schema}.{s.Table.Table} is read again, as {why}: {s.ReadsAgainInARow} reading(s) of it " +
-                         $"discarded in a row, {s.ReadsAgain} in this load, {more} more in this database since the last such line; " +
+                         $"discarded in a row, {s.ReadsAgain} in this load, {more} more of this load since the last such line; " +
                          (s.LockNextRead ? "the next reading takes a shared lock on the table, and its writers wait for that one chunk"
                                          : $"after {s.MaxReadsAgain} in a row a reading takes a shared lock on the table"));
     }

@@ -41,7 +41,8 @@ public interface ISnapshotSource
 /// same value at H as when it was read; a key with a commit in [L, H) is superseded by that commit's event, which the stream
 /// emits in commit order. Requires locking read committed (a version read under RCSI can lag a commit whose log record is
 /// already written) and fully durable commits (delayed durability makes a commit visible before its log record is flushed).
-/// No long transaction, no table lock; resumable by key; on any fault the current chunk is simply re-read.
+/// No long transaction, and no table lock except for a chunk read again <see cref="MaxReadsAgain"/> times in a row (below); resumable by key; on any
+/// fault the current chunk is simply re-read.
 /// <para>One more reason to read a chunk again: a transaction in [L, H) brought a row onto a key and a row left that key later in it. Its changes cannot
 /// say whether a row stays there (on a heap, two rows alike that exchange their keys publish what one row moved there and back publishes; a MERGE
 /// that inserts a row alike the one it deletes, what an insert deleted again does), so a consumer whose copy lacked those rows (a first load, or a
@@ -102,6 +103,11 @@ public sealed class TableSnapshot(TableLayout table, string snapshotId, int chun
     public int MaxReadsAgain { get; init; } = 3;
     /// <summary>The next reading takes a shared lock on the table.</summary>
     internal bool LockNextRead => ReadsAgainInARow >= MaxReadsAgain;
+    /// <summary>The log said that a chunk of this load is read under the table's lock (once per load and table).</summary>
+    internal bool LockNoted { get; set; }
+    /// <summary>When the log last said that a chunk of this load is read again, and how many readings it did not say since.</summary>
+    internal long ReadAgainNotedAt { get; set; }
+    internal int ReadAgainUnnoted { get; set; }
 
     internal SnapshotChunk? Pending => _pending;
     /// <summary>Unique id of the pending chunk (part of the snapshot rows' message ids).</summary>
@@ -143,6 +149,15 @@ public sealed class TableSnapshot(TableLayout table, string snapshotId, int chun
         LastReadAgain = reason;
         if (ReadsAgainInARow >= 2 && !LockNextRead)
             RetryAt = now + TimeSpan.FromMilliseconds(Math.Min(RetryDelay.TotalMilliseconds * Math.Pow(2, ReadsAgainInARow - 2), 30_000));
+    }
+
+    /// <summary>The capture went back to its checkpoint (a fault): the pending chunk is read again, without the table's lock the first time. Before, the
+    /// readings discarded in a row survived the fault, and every retry while the destination was down read the chunk under the lock, holding the
+    /// table's writers up each time for a chunk nothing acknowledged (a review). If that reading is discarded too, the next one locks again.</summary>
+    internal void AfterFault()
+    {
+        Start(null);
+        if (ReadsAgainInARow >= MaxReadsAgain) ReadsAgainInARow = MaxReadsAgain - 1;
     }
 
     /// <summary>A chunk read failed (lock timeout, table dropped, ...): retry later, or give up after too many in a row.</summary>

@@ -165,11 +165,15 @@ the clustered index that is rare; on a heap, or a table clustered on other colum
 (an insert deleted again, a key changed and changed back, rows renumbered, a `MERGE`) does it. A chunk read again three times in a row is then read
 under a shared lock on its table (the first again at once, the second after the retry delay): the load gets on, and the table's writers wait for that
 one reading (up to 1 s for the lock, then the reading fails and is tried again after a pause; after enough failures in a row the load fails and says
-so). No label per database or table, as for every number here: the log names them, at most one line a minute per database
-(`<database>: historical load <id>: a chunk of <schema.table> is read again, as ...: <n> reading(s) of it discarded in a row, ...`, a warning). Both
-are counted for the process, and come with every engine. No alert: a load requested while such a table is busy reads chunks again all the time,
-which says nothing wrong; what to look at is a request that stays `running` (below, *LogMinerGapRecorded*): with these counters still and no such
-line it is slow, with them moving its table is busy and every lock it takes holds the writers up for a moment.
+so). No label per database or table, as for every number here: the log names them, in warnings:
+`<database>: historical load <id>: a chunk of <schema.table> is read again, as ...: <n> reading(s) of it discarded in a row, ...` (at most one a
+minute per load and table), `... a chunk of <schema.table> is read under a shared lock on the table, as <n> reading(s) of it in a row were
+discarded ...` (once per load and table), and `... reading a chunk of <schema.table> [under a shared lock on the table] failed, <n> time(s) in a row:
+<error>; it is read again in <s> s ...` (the first failure in a row and every tenth; a reading that cannot get the lock is one). Both counters are
+counted for the process, and come with every engine. No alert: a load requested while such a table is busy reads chunks again all the time, which
+says nothing wrong; what to look at is a request that stays `running` (below, *LogMinerGapRecorded*): with these counters still and none of these
+lines it is slow; with them moving its table is busy and every lock it takes holds the writers up for a moment; with a recent line that a reading
+failed it is waiting for the table (under the lock, each attempt holds the writers up for up to 1 s).
 
 ### The log of the SQL Server instance, *every phase*
 
@@ -399,7 +403,7 @@ A gap was recorded: changes of a database (or a table) may be missing between tw
   `logminer_load_chunks_read_again_total` moves and the log says `a chunk of <table> is read again`, transactions on that table keep making its
   chunks be read again: each such chunk is read under the table's lock after three tries ([Historical loads](#historical-loads-active)), so the load
   gets on; a reading that cannot get the lock fails and is tried again, and after enough failures in a row the table's load fails, the request ends
-  `partial` and the log says which table (request it again when the table is quieter).
+  `partial` (`failed` when it was the request's only table) and the log says which table (request it again when the table is quieter).
 * Find who released the log, if that was the reason ([LogMinerForeignRelease](#logminerforeignrelease)), and stop it.
 * Then mark it: `UPDATE logminer.dbo.gaps SET acknowledged = 1 WHERE id = ...`.
 * The alert also fires for a counter with no sample in the hour before the last (`unless present_over_time(...[1h] offset 1h)`): a new process, or a

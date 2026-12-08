@@ -703,6 +703,8 @@ public class CapturePipelineProperties
         {
             for (var i = 0; i < 1000 && Sync(() => Capture.PumpAsync(Db, _encoder, Sink, _settings, CancellationToken.None, Db, null)); i++) { }
         }
+        /// <summary>One pass: at most one chunk read.</summary>
+        public bool PumpOnce() => Sync(() => Capture.PumpAsync(Db, _encoder, Sink, _settings, CancellationToken.None, Db, null));
         public void Save() => Sync(() => CheckpointCoordinator.SaveAsync([Capture], Store, CancellationToken.None, Sink.ReceiptOf));
         public void Work() { Db.CommitNewInsert(); Pump(); Save(); }
 
@@ -853,6 +855,68 @@ public class CapturePipelineProperties
         t.Pump();
         Assert.Equal(string.Join(",", t.Db.Committed.Select(kv => $"{kv.Key}={kv.Value}")), string.Join(",", Replica(t.Sink.Stored).Select(kv => $"{kv.Key}={kv.Value}")));
     }
+
+    /// <summary>
+    /// A chunk read under the table's lock is said in the log when it first happens in a load (once per load and table), apart from the lines about
+    /// readings read again, which come at most once a minute; and a reading that fails is said the first time in a row and every tenth, with the error
+    /// and whether it waited for the table's lock. Before, the only line about the lock came with the first reading discarded ("after 3 in a row a
+    /// reading takes a shared lock"), its limit was per database, and a failed reading said nothing: a locked reading that waited behind a long
+    /// transaction held the table's writers up at every attempt, for about half an hour, while the counters stood still (a review).
+    /// </summary>
+    [Fact]
+    public void A_chunk_read_under_the_table_lock_and_a_reading_that_fails_are_said_in_the_log()
+    {
+        using var t = new Tenant(5);
+        for (var i = 0; i < 7; i++) t.Work();
+        t.Db.DuringChunkRead = after => t.Db.CommitCameAndLeft(after);
+        var load = new TableSnapshot(SimulatedLog.Layout, "load1", 3) { RetryDelay = TimeSpan.FromMilliseconds(1) };
+        t.Capture.RequestSnapshot(load);
+        var (armed, notices, sw) = (false, new List<string>(), Stopwatch.StartNew());
+        while (!load.Done && sw.Elapsed < TimeSpan.FromSeconds(20))
+        {
+            // the first locked reading cannot get the lock ten times in a row (an error of the server: the load goes on)
+            if (load.LockNextRead && !armed) (t.Db.FailChunkReads, t.Db.ChunkReadFailure, armed) = (10, () => new SimulatedServerException("Lock request time out period exceeded."), true);
+            t.PumpOnce(); // one reading at most, so that the first locked one is the one that fails
+            t.Save();
+            notices.AddRange(Notices(t.Capture));
+        }
+        Assert.True(load.Done && !load.Failed, $"the load did not end in 20 s: {load.Chunks} chunk(s), error {load.Error}\n{string.Join("\n", notices)}");
+        var table = $"{SimulatedLog.Layout.Schema}.{SimulatedLog.Layout.Table}";
+        // every chunk was read under the lock; the log says so once for the load and table
+        Assert.Equal(3, load.LockedReads);
+        Assert.Single(notices, n => n.Contains($"load1: a chunk of {table} is read under a shared lock on the table", StringComparison.Ordinal));
+        var failed = notices.Where(n => n.Contains(" failed, ", StringComparison.Ordinal)).ToList();
+        Assert.True(failed.Count == 2
+            && failed[0].Contains($"reading a chunk of {table} under a shared lock on the table failed, 1 time(s) in a row: SimulatedServerException: Lock request time out period exceeded.", StringComparison.Ordinal)
+            && failed[1].Contains("failed, 10 time(s) in a row", StringComparison.Ordinal) && failed[1].Contains("under the lock again", StringComparison.Ordinal), string.Join("\n", notices));
+    }
+
+    /// <summary>
+    /// After a fault the capture goes back to its checkpoint and reads the pending chunk again: without the table's lock the first time. Before, the
+    /// readings discarded in a row survived the fault, so every retry while the destination was down read the chunk under the table's lock, and its
+    /// writers waited each time for a chunk nothing acknowledged (a review). If that reading is discarded too, the next one locks again.
+    /// </summary>
+    [Fact]
+    public void After_a_fault_a_chunk_is_read_without_the_table_lock_before_it_takes_it_again()
+    {
+        using var t = new Tenant(5);
+        for (var i = 0; i < 7; i++) t.Work();
+        t.Db.DuringChunkRead = after => t.Db.CommitCameAndLeft(after);
+        var load = new TableSnapshot(SimulatedLog.Layout, "load1", 3) { RetryDelay = TimeSpan.FromMilliseconds(1) };
+        t.Capture.RequestSnapshot(load);
+        var sw = Stopwatch.StartNew();
+        while (!load.LockNextRead && sw.Elapsed < TimeSpan.FromSeconds(10)) t.PumpOnce();
+        Assert.True(load.LockNextRead && t.Db.LockedChunkReads == 0, $"{load.ReadsAgainInARow} reading(s) discarded in a row, {t.Db.LockedChunkReads} locked");
+        t.Capture.SetFault(new IOException("the destination is down"));
+        Assert.Equal((false, 2), (load.LockNextRead, load.ReadsAgainInARow));
+        // the transactions go on: the reading after the fault, without the lock, is discarded too, and the one after it locks
+        while (!load.LockNextRead && sw.Elapsed < TimeSpan.FromSeconds(10)) t.PumpOnce();
+        Assert.Equal((true, 0), (load.LockNextRead, t.Db.LockedChunkReads));
+        while (t.Db.LockedChunkReads == 0 && sw.Elapsed < TimeSpan.FromSeconds(10)) t.PumpOnce();
+        Assert.Equal(1, t.Db.LockedChunkReads);
+    }
+
+    private sealed class SimulatedServerException(string message) : System.Data.Common.DbException(message);
 
     private static List<string> Notices(DatabaseCapture capture)
     {
@@ -1112,6 +1176,8 @@ public class CapturePipelineProperties
 
         /// <summary>The next n chunk reads fail (lock timeout, ...).</summary>
         public int FailChunkReads { get; set; }
+        /// <summary>What they fail with (default a TimeoutException, which is not the server's: a load gives up after a few).</summary>
+        public Func<Exception>? ChunkReadFailure { get; set; }
 
         /// <summary>Chunks read under the table's lock.</summary>
         public int LockedChunkReads { get; private set; }
@@ -1119,7 +1185,7 @@ public class CapturePipelineProperties
         public async Task<SnapshotChunk> ReadChunkAsync(TableLayout table, object?[]? afterKey, int chunkSize, bool lockTable, CancellationToken ct)
         {
             await Task.Yield();
-            if (FailChunkReads > 0) { FailChunkReads--; throw new TimeoutException("simulated lock timeout"); }
+            if (FailChunkReads > 0) { FailChunkReads--; throw ChunkReadFailure?.Invoke() ?? new TimeoutException("simulated lock timeout"); }
             if (lockTable) LockedChunkReads++;
             var low = End();
             var after = afterKey is null ? int.MinValue : (int)afterKey[0]!;
