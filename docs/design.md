@@ -1008,7 +1008,11 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
   arrive. So requesting a load compares the whole table with the stream, at its place in the stream, without stopping the writers.
 * Rows are kept as hashes (100-260 bytes each in that test), exit code 1 for any difference. Before a table's first load has ended, so are the keys
   the stream emptied (below): 36.8 bytes per key (*measured*, a million `int` keys deleted while the first load ran), at most `--emptied-keys` per
-  table (1,000,000 by default: about 37 MB).
+  table (1,000,000 by default: about 37 MB) and `--emptied-keys-total` for all tables together (10,000,000 by default: about 370 MB). A table whose
+  last load is older than the stream (`MaxAgeDays`, 7 days by default: the usual case in a stream that is not new) keeps them for the whole run, so
+  per table alone the memory had no bound: 1,200 databases with a queue-like table each and a million deletes each in the stream would hold about
+  44 GB, in the capture pod's memory when run there (a review of fix4, by reading; the total is not measured across tables). `kubectl exec` runs
+  it inside the pod's memory limit: give the total room there, or run it elsewhere.
 * *Measured* end to end (`StreamVerificationTests`: SQL Server, engine, NATS; writers, key changes of clustered keys, rollbacks, a column added, a
   restart, three loads): 5,507 messages, all three tables verified; **600 of 600** events taken away one at a time are noticed.
 * *Measured* on the streams of `KeyChangeTests` (the capture and the encoder over SQL Server with TDE on; the stream as handed to the sink, not
@@ -1027,10 +1031,13 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
   bytes per row both); a delete of a million rows the stream never showed, while the table's first load runs, goes at 1.00-1.04 million deletes/s
   instead of 1.13-1.15 million and holds 36.7 bytes per key.
 * It cannot tell: what happened before a table's first whole load (on a clustered key too: a change lost between an insert and the next change of
-  its row in one transaction shows only at the next load that does not read the key, as a missing delete, or at a later insert there, not at once
-  as at 826b5bd, since the stream does not say the key is the clustered index and a heap's `MERGE` logs its insert first: a review of this round,
-  on the stop rule's "unless" side and not fixed, as the fix is a field in `source`;
-  `A_change_lost_between_an_insert_and_the_next_change_of_its_row_before_a_first_load_ends_shows_later`), tables without a key, a lost update that a later one hides in columns that are
+  its row in one transaction shows when the load that ran meanwhile ends, or with no load running at the end of the first one, as a
+  `RowNotInLoad`, not at once as at 826b5bd, since the stream does not say the key is the clustered index and a heap's `MERGE` logs its insert
+  first; before a review of fix4 it showed only at the next load or at a later insert there, and with one load never, on the stop rule's "unless"
+  side; `A_change_lost_between_an_insert_and_the_next_change_of_its_row_during_a_load_is_told_when_it_ends`. Told at once, as at 826b5bd, for the
+  tables named with `--clustered-keys` (`A_change_lost_after_an_insert_on_a_key_the_verifier_is_told_is_clustered_is_told_at_once`): the
+  envelope stays as it is, so the operator says which tables those are; a heap named there gets the false difference of that `MERGE`), tables
+  without a key, a lost update that a later one hides in columns that are
   unavailable or were retyped in between, a delete that is missing at the very end of the stream (reported as undecided until the next message), a
   change lost on a key it emptied while a table that emptied more keys before its first load ended than it remembers was not fully checked (it
   says so, below). A load whose begin marker is not in the stream (lost, or begun before the stream's first message: it cannot tell which) compares
@@ -1040,18 +1047,22 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
   leaves the first begin of that load open, and its end compares since then, which takes in more than the lost begin would have. Nor,
   before a table's first whole load has ended, whether a row stays on a key that a row moved onto while a row with the same values left it in the
   same transaction: two rows that exchange their keys in one statement, and one row that moves there and on in two, publish the same changes
-  (*measured*, `KeyChangeTests`), and a load that runs meanwhile drops both rows (the transaction changed them). That one row is kept as one that may
-  not be there until a load reads its key, a change says which, or a load ends without either; a lost delete or insert of it in between shows only
-  if a value differs. That doubt outlasts the first load when the transaction ran during it (the row carries that load's epoch: the load saw it
-  changed), until the next load ends: a lost insert of a row alike on the key in that time, then that row's delete or update, passes, and after
-  a delete no load can tell, so the table can end verified. And the doubt is kept also where no history publishes the stream: a row that changed
-  twice in the transaction shows that a statement ended in between, when every key held one row, so nothing unseen was on the key
-  (`u2y>1y u3y>2y u1y>2y u2y>3y` on rows 2y and 3y the stream never showed: key 1 is empty; 826b5bd removed the row there and reported the later
-  loss, a `RowNotThere` or a `LoadRowNotInStream`). Telling that needs statement boundaries, which the verifier does not reason about (a review
-  of this round; on the stop rule's "unless" side by its letter, since a table reports less after its first load than at 826b5bd, and **not
-  fixed**: the rule that would tell it is a search over where the transaction's statements may end, of the kind the stop rule holds back;
-  `A_row_kept_as_one_that_may_not_be_there_where_no_row_can_be_is_not_told` pins it). The property's oracle keeps the same doubt, so
-  `Nothing_is_missed` does not ask for it. The doubt arises once for each row that comes onto the key: a further row that leaves it, a row that comes and leaves as
+  (*measured*, `KeyChangeTests`). That one row is kept as one that may not be there until a load reads its key, a change says which, or a load
+  ends; a lost delete or insert of it in between shows only if a value differs. A load that ran while the transaction committed says which when
+  it ends: the miner reads a chunk again where a transaction committed while it was read brought a row onto a key and a row left that key
+  (section 4, since d706328), so the load reads such a key after the transaction, or read it before, when the row was there already and so not
+  unseen; a row in doubt that this load did not read was not there, and goes. So the doubt never outlasts the load it arose in, and after a
+  table's first load none is left (a review of fix4, on the stop rule's "unless" side: before, it outlasted the first load until the next one
+  ended, a lost insert of a row alike on the key in that time, then that row's delete or the next load's row of it, passed, and the table could
+  end verified, where 826b5bd reported a `RowNotThere` or a `LoadRowNotInStream`, also where no history publishes the stream at all, as
+  `u2y>1y u3y>2y u1y>2y u2y>3y` on rows the stream never showed, where a statement must end between the two changes of one row;
+  `Whether_a_row_stays_where_a_row_came_and_left_as_itself_during_a_load_is_told_when_it_ends`). The same holds for a row inserted (or moved)
+  onto a key nothing was known about that stays only because the row unlike it that left the key in its transaction was taken for one there
+  unseen (the `MERGE` below): a load that ran meanwhile and did not read it says the table does not have it, or the arrival of the row that left
+  is missing; its end reports a `RowNotInLoad` and keeps the row as one that may not be there, so the next load tells which without a second
+  difference. The property's generator (`Sim`) reads a chunk again as the miner does, and its oracle takes the same knowledge from a load's end,
+  so `Nothing_is_missed` asks for it. This rests on the miner: a stream from a miner before d706328, where a chunk that held neither row of such a
+  key was not read again (a heap's scan that met neither, section 4), can give a false `RowNotInLoad` for such a row. The doubt arises once for each row that comes onto the key: a further row that leaves it, a row that comes and leaves as
   itself, and a before image of neither row show as they did before. (Before, the row was taken for gone and the next load's row reported as a
   missing insert: found by the property tests. A review then found that every row leaving the key raised the doubt again, and that a row coming
   onto such a key was taken for one onto a key nothing was known about, so a loss there passed without a word; the property's oracle did the same.)
@@ -1095,12 +1106,18 @@ an RCSI version can lag a commit whose log record is already written. Fully dura
   of a database in the stream, as above; nor where a row inserted onto a key nothing was known about left again with its values in the
   transaction, since a row unseen alike may have left instead (the `MERGE` above) and the table then keeps the row it inserted (*measured*: on the
   real streams of `KeyChangeTests`, where the first load reads that chunk again after the `MERGE`, remembering such a key gave a false
-  `LoadRowNotInStream` on the heap and on the other table), so a change lost on such a key in a later transaction, before a load ends, passes as
-  before (`A_key_where_a_row_inserted_left_with_its_values_is_not_remembered_as_emptied`). That memory is bounded per table (`--emptied-keys`, 1,000,000 by default; the memory above). A table that
-  would remember more remembers none until a load of it ends and says so at once (a note, on standard error too); its verdict is `cannot be
-  verified`, "not fully checked from stream sequence X to Y", for the rest of the run, also after loads that compared clean, since a change lost in
-  that part may never show; `--strict` exits 3 for it, as for a table without a key, and without `--strict` the exit code is 0 as for any table that
-  is not verified. It may report too much: for the `MERGE`
+  `LoadRowNotInStream` on the heap and on the other table), so a change lost on such a key in a later transaction, before a load ends, may pass,
+  on a clustered key too, where an insert and a delete of a row in one transaction are ordinary (a documented limit, on the stop rule's
+  documented side: 826b5bd did not tell it either; `A_key_where_a_row_inserted_left_with_its_values_is_not_remembered_as_emptied`), except for a
+  table named with `--clustered-keys`, where no row can be unseen on a key a row is inserted onto and such a key is remembered. That memory is
+  bounded per table (`--emptied-keys`, 1,000,000 by default) and for all tables together (`--emptied-keys-total`, 10,000,000; the memory above).
+  A table that would remember more keeps those it has, remembers no more until a load of it ends, and says so at once (a note, on standard error
+  too); its verdict is `cannot be verified`, "not fully checked from stream sequence X to Y", for the rest of the run, also after loads that
+  compared clean, since a change lost on a key emptied in that part may never show; `--strict` exits 3 for it, as for a table without a key, and
+  without `--strict` the exit code is 0 as for any table that is not verified. (Before a review of fix4 such a table dropped the keys it had as
+  well, so a change lost on one emptied before X passed though the note named only the part from X on;
+  `Keys_remembered_before_the_limit_is_reached_stay_checked`, `Keys_emptied_are_remembered_up_to_a_limit_for_all_tables_together`.) It may
+  report too much: for the `MERGE`
   above, when the first message the stream still holds is in the middle of a replay, for DDL that changes a value's text but not its JSON kind,
   for a column dropped and added again. A renamed table is another table.
 * **Measured** (open until now: the verifier and its tests took an update that moves a row to another key, a `u` with two keys, for something the

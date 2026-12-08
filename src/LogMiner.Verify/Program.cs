@@ -18,7 +18,8 @@ internal static class Program
 {
     private const string Usage = """
         logminer-verify --stream <name> [--url nats://127.0.0.1:4222] [--subject cdc.>] [--creds <file>] [--follow] [--json] [--strict]
-                        [--examples 5] [--replay-window 100000] [--emptied-keys 1000000] [--ignore-load-rows]
+                        [--examples 5] [--replay-window 100000] [--emptied-keys 1000000] [--emptied-keys-total 10000000]
+                        [--clustered-keys <schema.table,...|*>] [--ignore-load-rows]
 
           Reads the stream from its first message and compares it with its tables: every change against the row the stream had (chain), and
           every historical load, row by row, against the state the stream has built.
@@ -32,7 +33,13 @@ internal static class Program
           --examples          examples kept per table and kind of difference
           --replay-window     message ids of load rows remembered per database to pass over repeats (0: none)
           --emptied-keys      keys the stream emptied before a load of a table ended that are remembered per table (37 bytes each); a
-                              table that empties more is not fully checked until a load of it ends, and is never reported as verified
+                              table that empties more keeps those and is not fully checked until a load of it ends, and is never reported
+                              as verified. A table whose last load is older than the stream keeps them for the whole run
+          --emptied-keys-total  the same for all tables together (10,000,000: about 370 MB); past it the table that would remember one more
+                              is not fully checked, as above
+          --clustered-keys    tables whose primary key (or unique key) is the clustered index, in any database, or * for all: there a lost
+                              change between an insert and the next change of its row in one transaction is told at once. Do not list a
+                              heap or a table clustered on other columns (a MERGE there gives a false difference)
           --ignore-load-rows  do not compare the number of rows a load announces with the rows that arrived
           exit code: 0 no difference, 1 differences, 2 usage or connection
         """;
@@ -45,6 +52,8 @@ internal static class Program
         NatsConnectionOptions connection;
         bool follow = false, json = false, strict = false, loadRows = true;
         int examples = 5, window = 100_000, emptied = new VerifierOptions().EmptiedKeys;
+        var emptiedTotal = new VerifierOptions().EmptiedKeysTotal;
+        string[] clustered = [];
         try
         {
             for (var i = 0; i < args.Length; i++)
@@ -63,6 +72,8 @@ internal static class Program
                     case "--examples": examples = int.Parse(Value(), CultureInfo.InvariantCulture); break;
                     case "--replay-window": window = int.Parse(Value(), CultureInfo.InvariantCulture); break;
                     case "--emptied-keys": emptied = int.Parse(Value(), CultureInfo.InvariantCulture) is >= 0 and var n ? n : throw new ArgumentException("--emptied-keys is 0 or more"); break;
+                    case "--clustered-keys": clustered = Value().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries); break;
+                    case "--emptied-keys-total": emptiedTotal = long.Parse(Value(), CultureInfo.InvariantCulture) is >= 0 and var m ? m : throw new ArgumentException("--emptied-keys-total is 0 or more"); break;
                     case "--help" or "-h" or "-?": Console.Out.WriteLine(Usage); return 0;
                     default: throw new ArgumentException($"unknown argument {args[i]}");
                 }
@@ -84,7 +95,7 @@ internal static class Program
 
         using var stop = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
-        var verifier = new StreamVerifier(new VerifierOptions { Examples = examples, ReplayWindow = window, CheckLoadRows = loadRows, EmptiedKeys = emptied });
+        var verifier = new StreamVerifier(new VerifierOptions { Examples = examples, ReplayWindow = window, CheckLoadRows = loadRows, EmptiedKeys = emptied, EmptiedKeysTotal = emptiedTotal, ClusteredKeys = clustered });
         // while following, a difference is said when it is found; the report comes at the end. A note (a table no longer fully checked) is said at once
         if (follow) verifier.OnDifference = d => Console.Error.WriteLine($"DIFFERENT {d}");
         verifier.OnNote = n => Console.Error.WriteLine(n);

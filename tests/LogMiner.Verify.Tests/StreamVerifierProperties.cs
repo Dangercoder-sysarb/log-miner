@@ -179,15 +179,17 @@ public class StreamVerifierProperties
     /// <item>in a table without a complete load, a change of a row whose key another row moved onto or was inserted on earlier in the same
     /// transaction (a MERGE on a heap logs such an insert first), until the stream has said who was on that key: the row that was there may be
     /// one the stream never showed;</item>
-    /// <item>a change lost on a key the stream emptied before a table's first load ended, in a table that emptied more such keys than the verifier
-    /// remembers (<see cref="VerifierOptions.EmptiedKeys"/>; never reached here): the table is then reported as not fully checked, never verified;</item>
+    /// <item>a change lost on a key the stream emptied before a table's first load ended, after the table emptied more such keys than the verifier
+    /// remembers (<see cref="VerifierOptions.EmptiedKeys"/>, <see cref="VerifierOptions.EmptiedKeysTotal"/>; never reached here): the table is then
+    /// reported as not fully checked, never verified, and the keys it remembered before stay checked;</item>
     /// <item>in a table without a complete load, a change lost in a later transaction on a key where a row inserted while nothing was known about the
     /// key left with its own values: a row unseen alike may have left instead (a MERGE on a heap that inserts first), so that key is not known to be
-    /// empty;</item>
+    /// empty (on a clustered key too, unless the verifier is told the key is clustered, which these tables are not);</item>
     /// <item>changes of a row the stream had said nothing about yet in a table without a complete load: "only once the key's state is known";</item>
     /// <item>in a table without a complete load, a row moves onto a key nothing was known about and a row alike leaves it in the same transaction
     /// (two rows that exchange their keys, or one that moves there and on): whether a row stays there is not known until a load reads the key,
-    /// a change names it or a load ends without either, so a lost delete or insert of that one row in between shows only if a value differs;</item>
+    /// a change names it or a load ends (one that ran meanwhile and did not read it says it is not there: the miner, and <see cref="Sim"/>, read a
+    /// chunk again after such a transaction), so a lost delete or insert of that one row in between shows only if a value differs;</item>
     /// <item>a value altered into the value the table has, or in an image nothing is compared with (a row of a load for a key that is new);</item>
     /// <item>a value altered to another JSON kind: that is a retyped column by the rules, so the damage never does that;</item>
     /// <item>markers: a lost begin or end loses a comparison, not an event (an end without its begin compares nothing, and the report counts it);
@@ -196,11 +198,11 @@ public class StreamVerifierProperties
     /// exchanged are a lost change: the first is then below the high-water mark.)</item>
     /// <item>tables without a key.</item>
     /// </list>
-    /// <para>And what someone could see but this oracle does not ask for, as the verifier does not tell it (docs/design.md; a review of this round, not
-    /// fixed): a row kept as one that may not be there where a row that changed twice in the transaction shows nothing unseen was on the key, and that
-    /// doubt past the first load when the transaction ran during it (the oracle keeps the same doubt); and, before a first load ends, a change lost
-    /// between an insert and the next change of its row in one transaction on a clustered key, which the verifier reports only at the next load or
-    /// insert there (the oracle takes the same stream for a heap's MERGE).</para>
+    /// <para>And what someone could see but this oracle does not ask for, as the verifier does not tell it (docs/design.md): before a load runs, a
+    /// change lost between an insert and the next change of its row in one transaction on a clustered key at once (the oracle takes the same stream
+    /// for a heap's MERGE; both tell it when a load ends). (Until a review of fix4 a row kept as one that may not be there outlasted the load it arose
+    /// in, and a lost insert of a row alike on its key passed, in the oracle too; and that lost change on a clustered key showed only at a later load or
+    /// insert there.)</para>
     /// </summary>
     [HegelTest(TestCases = 3000)]
     public void Nothing_is_missed(TestCase tc) => NothingIsMissed(tc);
@@ -271,7 +273,7 @@ public class StreamVerifierProperties
         string[] required =
         [
             "insert", "insert-without-key", "update", "delete", "key-changed", "keys-swapped", "keys-shifted", "transaction-of-several", "unavailable", "new-vlf",
-            "load-begins", "load-row", "load-ends", "chunk-row-dropped", "load-starts-over", "chunk-published-again", "restart-during-load", "replay", "restart-inside-transaction",
+            "load-begins", "load-row", "load-ends", "chunk-row-dropped", "chunk-read-again", "load-starts-over", "chunk-published-again", "restart-during-load", "replay", "restart-inside-transaction",
             "load-message-redelivered", "column-added", "column-dropped", "column-retyped", "column-retyped-back", "incarnation", "incarnation-noted",
             "stream-without-its-head", "stream-head-inside-a-transaction", "merge-inserts-first", "replaced", "table-with-replays", "retyped-value-seen", "table-with-load-started-over",
             "seen-by-chain", "seen-by-load", "harmless", "loaded-first", "seen-on-a-key-emptied-before",

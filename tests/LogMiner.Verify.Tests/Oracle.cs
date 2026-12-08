@@ -27,6 +27,11 @@ internal sealed class Oracle
         /// left the key (two rows that exchange their keys, or one that moves there and on). Nobody can tell which; the next message of the key
         /// can.</summary>
         public readonly HashSet<string> Maybe = new(StringComparer.Ordinal);
+        /// <summary>Of a key in <see cref="Maybe"/>, the loads that ran when its doubt arose; and keys whose row stays only if the row unlike it that
+        /// left the key in the transaction that brought it there was another one there unseen, with the loads that ran then. A load of these that ends
+        /// without having read the key says the row is not there: the miner reads a chunk again where a transaction committed while it was read
+        /// brought a row onto a key and a row left that key (design.md, section 4), so such a row is read after the transaction.</summary>
+        public readonly Dictionary<string, string[]> MaybeDuring = new(StringComparer.Ordinal), Supposed = new(StringComparer.Ordinal);
         /// <summary>Keys the stream emptied while the replica is not complete: a transaction said who was on them, and when it ended none was. Until
         /// a row comes there nobody is on them, as on a key a complete replica lacks. (No limit: the verifier remembers so many and says when it
         /// stops.)</summary>
@@ -123,7 +128,7 @@ internal sealed class Oracle
         {
             if (db.Incarnation is not null) db.Head = 2; // the stream went on: the new incarnation's first transaction is whole
             // another database under the name: nothing known holds
-            foreach (var other in _tables.Where(x => x.Key.Db == e.Table.Db)) { other.Value.Rows.Clear(); other.Value.Loads.Clear(); other.Value.Maybe.Clear(); other.Value.Empty.Clear(); other.Value.Complete = false; }
+            foreach (var other in _tables.Where(x => x.Key.Db == e.Table.Db)) { other.Value.Rows.Clear(); other.Value.Loads.Clear(); other.Value.Maybe.Clear(); other.Value.MaybeDuring.Clear(); other.Value.Supposed.Clear(); other.Value.Empty.Clear(); other.Value.Complete = false; }
             (db.Incarnation, db.Position, db.Transaction, db.AtHead) = (e.Incarnation, null, null, false);
             db.Touched.Clear();
             db.OntoUnknown.Clear();
@@ -140,6 +145,20 @@ internal sealed class Oracle
             else
             {
                 EndTransaction(db);
+                if (t.Loads.Contains(e.Snapshot!))
+                {
+                    // a row this load saw come where it may not be, or one that stays only if a row unseen left its key, and this load did not read: the
+                    // first was not there; the second is not, or the row that left came unseen (a change is lost either way); taken for one that may not be
+                    foreach (var (key, loads) in t.MaybeDuring.ToList())
+                        if (loads.Contains(e.Snapshot!) && t.Maybe.Remove(key)) { t.Rows.Remove(key); t.MaybeDuring.Remove(key); }
+                    foreach (var (key, loads) in t.Supposed.ToList())
+                        if (loads.Contains(e.Snapshot!) && t.Rows.ContainsKey(key))
+                        {
+                            See($"load {e.Snapshot} did not read row {key} that came while it ran and stays only if the row that left was another one unseen: {e}", chain: false);
+                            t.Supposed.Remove(key);
+                            t.Maybe.Add(key);
+                        }
+                }
                 // the replica is complete: every key it lacks is empty, not only those the stream emptied
                 if (t.Loads.Remove(e.Snapshot!)) { t.Complete = true; t.Empty.Clear(); }
             }
@@ -159,6 +178,8 @@ internal sealed class Oracle
             t.Empty.Remove(key);
             t.Rows[key] = [new Row(row)];
             t.Maybe.Remove(key);
+            t.MaybeDuring.Remove(key);
+            t.Supposed.Remove(key);
             return;
         }
         var position = (e.CommitLsn!, e.Seq);
@@ -175,6 +196,9 @@ internal sealed class Oracle
         var ka = Key(e.Key.Select(k => k.Json));
         var kb = e.Before is null ? ka : Key(names.Select(n => e.Before.First(c => c.Name == n).Json));
         var leaves = e.Op == 'd' || kb != ka; // the key of the before image has one row less
+        // a change of the row there says more of it than the load's end could
+        t.Supposed.Remove(kb);
+        t.Supposed.Remove(ka);
         if (e.Before is not null)
         {
             var before = Values(e.Before);
@@ -188,6 +212,7 @@ internal sealed class Oracle
                     // and on in two). Once: what leaves after it is the row that stayed
                     rows.RemoveRange(0, rows.Count - 1);
                     t.Maybe.Add(kb);
+                    t.MaybeDuring[kb] = [.. t.Loads];
                     db.MovedOnto.Remove((t, kb));
                     db.OntoUnknown.Remove((t, kb));
                     db.Spent.Add((t, kb));
@@ -200,7 +225,7 @@ internal sealed class Oracle
                     // there (had the one that may not be there left while two came, two would stay)
                     var came = mayBe ? rows.FindLastIndex(r => r.Fits(before)) : -1;
                     var which = came > 0 ? came : rows.FindIndex(r => r.Fits(before));
-                    if (which < 0 && db.OntoUnknown.Remove((t, kb))) { which = -2; db.MovedOnto.Remove((t, kb)); db.Spent.Add((t, kb)); } // the row that was there unseen
+                    if (which < 0 && db.OntoUnknown.Remove((t, kb))) { which = -2; db.MovedOnto.Remove((t, kb)); db.Spent.Add((t, kb)); t.Supposed[kb] = [.. t.Loads]; } // the row that was there unseen
                     else if (which < 0) { See($"a before image differs: {e}", chain: true); which = rows.Count - 1; }
                     if (which >= 0)
                     {
@@ -218,12 +243,14 @@ internal sealed class Oracle
                         t.Maybe.Remove(kb);
                         db.MovedOnto.Remove((t, kb));
                         db.Spent.Add((t, kb));
+                        if (rows.Count > 0) t.Supposed[kb] = [.. t.Loads];
                     }
                     else if (mayBe && leaves && which > 0)
                     {
                         // the one that came leaves as itself: the one that may not be there was not, or it would have left when this one came
                         rows.RemoveAt(0);
                         db.MovedOnto.Remove((t, kb));
+                        t.Maybe.Remove(kb); // what is left came here: it is there (it stood as one that may not be, which a load's end now takes away)
                     }
                     if (rows.Count == 0)
                     {
@@ -267,6 +294,7 @@ internal sealed class Oracle
                 db.MovedOnto.Add((t, ka));
             }
             rows.Add(new Row(Values(e.After)));
+            t.Supposed.Remove(ka); // the row there is the one this change wrote
             db.Touched.Add((t, ka));
         }
     }

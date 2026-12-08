@@ -140,7 +140,9 @@ dotnet run --project src/LogMiner.Verify -c Release -- --stream LOGMINER --url n
 
 It reads the stream only (no SQL Server, no acknowledgements) and checks every change against the row before it, and every load against what the
 stream has built. `--follow` keeps watching, `--strict` also fails for tables that no load was compared with yet (or that it could not check
-fully: more keys emptied before a table's first load ended than `--emptied-keys`, which it says).
+fully: more keys emptied before a table's first load ended than `--emptied-keys`, or than `--emptied-keys-total` for all tables, which it says).
+`--clustered-keys dbo.orders,dbo.lines` (or `*`) names the tables whose key is the clustered index, which the stream does not say: a lost change
+between an insert and the next change of its row in one transaction is then told at once there, not when a load ends.
 
 ## Heartbeats
 

@@ -360,11 +360,14 @@ public class StreamVerifierTests
 
     /// <summary>
     /// The table's first load runs while row 1 moves onto key 2 and a row with the same values leaves key 2 in the same transaction. That is two
-    /// rows of a heap that exchange their keys in one statement, or one row that moves there and on (or back) in two: the same changes, and the
-    /// load drops its rows of both keys (the transaction changed them). Whether a row stays on key 2 nobody can tell, so the load's end must not
-    /// decide it: the next load does. Found by <see cref="StreamVerifierProperties.A_correct_stream_never_differs"/> (ReproduceFailure
+    /// rows of a heap that exchange their keys in one statement, or one row that moves there and on (or back) in two: the same changes, and nobody
+    /// can tell from them whether a row stays on key 2. The load tells: the miner reads a chunk again where a transaction committed while it was read
+    /// brought a row onto a key and a row left that key (design.md, section 4), so the load reads the table's rows after the transaction. Found by
+    /// <see cref="StreamVerifierProperties.A_correct_stream_never_differs"/> (ReproduceFailure
     /// "AXicvVFBCgAgCFMPHXxJvwp6SU9vkARdhML0sDGFDVknjDKgLTIlh4ohz5NvXdRRlEWWV5NjP75SHluJSde9FMCwI4BpAg6yBc0="): the row was taken for gone,
-    /// the load's end made the state complete, and the next load's row 2 was reported as an insert that is missing.
+    /// the load's end made the state complete, and the next load's row 2 was reported as an insert that is missing. (The load here read none of the
+    /// rows until a review of fix4: a load the miner does not make since d706328, where a doubt that outlasted it let a lost insert pass,
+    /// <see cref="Whether_a_row_stays_where_a_row_came_and_left_as_itself_during_a_load_is_told_when_it_ends"/>.)
     /// </summary>
     [Theory]
     [InlineData("1", true)]  // UPDATE t SET id = 3 - id
@@ -373,14 +376,16 @@ public class StreamVerifierTests
     [InlineData("3", false)] // one row: 1 -> 2, then 2 -> 3
     [InlineData(null, true)] // MERGE: 1 -> 2 while the row on 2 is deleted
     [InlineData(null, false)] // one row: 1 -> 2, then deleted
-    public void Whether_a_row_stays_where_alike_rows_exchanged_keys_during_a_first_load_is_told_by_the_next_load(string? then, bool twoRows)
+    public void Whether_a_row_stays_where_alike_rows_exchanged_keys_during_a_first_load_is_told_by_that_load(string? then, bool twoRows)
     {
         Marker("begin");
         Change("u", "{\"id\":2}", "{\"id\":1,\"v\":\"x\"}", "{\"id\":2,\"v\":\"x\"}", block: ++_block, seq: 0);
         if (then is null) Change("d", "{\"id\":2}", "{\"id\":2,\"v\":\"x\"}", null, block: _block, seq: 1);
         else Change("u", $"{{\"id\":{then}}}", "{\"id\":2,\"v\":\"x\"}", $"{{\"id\":{then},\"v\":\"x\"}}", block: _block, seq: 1);
-        Marker("end", rows: 0);
         string[] table = [.. then is null ? [] : new[] { then }, .. twoRows ? new[] { "2" } : []];
+        foreach (var key in table) Row($"{{\"id\":{key}}}", $"{{\"id\":{key},\"v\":\"x\"}}"); // its chunk, read after the transaction
+        Marker("end", rows: table.Length);
+        Assert.True(T().Differences == 0 && T().RowsInState == table.Length, _v.Report().ToText());
         foreach (var load in new[] { "L2", "L3" })
         {
             Marker("begin", load);
@@ -391,13 +396,15 @@ public class StreamVerifierTests
         Assert.Equal((Verdict.Verified, 2L), (T().Verdict, T().LoadsCompared));
     }
 
-    /// <summary>What a load and the changes after it can still tell about a row that may have stayed (<see cref="Whether_a_row_stays_where_alike_rows_exchanged_keys_during_a_first_load_is_told_by_the_next_load"/>),
-    /// and every other key of the table is known.</summary>
+    /// <summary>A row that may have stayed (<see cref="Whether_a_row_stays_where_alike_rows_exchanged_keys_during_a_first_load_is_told_by_that_load"/>)
+    /// and the load that ran meanwhile did not read was not there, and every other key of the table is known: a load and the changes after it tell
+    /// what is lost on each as on any key a complete state lacks. (Before a review of fix4 the row was kept as one that may have stayed: a row of the
+    /// next load on key 2 differed from it, an update's before image did.)</summary>
     [Theory]
     [InlineData("load")]
     [InlineData("update")]
     [InlineData("insert")]
-    public void A_row_that_may_have_stayed_is_compared_and_the_rest_of_the_table_is_complete(string next)
+    public void A_row_that_may_have_stayed_and_its_load_did_not_read_was_not_there_and_the_rest_of_the_table_is_complete(string next)
     {
         Marker("begin");
         Change("u", "{\"id\":2}", "{\"id\":1,\"v\":\"x\"}", "{\"id\":2,\"v\":\"x\"}", block: ++_block, seq: 0);
@@ -406,19 +413,19 @@ public class StreamVerifierTests
         switch (next)
         {
             case "load":
-                // if row 2 is there, it is the row that moved: an update to "y" is missing; if not, its insert is. Row 9's insert is missing
+                // row 2 is not there: its insert is missing, as row 9's is
                 Marker("begin", "L2");
                 Row("{\"id\":1}", "{\"id\":1,\"v\":\"x\"}", "L2");
                 Row("{\"id\":2}", "{\"id\":2,\"v\":\"y\"}", "L2");
                 Row("{\"id\":9}", "{\"id\":9,\"v\":\"x\"}", "L2");
                 Marker("end", "L2", rows: 3);
-                Assert.Equal((2L, 1L, 1L), (T().Differences, T().ByKind[DifferenceKind.LoadRowDiffers], T().ByKind[DifferenceKind.LoadRowNotInStream]));
+                Assert.Equal((2L, 0L, 2L), (T().Differences, T().ByKind[DifferenceKind.LoadRowDiffers], T().ByKind[DifferenceKind.LoadRowNotInStream]));
                 break;
             case "update":
-                // whichever row is on key 2, the stream did not leave it with "y"; and row 9 the stream never had
+                // no row is on key 2, nor on 9: the insert of each is missing
                 Change("u", "{\"id\":2}", "{\"id\":2,\"v\":\"y\"}", "{\"id\":2,\"v\":\"z\"}");
                 Change("u", "{\"id\":9}", "{\"id\":9,\"v\":\"y\"}", "{\"id\":9,\"v\":\"z\"}");
-                Assert.Equal((2L, 1L, 1L), (T().Differences, T().ByKind[DifferenceKind.BeforeImage], T().ByKind[DifferenceKind.RowNotThere]));
+                Assert.Equal((2L, 0L, 2L), (T().Differences, T().ByKind[DifferenceKind.BeforeImage], T().ByKind[DifferenceKind.RowNotThere]));
                 break;
             default:
                 // a row inserted on key 2 is no missing delete: there may have been none. On key 1 there is one
@@ -435,7 +442,8 @@ public class StreamVerifierTests
     /// heap with a nonclustered primary key (measured, tests/LogMiner.IntegrationTests/KeyChangeTests.cs, a hash join), here while the table's first
     /// load runs. The row that had key 2 was there unseen; its change is no before image that differs, and the next loads' rows are no missing
     /// insert. Before, the verifier took the inserted row for the only one on key 2 and reported both on the real stream (BeforeImage, then
-    /// LoadRowNotInStream).
+    /// LoadRowNotInStream). The load reads the table after the MERGE, as the miner does (it reads a chunk again where a transaction committed while it
+    /// was read brought a row onto a key and a row left that key: design.md, section 4); before a review of fix4 it read none of the rows here.
     /// </summary>
     [Theory]
     [InlineData("deleted")]
@@ -446,9 +454,10 @@ public class StreamVerifierTests
         Change("c", "{\"id\":2}", null, "{\"id\":2,\"v\":\"m\"}", block: ++_block, seq: 0);
         if (leaves == "deleted") Change("d", "{\"id\":2}", "{\"id\":2,\"v\":\"b\"}", null, block: _block, seq: 1);
         else Change("u", "{\"id\":3}", "{\"id\":2,\"v\":\"b\"}", "{\"id\":3,\"v\":\"b\"}", block: _block, seq: 1);
-        Marker("end", rows: 0);
-        Assert.True(T().Differences == 0, _v.Report().ToText());
         (string Key, string Row)[] table = leaves == "deleted" ? [("2", "m")] : [("2", "m"), ("3", "b")];
+        foreach (var (key, v) in table) Row($"{{\"id\":{key}}}", $"{{\"id\":{key},\"v\":\"{v}\"}}");
+        Marker("end", rows: table.Length);
+        Assert.True(T().Differences == 0, _v.Report().ToText());
         foreach (var load in new[] { "L2", "L3" })
         {
             Marker("begin", load);
@@ -580,16 +589,18 @@ public class StreamVerifierTests
         }
     }
 
-    /// <summary>What may be so on a key where a row may have stayed is still taken for so (<see cref="What_the_stream_tells_of_a_key_where_a_row_may_have_stayed_is_not_passed_over"/>
-    /// must not go further): a row alike inserted there and one alike leaving in the same transaction (the one that may not be there leaves, or the
-    /// one inserted does), and a row moved there while the one that may not be there leaves, so it was there.</summary>
+    /// <summary>Where a row may have stayed and the load that ran meanwhile did not read it, it was not there (<see cref="Whether_a_row_stays_where_a_row_came_and_left_as_itself_during_a_load_is_told_when_it_ends"/>):
+    /// a row alike inserted there and one alike leaving in the same transaction leave the key empty, so a row of the next load there is an insert that
+    /// is missing; and a row leaving it with the values of the one that may have stayed is a change of a row whose arrival is missing. Before a review
+    /// of fix4 the doubt outlasted the load, and each passed as undecided (the load here reads none of the rows, which the miner does not do since
+    /// d706328: it reads a chunk again after such a transaction).</summary>
     [Theory]
     [InlineData("inserted alike, one leaves", true)]
     [InlineData("inserted alike, one leaves", false)]
     [InlineData("moved there alike, one leaves", true)]
     [InlineData("moved there alike, one leaves", false)]
     [InlineData("moved there, the one that may not be leaves", true)]
-    public void Alike_rows_that_come_and_go_where_a_row_may_have_stayed_leave_it_undecided(string story, bool loadReadsIt)
+    public void Alike_rows_that_come_and_go_where_a_row_may_have_stayed_and_its_load_did_not_read_it_are_judged_on_an_empty_key(string story, bool loadReadsIt)
     {
         MaybeOnTwo();
         var table = new List<(int, string)> { (1, "x") };
@@ -618,12 +629,17 @@ public class StreamVerifierTests
         Marker("begin", "L2");
         foreach (var (key, v) in table) Row(Id(key), Values(key, v), "L2");
         Marker("end", "L2", rows: table.Count);
-        Assert.True(T().Differences == 0 && T().RowsInState == table.Count, _v.Report().ToText());
+        // the row that left key 2 is taken for the one the state had there (2y, which came), so the state lacks it and the next load's row of it is a
+        // second difference, as at 826b5bd
+        var moved = story.StartsWith("moved there, the one", StringComparison.Ordinal);
+        Assert.True(T().Differences == (!loadReadsIt ? 0 : moved ? 2 : 1) && T().RowsInState == table.Count, _v.Report().ToText());
+        if (loadReadsIt) Assert.Equal(1L, T().ByKind[moved ? DifferenceKind.BeforeImage : DifferenceKind.LoadRowNotInStream]);
     }
 
     /// <summary>The oracle of <see cref="StreamVerifierProperties.Nothing_is_missed"/> sees what the stream tells of a key where a row may have stayed
-    /// (<see cref="What_the_stream_tells_of_a_key_where_a_row_may_have_stayed_is_not_passed_over"/>), so that property asks the verifier for it, and
-    /// nothing where alike rows leave the key undecided; the verifier says the same of the same messages.</summary>
+    /// (<see cref="What_the_stream_tells_of_a_key_where_a_row_may_have_stayed_is_not_passed_over"/>), so that property asks the verifier for it, and the
+    /// verifier says the same of the same messages. The load that ran meanwhile and did not read the row says it was not there (since a review of fix4,
+    /// for both: before, "exchanged", "inserted alike, one leaves" and "moved there, the one that may not be leaves" were nothing anybody could see).</summary>
     [Theory]
     [InlineData("two leave, a load", true)]
     [InlineData("two leave, another comes and goes", true)]
@@ -631,9 +647,9 @@ public class StreamVerifierTests
     [InlineData("inserted and deleted, the other leaves", true)]
     [InlineData("inserted, a delete of neither", true)]
     [InlineData("moved there, on as neither", true)]
-    [InlineData("exchanged", false)] // the next load reads both rows
-    [InlineData("inserted alike, one leaves", false)]
-    [InlineData("moved there, the one that may not be leaves", false)]
+    [InlineData("exchanged", true)] // the next load reads both rows: row 2's insert is missing
+    [InlineData("inserted alike, one leaves", true)]
+    [InlineData("moved there, the one that may not be leaves", true)]
     [InlineData("moved there alike, updated", false)] // which of the two is updated nobody can tell (found by Nothing_is_missed: the oracle took the first)
     public void The_oracle_sees_the_same_on_a_key_where_a_row_may_have_stayed(string story, bool seen)
     {
@@ -791,12 +807,12 @@ public class StreamVerifierTests
     /// and what follows " | " comes after its end (the table is complete then). A second load reads <paramref name="table"/> ("2x 3y"). What each said
     /// before the second load and after it.
     /// </summary>
-    private static (string? SeenFirst, TableReport First, string? Seen, TableReport Last, string Text) Play(string story, string table)
+    private static (string? SeenFirst, TableReport First, string? Seen, TableReport Last, string Text) Play(string story, string table, VerifierOptions? options = null)
     {
         var db = new SimDb { Server = "srv", Name = "db" };
         var t = new SimTable { Db = db, Schema = "dbo", Name = "t", Cols = [new SimCol("id", ColType.Int), new SimCol("v", ColType.Text)], KeyCols = ["id"], KeyKind = 0 };
         db.Tables.Add(t);
-        var (oracle, verifier, block, n) = (new Oracle(), new StreamVerifier(), 0x10, 0);
+        var (oracle, verifier, block, n) = (new Oracle(), new StreamVerifier(options), 0x10, 0);
         void Add(Ev e)
         {
             e.Id = e.IsChange ? $"{e.CommitLsn}:{e.Seq}" : $"m{n}";
@@ -870,12 +886,12 @@ public class StreamVerifierTests
     [InlineData("c5m / c6n / u5m>2m d2q d2m u6n>2n d2r", "", "now")]
     [InlineData("c2x / c5x / d2x u5x>2x d2x", "2x", "load")]
     [InlineData("c5x / c6y / c7z / u5x>2x d2x u6y>2y d2y u7z>2z d2w", "", "now")] // one moved there may not be; the next leaves as itself
-    [InlineData("c2m d2b", "2m", "no")]                                     // a MERGE inserts onto the key of a row unseen that it deletes (138aaa9)
-    [InlineData("c2m u2b>3b", "2m 3b", "no")]                               // or moves on
+    [InlineData("c2m d2b / r2m", "2m", "no")]                               // a MERGE inserts onto the key of a row unseen that it deletes (138aaa9)
+    [InlineData("c2m u2b>3b / r2m r3b", "2m 3b", "no")]                     // or moves on (the load reads the rows after it, as the miner does)
     [InlineData("c3c u3c>6c", "6c", "no")]                                  // an insert whose key changes, on a heap (KeyChangeTests)
     [InlineData("c3c d3c c6c", "6c", "no")]                                 // the same on a clustered key
     [InlineData("c2x u2x>2y", "2y", "no")]                                  // inserted and updated
-    [InlineData("u1x>2x u2x>1x", "1x 2x", "no")]                            // alike rows exchanged keys
+    [InlineData("u1x>2x u2x>1x / r1x r2x", "1x 2x", "no")]                  // alike rows exchanged keys
     [InlineData("u1x>2x u2x>1x", "1x", "no")]                               // or one changed and changed back: the same messages (9baae53)
     [InlineData("u1x>2x u2x>1x / c5x / c6y / u5x>2x u6y>2y u2x>7x", "1x 2y 7x", "no")] // two came where one may not be, one alike left: one that came
     // the row unseen left first, and no row had come yet (a review of heapkey): an insert there has no row unseen beside it either
@@ -891,7 +907,7 @@ public class StreamVerifierTests
     // a key emptied in the transaction holds no row: a before image of one there is of a row whose arrival is lost (a review of heapkey)
     [InlineData("r2x / d2x u2x>5x d5x", "5x", "RowNotThere")]               // the insert of 2x again before it moved is lost
     [InlineData("r2x / d2x d2x", "", "RowNotThere")]
-    [InlineData("r2x / d2x c2x u2x>5x d5x", "5x", "no")]                    // the history with that insert
+    [InlineData("r2x / d2x c2x u2x>5x d5x / r5x", "5x", "no")]              // the history with that insert
     [InlineData("r2x / d2x c2x d2x", "", "no")]
     [InlineData("c9z / d2q d2q", "9z", "RowNotThere")]
     public void Once_the_stream_has_said_who_was_on_a_key_nothing_unseen_is_supposed_there_again(string story, string table, string shows)
@@ -960,46 +976,87 @@ public class StreamVerifierTests
     }
 
     /// <summary>
-    /// Not told at once (a review of this round, on the stop rule's "unless" side: a table with a clustered key reports later, and as another kind, than
-    /// at 826b5bd, which reported a BeforeImage at the delete): before a table's first load ends, a row inserted onto a key nothing is known about may
-    /// have a row unseen there whose own change follows in the transaction (a MERGE on a heap logs the insert first: 138aaa9), so "c2x d2y" passes as
-    /// that, and the row inserted stays in the state. On a clustered key that stream is an insert, its update lost, and its delete. The stream does not
-    /// say whether the key is the clustered index (the miner knows it since this round, TableLayout.KeyIsClustered; carrying it in "source" would
-    /// change the envelope). It shows at the next load that does not read the key (RowNotInLoad), or at a later insert on the key (RowAlreadyThere);
-    /// with neither the table is not verified (one complete load is a baseline), never verified. Pinned so that a fix shows here.
+    /// A row inserted onto a key nothing is known about may have a row unseen there whose own change follows in the transaction (a MERGE on a heap logs
+    /// the insert first: 138aaa9), so "c2x d2y" is taken for that, and the row inserted stays. If a load of the table runs meanwhile, that load tells: the
+    /// miner reads a chunk again where a transaction committed while it was read brought a row onto a key and a row left that key (design.md, section 4),
+    /// so on a heap the load reads the row after the transaction, or read the row unseen before it (then it was not unseen). A row that stands only on
+    /// that supposition and the load did not read is not there, and its end says so (RowNotInLoad): on a clustered key the stream lost the insert's
+    /// update. Before, it showed only at a later load or insert on the key, and with one load never (a review of fix4, on the stop rule's "unless"
+    /// side: 826b5bd reported a BeforeImage at the delete; this test was A_change_lost_between_an_insert_and_the_next_change_of_its_row_before_a_first_load_ends_shows_later).
+    /// With no load running it shows at the end of the first load, as any row the stream has and a load does not read. The histories without the loss,
+    /// with the load reading as the miner does, say nothing.
     /// </summary>
     [Theory]
-    [InlineData("c2x d2y", "", "RowNotInLoad")]                     // the next load does not read row 2: "its delete is missing"
-    [InlineData("c2x d2y | c2x", "2x", "RowAlreadyThere")]          // a later insert on the key
+    [InlineData("c2x d2y", "", "RowNotInLoad")]                     // the first load does not read row 2
+    [InlineData("c2x d2y | c2x", "2x", "RowNotInLoad")]             // and a row inserted there later is no missing delete
+    [InlineData("c2x u2y>3y", "3y", "RowNotInLoad")]                // the row unseen moved on
     [InlineData("c2x u2y>2x", "2x", "RowAlreadyThere")]             // the row updated: the row unseen would have been there twice
-    public void A_change_lost_between_an_insert_and_the_next_change_of_its_row_before_a_first_load_ends_shows_later(string story, string table, string later)
+    [InlineData("c2x d2y / r2x", "2x", "no")]                       // a heap's MERGE, the load reading the chunk after it
+    [InlineData("c2x u2y>3y / r2x r3y", "2x 3y", "no")]
+    [InlineData("r2y / c2x d2y", "2x", "no")]                       // or before it: the row was not unseen
+    [InlineData("c2x d2x / c2a d2b", "2a", "RowNotInLoad")]         // a key not remembered as emptied, the insert of 2b in between lost
+    public void A_change_lost_between_an_insert_and_the_next_change_of_its_row_during_a_load_is_told_when_it_ends(string story, string table, string shows)
     {
         var (_, first, _, last, text) = Play(story, table);
-        var kind = Enum.Parse<DifferenceKind>(later);
-        if (later == "RowAlreadyThere" && !story.Contains('|', StringComparison.Ordinal))
-            Assert.True(first.Differences == 1 && first.ByKind[kind] == 1, text); // at the end of the transaction
+        if (shows == "no") Assert.True(last.Differences == 0 && last.Verdict == Verdict.Verified, text);
         else
         {
-            Assert.True(first.Differences == 0 && first.Verdict != Verdict.Verified, text);
-            Assert.True(last.Differences == 1 && last.ByKind[kind] == 1 && last.Verdict == Verdict.Different, text);
+            var kind = Enum.Parse<DifferenceKind>(shows);
+            Assert.True(first.Differences == 1 && first.ByKind[kind] == 1 && first.Verdict == Verdict.Different, text);
+            Assert.True(last.Differences == 1, text); // and the next load has nothing more to say
         }
     }
 
     /// <summary>
-    /// Not told (a review of this round, on the stop rule's "unless" side by its letter, not fixed: design.md): a row that moved onto a key nothing was
-    /// known about and left it again as itself is kept as one that may not be there, also where a row that changed twice shows that a statement ended in
-    /// between, at which every key held one row, so nothing unseen was there. The doubt outlasts the first load (the transaction ran during it), and a
-    /// lost insert of a row alike on that key, then its delete or the next load's row of it, passes; 826b5bd reported both (RowNotThere,
-    /// LoadRowNotInStream). The oracle keeps the same doubt. Pinned so that a fix shows here.
+    /// Told at once where the verifier is told that the table's key is the clustered index (<see cref="VerifierOptions.ClusteredKeys"/>, --clustered-keys;
+    /// the stream does not say it): no row can be unseen on a key a row is inserted onto there (a MERGE cannot log its insert before the delete of the
+    /// row that has the key), so "c2x d2y" is an insert whose update is lost, a BeforeImage at the delete as at 826b5bd, also with no load running; and a
+    /// key a row inserted and deleted again emptied is remembered as empty, so a lost insert there shows (a review of fix4: before, both showed at the
+    /// next load at best). Listed as "*" or by name in any database. A table not listed is as before (above), and a heap listed gets the false
+    /// difference for the MERGE that inserts first ("c2x d2y" in a correct stream).
     /// </summary>
     [Theory]
-    [InlineData("u2y>1y u3y>2y u1y>2y u2y>3y | d1y", "2y 3y")]            // the lost insert's row deleted: no load can tell
-    [InlineData("u2y>1y u3y>2y u1y>2y u2y>3y", "1y 2y 3y")]              // the next load reads it
-    [InlineData("c3y / u1x>4x u2x>3x u3y>2y d3x d4x | d4x", "2y")]        // three rows rotate, the two alike are deleted; a lost insert of 4x deleted
-    public void A_row_kept_as_one_that_may_not_be_there_where_no_row_can_be_is_not_told(string story, string table)
+    [InlineData("c2x d2y", "dbo.t", "BeforeImage")]
+    [InlineData("c2x u2y>2z", "*", "BeforeImage")]
+    [InlineData("c9z / c1a d1a / u1b>1c", "DBO.T", "RowNotThere")]      // the insert of 1b between the transactions is lost
+    [InlineData("c9z / c1a d1a / r1b", "dbo.t", "LoadRowNotInStream")]
+    [InlineData("c2x d2y", "dbo.other", "no")]                          // not listed: the end of the load tells
+    [InlineData("c9z / c1a d1a / u1b>1c", "", "no")]
+    public void A_change_lost_after_an_insert_on_a_key_the_verifier_is_told_is_clustered_is_told_at_once(string story, string clustered, string shows)
     {
-        var (seenFirst, first, seen, last, text) = Play(story, table);
-        Assert.True(first.Differences == 0 && last.Differences == 0 && seenFirst is null && seen is null, text);
+        var options = new VerifierOptions { ClusteredKeys = clustered.Length == 0 ? [] : [clustered] };
+        var (_, first, _, _, text) = Play(story, story.Contains('r', StringComparison.Ordinal) ? "1b 9z" : "", options);
+        if (shows == "no") Assert.True(first.ByKind[DifferenceKind.BeforeImage] == 0 && first.ByKind[DifferenceKind.RowNotThere] == 0 && first.ByKind[DifferenceKind.LoadRowNotInStream] == 0, text);
+        else Assert.True(first.ByKind[Enum.Parse<DifferenceKind>(shows)] == 1, text);
+    }
+
+    /// <summary>
+    /// A row that moved onto a key nothing was known about and left it again as itself while a load of the table runs is kept as one that may not be there
+    /// (two alike rows that exchange their keys publish the same). That load tells which: a row there after the transaction is read after it (the miner
+    /// reads a chunk again where a transaction committed while it was read brought a row onto a key and a row left that key, design.md, section 4), so
+    /// one the load does not read was not there. Before, the doubt outlasted the load, and a lost insert of a row alike on that key, then its delete or
+    /// the next load's row of it, passed and the table ended verified; 826b5bd reported both (RowNotThere, LoadRowNotInStream). A review of fix4, on the
+    /// stop rule's "unless" side (this test was A_row_kept_as_one_that_may_not_be_there_where_no_row_can_be_is_not_told).
+    /// </summary>
+    [Theory]
+    [InlineData("u2y>1y u3y>2y u1y>2y u2y>3y | d1y", "2y 3y", "RowNotThere")]       // the lost insert's row deleted
+    [InlineData("u2y>1y u3y>2y u1y>2y u2y>3y", "1y 2y 3y", "LoadRowNotInStream")]   // the next load reads it
+    [InlineData("c3y / u1x>4x u2x>3x u3y>2y d3x d4x | d4x", "2y", "RowNotThere")]   // three rows rotate, the two alike are deleted; a lost insert of 4x deleted
+    [InlineData("u1x>2x u2x>1x | d2x", "1x", "RowNotThere")]                         // one row moved there and back
+    [InlineData("u1x>2x u2x>1x", "1x 2x", "LoadRowNotInStream")]
+    [InlineData("u2y>1y u3y>2y u1y>2y u2y>3y", "2y 3y", "no")]                      // the same without the loss
+    [InlineData("u1x>2x u2x>1x", "1x", "no")]
+    [InlineData("u1x>2x u2x>1x / r1x r2x", "1x 2x", "no")]                           // two alike rows exchanged keys: the load reads both after it
+    public void Whether_a_row_stays_where_a_row_came_and_left_as_itself_during_a_load_is_told_when_it_ends(string story, string table, string shows)
+    {
+        var (_, first, _, last, text) = Play(story, table);
+        if (shows == "no") Assert.True(last.Differences == 0 && last.Verdict == Verdict.Verified, text);
+        else
+        {
+            var kind = Enum.Parse<DifferenceKind>(shows);
+            Assert.True(last.Differences == 1 && last.ByKind[kind] == 1 && last.Verdict == Verdict.Different, text);
+            if (story.Contains('|', StringComparison.Ordinal)) Assert.True(first.Differences == 1, text); // at the change, before the next load
+        }
     }
 
     /// <summary>
@@ -1125,7 +1182,7 @@ public class StreamVerifierTests
     [Theory]
     [InlineData("c2x d2x / r2x", "2x")]
     [InlineData("c2x d2x / u2x>2y", "2y")]
-    [InlineData("c2x d2x / c2a d2b", "2a")] // not told: the insert of 2b in between is lost
+    [InlineData("c2x d2x / c2a d2b / r2a", "2a")] // not told: the insert of 2b in between is lost (without the load's row of 2a: told at its end)
     [InlineData("c2x d2x / d2x", "")]       // not told: the insert of 2x again is lost, or the MERGE's row is there and this is its delete
     public void A_key_where_a_row_inserted_left_with_its_values_is_not_remembered_as_emptied(string story, string table)
     {
@@ -1173,8 +1230,9 @@ public class StreamVerifierTests
     /// <summary>
     /// More keys emptied before a table's first load ends than <see cref="VerifierOptions.EmptiedKeys"/>: the table is not fully checked from there until a
     /// load of it ends. That is said at once (a note, and <see cref="StreamVerifier.OnNote"/>), and the table's verdict says from where to where, also
-    /// after the loads that followed (a change lost in between may never show), so it is never verified. A loss the remembered key would have shown
-    /// passes there; one on a key emptied after the load ended shows again. 0 remembers none.
+    /// after the loads that followed (a change lost in between may never show), so it is never verified. A loss on a key emptied from there on, that a
+    /// remembered key would have shown, passes; the keys remembered before stay (<see cref="Keys_remembered_before_the_limit_is_reached_stay_checked"/>);
+    /// one on a key emptied after the load ended shows again. 0 remembers none.
     /// </summary>
     [Theory]
     [InlineData(2)]
@@ -1190,21 +1248,23 @@ public class StreamVerifierTests
         Change("c", Id(9), null, Values(9, "a"));                            // 5: and the transaction before is over
         var from = limit == 2 ? 5 : 3;
         Assert.True(notes.Count == 1 && notes[0].Contains($"dbo.t: NOT FULLY CHECKED from stream sequence {from}:", StringComparison.Ordinal) && _v.Report().Notes.SequenceEqual(notes), string.Join("\n", notes));
-        Assert.True((T().Verdict, T().EmptiedKeys) == (Verdict.CannotBeVerified, 0) && T().Reason.StartsWith($"not fully checked from stream sequence {from} on (no load of it has ended since)", StringComparison.Ordinal), T().Reason);
-        // the insert of 1b in between is lost: with key 1 remembered that was a before image of no row there
-        Change("c", Id(1), null, Values(1, "a"), block: ++_block, seq: 0);
-        Change("d", Id(1), Values(1, "b"), null, block: _block, seq: 1);
-        Change("d", Id(4), Values(4, "a"), null);
-        Assert.True(T().Differences == 0 && T().EmptiedKeys == 0 && notes.Count == 1, _v.Report().ToText());
-        Marker("end", rows: 0);                                              // 9
+        Assert.True((T().Verdict, T().EmptiedKeys) == (Verdict.CannotBeVerified, limit) && T().Reason.StartsWith($"not fully checked from stream sequence {from} on (no load of it has ended since)", StringComparison.Ordinal), T().Reason);
+        // the insert of 3b in between is lost: with key 3 remembered that was a before image of no row there. A MERGE that inserts 3a and deletes 3b,
+        // and the load reads the chunk after it (the miner reads it again after such a transaction)
+        Change("c", Id(3), null, Values(3, "a"), block: ++_block, seq: 0);   // 6
+        Change("d", Id(3), Values(3, "b"), null, block: _block, seq: 1);     // 7
+        Change("d", Id(4), Values(4, "a"), null);                            // 8
+        foreach (var key in new[] { 3, 9 }) Row(Id(key), Values(key, "a")); // 9, 10
+        Assert.True(T().Differences == 0 && T().EmptiedKeys == limit && notes.Count == 1, _v.Report().ToText());
+        Marker("end", rows: 2);                                              // 11
         foreach (var load in new[] { "L2", "L3" })
         {
             Marker("begin", load);
-            foreach (var key in new[] { 1, 9 }) Row(Id(key), Values(key, "a"), load);
+            foreach (var key in new[] { 3, 9 }) Row(Id(key), Values(key, "a"), load);
             Marker("end", load, rows: 2);
         }
-        Assert.True((T().Verdict, T().LoadsCompared, T().Differences) == (Verdict.CannotBeVerified, 2, 0), _v.Report().ToText());
-        Assert.StartsWith($"not fully checked from stream sequence {from} to stream sequence 9, load L1: the stream emptied more than {limit} of its keys", T().Reason, StringComparison.Ordinal);
+        Assert.True((T().Verdict, T().LoadsCompared, T().Differences, T().EmptiedKeys) == (Verdict.CannotBeVerified, 2, 0, 0), _v.Report().ToText());
+        Assert.StartsWith($"not fully checked from stream sequence {from} to stream sequence 11, load L1: the stream emptied more than {limit} of its keys", T().Reason, StringComparison.Ordinal);
         Assert.Contains($"dbo.t: cannot be verified - not fully checked from stream sequence {from} to", _v.Report().ToText(), StringComparison.Ordinal);
         using (var json = JsonDocument.Parse(_v.Report().ToJson()))
         {
@@ -1216,6 +1276,69 @@ public class StreamVerifierTests
         Change("c", Id(5), null, Values(5, "a"), block: ++_block, seq: 0);
         Change("d", Id(5), Values(5, "b"), null, block: _block, seq: 1);
         Assert.True((T().Verdict, T().ByKind[DifferenceKind.BeforeImage]) == (Verdict.Different, 1) && T().Reason.Contains("; and it was not fully checked from stream sequence", StringComparison.Ordinal), T().Reason);
+    }
+
+    /// <summary>
+    /// Past the limit the keys remembered before it stay remembered: only keys emptied from there on are not, which is what "not fully checked from
+    /// stream sequence X" says. Found by a review: the table forgot every key it had remembered when one more was emptied, so a change lost on one
+    /// emptied before X passed (the insert of 1b between d1a and u1b>1c), though the note named only the part from X on. With a limit of 3 the same
+    /// stream is told as well, and so it is with a limit of 2 now.
+    /// </summary>
+    [Theory]
+    [InlineData(3)]
+    [InlineData(2)]
+    public void Keys_remembered_before_the_limit_is_reached_stay_checked(int limit)
+    {
+        var notes = new List<string>();
+        _v = new StreamVerifier(new VerifierOptions { EmptiedKeys = limit }) { OnNote = notes.Add };
+        Change("c", Id(9), null, Values(9, "z"));                            // 1: the first transaction of the stream may not be whole
+        Change("c", Id(1), null, Values(1, "a"));                            // 2
+        Change("d", Id(1), Values(1, "a"), null);                            // 3: key 1 is empty; the insert of 1b after it is lost
+        Change("c", Id(2), null, Values(2, "a"));                            // 4
+        Change("d", Id(2), Values(2, "a"), null);                            // 5
+        Change("c", Id(3), null, Values(3, "a"));                            // 6
+        Change("d", Id(3), Values(3, "a"), null);                            // 7: a third key emptied
+        Change("c", Id(4), null, Values(4, "a"));                            // 8: and the transaction before is over
+        Assert.True(notes.Count == (limit == 2 ? 1 : 0) && (limit == 3 || notes[0].Contains("dbo.t: NOT FULLY CHECKED from stream sequence 8:", StringComparison.Ordinal)), string.Join("\n", notes));
+        Assert.Equal(limit == 2 ? 2 : 3, T().EmptiedKeys);                  // the ones it had stay
+        Change("u", Id(1), Values(1, "b"), Values(1, "c"));                  // 9: an update of a row whose insert is lost
+        Assert.True(T().Differences == 1 && T().ByKind[DifferenceKind.RowNotThere] == 1, _v.Report().ToText());
+        foreach (var load in new[] { "L1", "L2" })
+        {
+            Marker("begin", load);
+            foreach (var (key, v) in new[] { (9, "z"), (4, "a"), (1, "c") }) Row(Id(key), Values(key, v), load);
+            Marker("end", load, rows: 3);
+        }
+        Assert.True((T().Differences, T().EmptiedKeys, T().Verdict) == (1, 0, Verdict.Different), _v.Report().ToText());
+        if (limit == 2) Assert.Contains("; and it was not fully checked from stream sequence 8 to stream sequence 14, load L1", T().Reason, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The keys remembered are bounded for all tables together as well (<see cref="VerifierOptions.EmptiedKeysTotal"/>): a table whose last load is older
+    /// than the stream never drops them, so per table alone the memory had no bound (a review: 1,200 such tables, about 44 GB in one run). Past it the
+    /// table that would remember one more is not fully checked from there, says so, and keeps what it has; a table whose load ends gives its keys back.
+    /// </summary>
+    [Fact]
+    public void Keys_emptied_are_remembered_up_to_a_limit_for_all_tables_together()
+    {
+        var notes = new List<string>();
+        _v = new StreamVerifier(new VerifierOptions { EmptiedKeysTotal = 3 }) { OnNote = notes.Add };
+        Change("c", Id(9), null, Values(9, "z"));                            // 1: the first transaction of the stream may not be whole
+        Change("d", Id(1), Values(1, "a"), null, table: "a");                // 2
+        Change("d", Id(2), Values(2, "a"), null, table: "a");                // 3
+        Change("d", Id(1), Values(1, "a"), null, table: "b");                // 4
+        Change("d", Id(2), Values(2, "a"), null, table: "b");                // 5: a fourth key
+        Change("c", Id(8), null, Values(8, "z"));                            // 6: and the transaction before is over
+        Assert.True(notes.Count == 1 && notes[0].Contains("dbo.b: NOT FULLY CHECKED from stream sequence 6: the keys remembered for all tables whose loads had not ended reached 3 (--emptied-keys-total)", StringComparison.Ordinal), string.Join("\n", notes));
+        Assert.True((T("a").EmptiedKeys, T("b").EmptiedKeys, T("b").Verdict) == (2, 1, Verdict.CannotBeVerified), _v.Report().ToText());
+        Assert.Contains("the keys remembered for all tables whose loads had not ended reached 3 (--emptied-keys-total)", T("b").Reason, StringComparison.Ordinal);
+        Change("u", Id(1), Values(1, "b"), Values(1, "c"), table: "b");      // 7: what table b remembers is still checked: the insert of 1b is lost
+        Assert.True(T("b").ByKind[DifferenceKind.RowNotThere] == 1, _v.Report().ToText());
+        Marker("begin", "La", table: "a");                                   // a load of table a ends: its keys are given back
+        Marker("end", "La", rows: 0, table: "a");
+        Change("d", Id(3), Values(3, "a"), null, table: "c");
+        Change("c", Id(7), null, Values(7, "z"));
+        Assert.True((T("a").EmptiedKeys, T("c").EmptiedKeys, notes.Count) == (0, 1, 1), _v.Report().ToText());
     }
 
     /// <summary>

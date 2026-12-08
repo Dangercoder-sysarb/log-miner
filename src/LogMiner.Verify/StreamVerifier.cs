@@ -16,9 +16,19 @@ public sealed class VerifierOptions
     /// <summary>Compare the number of rows a load announces at its end with the rows that arrived.</summary>
     public bool CheckLoadRows { get; init; } = true;
     /// <summary>Keys the stream emptied that are remembered per table until a load of it ends, so that a change lost on one before a row comes there
-    /// shows (37 bytes each, measured with int keys). A table that empties more is not fully checked from there until a load of it ends, and says so in a
-    /// note and in its verdict. 0: none are remembered.</summary>
+    /// shows (37 bytes each, measured with int keys). A table that empties more keeps those it has and remembers no more: it is not fully checked from
+    /// there until a load of it ends, and says so in a note and in its verdict. 0: none are remembered.</summary>
     public int EmptiedKeys { get; init; } = 1_000_000;
+    /// <summary>The same for all tables together: a table whose load is older than the stream (7 days by default) never drops what it remembers, so
+    /// per table alone the memory had no bound (a review: 1,200 such tables, about 44 GB). Past it the table that would remember one more is not fully
+    /// checked from there, as above.</summary>
+    public long EmptiedKeysTotal { get; init; } = 10_000_000;
+    /// <summary>Tables whose key is the clustered index, as "schema.table" (of any database, letter case aside), or "*" for all. The stream does not say
+    /// it, and there no row can be unseen on a key a row is inserted onto (a MERGE cannot log its insert before the delete of the row that has the key,
+    /// as on a heap): a change lost between an insert and the next change of its row in one transaction is told at once, and a key a row inserted and
+    /// deleted again emptied is remembered as empty. A heap or a table clustered on other columns listed here gets a false difference for such a
+    /// MERGE.</summary>
+    public IReadOnlyCollection<string> ClusteredKeys { get; init; } = [];
 }
 
 /// <summary>
@@ -30,14 +40,19 @@ public sealed class VerifierOptions
 /// of it must be the row the stream has built; at the end, what the state has and the load neither read nor saw changed is not in the table;
 /// and once a state is complete (a load has ended), a row the load reads and the state lacks was never inserted in the stream. So a load
 /// compares the whole table with the stream without anybody reading the table a second time. Before that, a key the stream emptied is known to
-/// be empty as well, until a row comes there (up to <see cref="VerifierOptions.EmptiedKeys"/> per table: past it the table is not fully checked
-/// until a load ends, and says so). One thing the stream cannot say: when, before a state is complete, two rows with the same values exchange
-/// their keys (or one moves there and on), whether a row stays on the key the first one came to. That row is kept as one that may not be there,
-/// until a load reads its key, a change names it, or a load ends without either.</para>
-/// <para>What it does not tell although the stream could (docs/design.md, "Comparing tables with the stream"): that doubt also where a row that changed
-/// twice in the transaction shows that nothing unseen was on the key, and past the first load when the transaction ran during it, so a lost insert of a
-/// row alike there passes until the next load ends; and, before a first load ends, a change lost between an insert and the next change of its row in
-/// one transaction on a clustered key, which shows only at the next load or insert on the key (the stream does not say the key is clustered).</para>
+/// be empty as well, until a row comes there (up to <see cref="VerifierOptions.EmptiedKeys"/> per table and <see cref="VerifierOptions.EmptiedKeysTotal"/>
+/// in all: past it the table remembers no more and is not fully checked until a load ends, and says so). One thing the stream cannot say: when,
+/// before a state is complete, two rows with the same values exchange their keys (or one moves there and on), whether a row stays on the key the
+/// first one came to. That row is kept as one that may not be there, until a load reads its key, a change names it, or a load ends: a load that ran
+/// while the transaction committed and did not read it says it was not there, since the miner reads a chunk again where a transaction committed while
+/// it was read brought a row onto a key and a row left that key, so such a row is read after the transaction (docs/design.md, section 4). For the
+/// same reason a row inserted onto a key nothing was known about, that stays only because the row that left the key in its transaction was taken for
+/// one there unseen (a heap's MERGE logs its insert first), is a row the table does not have when such a load did not read it.</para>
+/// <para>What it does not tell although the stream could (docs/design.md, "Comparing tables with the stream"): before a first load ends, that a key a
+/// row inserted onto it and deleted again with its values in one transaction emptied stays empty (on a heap a row unseen alike may have left
+/// instead), so a change lost there in a later transaction may pass (on a clustered key too); and, before a load runs, a change lost between an insert and
+/// the next change of its row in one transaction on a clustered key, which shows at the end of the first load (the stream does not say the key is
+/// clustered).</para>
 /// <para>After a difference the state takes what the stream says now, so one loss is reported once. Columns only one side has (DDL) are not
 /// compared; a value that is unavailable on either side matches; a value whose JSON kind changed counts as retyped. Changes at or below the
 /// database's high-water mark of (commit_lsn, seq) are repeats and passed over; rows of a load never touch that mark. Not thread-safe: the
@@ -58,6 +73,8 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
     private long _messages, _unreadable, _unknown, _heartbeats;
     private ulong _firstSequence, _lastSequence;
     private DateTimeOffset? _firstTime;
+    /// <summary>Emptied keys remembered in all tables (<see cref="VerifierOptions.EmptiedKeysTotal"/>).</summary>
+    private long _emptiedHeld;
 
     /// <summary>Called for every difference as it is found.</summary>
     public Action<Difference>? OnDifference { get; set; }
@@ -160,6 +177,7 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
             if (!_dbs.GetAlternateLookup<ReadOnlySpan<byte>>().TryGetValue(id[..dbLength], out var db))
                 _dbs.Add(id[..dbLength].ToArray(), db = new DbState(Canon.Name(e.Server.Of(doc)), Canon.Name(e.Db.Of(doc))));
             table = new TableState(db, id.ToArray(), Canon.Name(e.Schema.Of(doc)), Canon.Name(e.Table.Of(doc)));
+            table.KeyClustered = _options.ClusteredKeys.Any(c => c == "*" || c.Equals($"{table.Schema}.{table.Table}", StringComparison.OrdinalIgnoreCase));
             _tables.Add(table.Id, table);
             _order.Add(table);
             db.Tables.Add(table);
@@ -171,7 +189,7 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
     private void NewIncarnation(DbState db, ReadOnlySpan<byte> incarnation, ulong sequence)
     {
         Note(string.Create(CultureInfo.InvariantCulture, $"{db.Server}/{db.Name}: incarnation changed from {Canon.Name(db.Incarnation)} to {Canon.Name(incarnation)} at stream sequence {sequence}: the state of its {db.Tables.Count} table(s) was reset; each needs a new historical load to be verified"));
-        foreach (var t in db.Tables) t.Reset("the database's incarnation changed", sequence);
+        foreach (var t in db.Tables) Reset(t, "the database's incarnation changed", sequence);
         db.Pending.Clear();
         db.Incarnation = incarnation.ToArray();
         db.HasPosition = false;
@@ -256,6 +274,9 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
                     Differing(t, displaced.Shape, displaced.Cells, before, count: true);
                     Report(t, DifferenceKind.BeforeImage, kb, displaced.Shape, displaced.Cells, before, doc, in e, sequence, "the before image is not the row the stream had: a change to this row is missing");
                 }
+                // the row that came stays only if the one that left was there besides it: a load running now reads it after this transaction
+                // (Marker), so one that does not was never there, and the before image of this change was its own, with a change of it lost
+                else if ((address = t.Rows.Find(kb, hb)) >= 0) t.Rows.SetStamp(address, t.Rows.Stamp(address) | TableState.Supposed);
                 Spend(t, kb);
                 wasDisplaced = true;
             }
@@ -278,16 +299,17 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
 
         if (after is null) return;
         // a row comes onto a key the stream emptied: it is not empty any more, and nothing unseen was there
-        var wasEmptied = t.Emptied is not null && t.Emptied.Remove(ka, ha);
+        var wasEmptied = TakeEmptied(t, ka, ha);
         if (op == (byte)'c' || moved || wasDisplaced)
         {
             var address = t.Rows.Find(ka, ha);
             if (address >= 0) Displace(t, ka, address, doc, in e, sequence);
-            else if (!t.Complete && !wasEmptied)
+            else if (!t.Complete && !wasEmptied && !(op == (byte)'c' && t.KeyClustered))
             {
                 // a row moves onto, or is inserted on, a key the stream said nothing about yet: there may be a row, whose own change follows in
                 // this transaction (a MERGE on a heap logs the insert of a row before the delete of the row that had its key: KeyChangeTests). Not
-                // where the stream has said who was on the key in this transaction (Waiting.Spent)
+                // where the stream has said who was on the key in this transaction (Waiting.Spent), nor for an insert where the key is the clustered
+                // index (VerifierOptions.ClusteredKeys)
                 (t.Displaced ??= new Dictionary<byte[], Displaced>(Bytes.Comparer)).TryAdd(ka.ToArray(), Displaced.Unseen(sequence, inserted: op == (byte)'c'));
                 if (!t.Db.Pending.Contains(t)) t.Db.Pending.Add(t);
             }
@@ -333,19 +355,49 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
 
     private static bool IsEmptied(TableState t, ReadOnlySpan<byte> key, ulong hash) => t.Emptied is not null && t.Emptied.Find(key, hash) >= 0;
 
-    /// <summary>Remembers a key the stream emptied while the table's state is not complete. Past <see cref="VerifierOptions.EmptiedKeys"/> it remembers
-    /// none for the table until a load of it ends, and says so: a change lost on such a key before a row comes there may not show (it is taken for one
-    /// nothing is known about, where a row unseen may be).</summary>
+    /// <summary>A row comes onto a key: if the stream had emptied it, that key is no longer remembered.</summary>
+    private bool TakeEmptied(TableState t, ReadOnlySpan<byte> key, ulong hash)
+    {
+        if (t.Emptied is null || !t.Emptied.Remove(key, hash)) return false;
+        _emptiedHeld--;
+        return true;
+    }
+
+    /// <summary>What the table remembers of emptied keys is not needed any more (a load ended) or holds no more (a reset).</summary>
+    private void DropEmptied(TableState t)
+    {
+        if (t.Emptied is null) return;
+        _emptiedHeld -= t.Emptied.Count;
+        t.Emptied = null;
+    }
+
+    private void Reset(TableState t, string why, ulong sequence)
+    {
+        DropEmptied(t);
+        t.Reset(why, sequence);
+    }
+
+    /// <summary>Remembers a key the stream emptied while the table's state is not complete. Past <see cref="VerifierOptions.EmptiedKeys"/> for the table, or
+    /// <see cref="VerifierOptions.EmptiedKeysTotal"/> for all, it keeps those it has and remembers no more for the table until a load of it ends, and says
+    /// so: a change lost on a key emptied from there on, before a row comes there, may not show (it is taken for one nothing is known about, where a row
+    /// unseen may be). Before, it dropped those it had too, so a loss on a key emptied before the part the note names passed as well (a review).</summary>
     private void Emptied(TableState t, ReadOnlySpan<byte> key, ulong sequence)
     {
         if (t.Forgetting) return;
         var hash = RowStore.Hash(key);
         var store = t.Emptied ??= new RowStore();
         if (store.Find(key, hash) >= 0) return;
-        if (store.Count < _options.EmptiedKeys) { store.Put(key, hash, 0, 0, default); return; }
-        t.Emptied = null;
-        (t.Unchecked ??= []).Add(new Unchecked(sequence));
-        Note(string.Create(CultureInfo.InvariantCulture, $"{t.Name}: NOT FULLY CHECKED from stream sequence {sequence}: the stream emptied more than {_options.EmptiedKeys} of its keys before a load of it ended, the most that are remembered (--emptied-keys); until a load of it ends, a change lost on such a key before a row comes there may not show"));
+        if (store.Count < _options.EmptiedKeys && _emptiedHeld < _options.EmptiedKeysTotal)
+        {
+            store.Put(key, hash, 0, 0, default);
+            _emptiedHeld++;
+            return;
+        }
+        var why = store.Count >= _options.EmptiedKeys
+            ? string.Create(CultureInfo.InvariantCulture, $"the stream emptied more than {_options.EmptiedKeys} of its keys before a load of it ended, the most that are remembered per table (--emptied-keys)")
+            : string.Create(CultureInfo.InvariantCulture, $"the keys remembered for all tables whose loads had not ended reached {_options.EmptiedKeysTotal} (--emptied-keys-total)");
+        (t.Unchecked ??= []).Add(new Unchecked(sequence, why));
+        Note(string.Create(CultureInfo.InvariantCulture, $"{t.Name}: NOT FULLY CHECKED from stream sequence {sequence}: {why}; until a load of it ends, a change lost on a key it empties from here on, before a row comes there, may not show (the {store.Count} it remembers are still checked)"));
     }
 
     private void Note(string note)
@@ -401,7 +453,7 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
             if (Differing(t, t.Rows.Shape(address), t.Rows.Cells(address), _b, count: true) > 0)
                 Report(t, DifferenceKind.LoadRowDiffers, key, t.Rows.Shape(address), t.Rows.Cells(address), _b, doc, in e, sequence, "the table's row is not the row the stream had: a change to this row is missing");
         }
-        else if (t.Complete || (t.Emptied is not null && t.Emptied.Remove(key, hash)))
+        else if (t.Complete || TakeEmptied(t, key, hash))
         {
             // a complete state lacks it, or the stream emptied the key and no row came there since
             _differing.Clear();
@@ -440,22 +492,35 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
             // which rows the load read is not known then: what did not arrive cannot be told from what is not in the table
             return;
         }
-        // LOAD: every row that exists was read or changed between begin and end. What the state has beyond that, the table does not have
+        // LOAD: every row that exists was read or changed between begin and end. What the state has beyond that, the table does not have. A row this
+        // load saw changed is the stream's, unless it is one that may not be there, or one that stays only if the row that left its key in that
+        // transaction was another one there unseen: the miner reads a chunk again where a transaction committed while it was read brought a row onto a
+        // key and a row left that key (design.md, section 4), so a row there after such a transaction is read after it (and one there before it was read
+        // before it, and not unseen). Such a row this load did not read is not there. Before, the doubt outlasted the load, and a lost insert of a row
+        // alike on the key passed; and a lost change between an insert and a delete on a clustered key showed only at the next load (a review of fix4)
         for (var slot = 0; slot < t.Rows.Slots; slot++)
         {
             var address = t.Rows.AddressAt(slot);
-            if (address < 0 || (t.Rows.Stamp(address) & ~(TableState.Read | TableState.Maybe)) >= load.Epoch) continue;
+            if (address < 0) continue;
+            var stamp = t.Rows.Stamp(address);
+            var during = (stamp & ~(TableState.Read | TableState.Maybe | TableState.Supposed)) >= load.Epoch;
+            if (during && ((stamp & TableState.Read) != 0 || (stamp & (TableState.Maybe | TableState.Supposed)) == 0)) continue;
+            var supposed = during && (stamp & TableState.Supposed) != 0;
             // a row that may not have been there was not: nothing was deleted without the stream saying so
-            if ((t.Rows.Stamp(address) & TableState.Maybe) == 0 && Counted(t, DifferenceKind.RowNotInLoad))
-                Publish(t, new Difference(t.Name, DifferenceKind.RowNotInLoad, Canon.KeyText(t.Rows.Key(address), t.KeyNames()), [], Position(doc, in e), sequence,
-                    $"the stream has a row that load {Canon.Name(id.Of(doc))} neither read nor saw changed: the table does not have it, its delete is missing"));
-            t.Rows.RemoveAt(slot);
+            if ((stamp & TableState.Maybe) == 0 && Counted(t, DifferenceKind.RowNotInLoad))
+                Publish(t, new Difference(t.Name, DifferenceKind.RowNotInLoad, Canon.KeyText(t.Rows.Key(address), t.KeyNames()), [], Position(doc, in e), sequence, supposed
+                    ? $"load {Canon.Name(id.Of(doc))} did not read the row that came onto this key while it ran, which stays only if the row unlike it that left the key in that transaction was another one there unseen: a change of it between its arrival and that change is missing (the table does not have it), or the arrival of that other row is (the table has it)"
+                    : $"the stream has a row that load {Canon.Name(id.Of(doc))} neither read nor saw changed: the table does not have it, its delete is missing"));
+            // which of the two the stream does not say: the row is kept as one that may not be there, so that the next load or change of its key tells
+            // without a second difference for the same loss
+            if (supposed) t.Rows.SetStamp(address, (stamp & ~(TableState.Supposed | TableState.Read)) | TableState.Maybe);
+            else t.Rows.RemoveAt(slot);
         }
         t.Rows.Trim();
         var at = string.Create(CultureInfo.InvariantCulture, $"stream sequence {sequence}{(time == default ? "" : $" ({time.UtcDateTime:yyyy-MM-dd HH:mm:ss}Z)")}, load {Canon.Name(id.Of(doc))}");
         if (!t.Complete) (t.Complete, t.Baseline) = (true, "first complete load at " + at);
         // every key the state lacks is empty now: what was remembered of emptied ones is not needed, and the table is fully checked again
-        t.Emptied = null;
+        DropEmptied(t);
         if (t.Forgetting) t.Unchecked![^1].To = at;
         if (load.CompleteAtBegin) (t.Compared, t.ComparedNow, t.LastCompared) = (t.Compared + 1, t.ComparedNow + 1, at);
     }
@@ -483,7 +548,7 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
         if (n == 0) return false;
         if (!same || n != t.KeyColumns!.Length)
         {
-            if (t.KeyColumns is not null) t.Reset("its key columns changed", _lastSequence);
+            if (t.KeyColumns is not null) Reset(t, "its key columns changed", _lastSequence);
             t.KeyColumns = _keyColumns.AsSpan(0, n).ToArray();
         }
         length = Shorten(ref _ka, length);
@@ -598,7 +663,7 @@ public sealed class StreamVerifier(VerifierOptions? options = null)
         var keyless = t.KeyColumns is null && t.WithoutKey > 0;
         // a part of the stream where a change lost on a key the stream emptied may not have shown: never verified, whatever loads said since
         var notFully = t.Unchecked is null ? null : string.Create(CultureInfo.InvariantCulture,
-            $"not fully checked {string.Join(" and ", t.Unchecked.Select(u => $"from stream sequence {u.From} {(u.To is null ? "on (no load of it has ended since)" : "to " + u.To)}"))}: the stream emptied more than {_options.EmptiedKeys} of its keys before a load of it ended, the most that are remembered, and a change lost on such a key before a row came there may not have shown; run with a larger --emptied-keys to check it fully");
+            $"not fully checked {string.Join(" and ", t.Unchecked.Select(u => $"from stream sequence {u.From} {(u.To is null ? "on (no load of it has ended since)" : "to " + u.To)}"))}: {string.Join("; ", t.Unchecked.Select(u => u.Why).Distinct())}, and a change lost on a key emptied from there on, before a row came there, may not have shown; run with a larger --emptied-keys (or --emptied-keys-total) to check it fully");
         var (verdict, reason) = differences > 0 ? (Verdict.Different, $"{differences} difference(s) between the stream and the table; after each the state took what the stream says{(notFully is null ? "" : "; and it was " + notFully)}")
             : keyless ? (Verdict.CannotBeVerified, $"its {t.WithoutKey} event(s) have no key: rows cannot be told apart")
             : notFully is not null ? (Verdict.CannotBeVerified, notFully)
@@ -913,20 +978,27 @@ internal sealed class TableState(DbState db, byte[] id, string schema, string ta
     private string[]? _keyNames;
     public int LastShape;
     public int[]? KeyColumns;
+    /// <summary>Its key is the clustered index (<see cref="VerifierOptions.ClusteredKeys"/>).</summary>
+    public bool KeyClustered;
     /// <summary>Stamped on every row that is read by a load or changed; one more with every begin of a load.</summary>
     public uint Epoch = 1;
     /// <summary>In a row's stamp: it was read by a load in its epoch (and not changed since), so reading it again is not another row.</summary>
     public const uint Read = 1u << 31;
     /// <summary>In a row's stamp: the row may not be there (a row with its values left its key in the transaction that brought it there, and a
-    /// row may have been there besides). If it is there, it is this one. A load's row, a change of its key or the end of a load that neither read
-    /// nor saw it changed tells.</summary>
+    /// row may have been there besides). If it is there, it is this one. A load's row, a change of its key or the end of a load that did not read it
+    /// tells.</summary>
     public const uint Maybe = 1u << 30;
+    /// <summary>In a row's stamp: the row came onto its key where nothing was known, and stays only if the row that left the key in that transaction,
+    /// unlike it, was another one there unseen (a heap's MERGE logs its insert first). A load that ran meanwhile and did not read it says it is not there
+    /// (<see cref="StreamVerifier"/>'s loads).</summary>
+    public const uint Supposed = 1u << 29;
     /// <summary>A load has ended since the state was empty: a key that is not in the state is not in the table.</summary>
     public bool Complete;
     public Dictionary<byte[], Load>? Loads;
     public Dictionary<byte[], Displaced>? Displaced;
     /// <summary>Keys the stream emptied while the state is not complete: no row is on them (the stream said who was, and that one left), so a change of
-    /// a row there is one whose arrival is missing, as in a complete state. A row that comes takes its key out; the end of a load drops them all.</summary>
+    /// a row there is one whose arrival is missing, as in a complete state. A row that comes takes its key out; the end of a load drops them all. Only
+    /// through the verifier, which counts them for all tables.</summary>
     public RowStore? Emptied;
     /// <summary>Where the table was not fully checked: it emptied more keys than are remembered, from a message until a load ended (or its state was
     /// reset). Kept after that, as differences are: a change lost there may never show.</summary>
@@ -992,9 +1064,10 @@ internal sealed class TableState(DbState db, byte[] id, string schema, string ta
 }
 
 /// <summary>A part of the stream where a table was not fully checked: from the message that ended the transaction whose emptied key was one too many,
-/// to where a load of it ended (null while none has).</summary>
-internal sealed class Unchecked(ulong from)
+/// to where a load of it ended (null while none has), and which limit it was.</summary>
+internal sealed class Unchecked(ulong from, string why)
 {
     public readonly ulong From = from;
+    public readonly string Why = why;
     public string? To;
 }

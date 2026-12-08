@@ -282,6 +282,10 @@ public sealed class ConsoleTests : IDisposable
         var whole = await RunAsync("--url", Url, "--stream", "CDC", "--strict");
         Assert.True(whole.ExitCode == 0 && whole.Output.Contains("RESULT: verified", StringComparison.Ordinal) && !whole.Error.Contains("NOT FULLY CHECKED", StringComparison.Ordinal), whole.Output + whole.Error);
         Assert.Equal(2, (await RunAsync("--url", Url, "--stream", "CDC", "--emptied-keys", "-1")).ExitCode);
+        // the limit for all tables together says which limit it was
+        var total = await RunAsync("--url", Url, "--stream", "CDC", "--emptied-keys-total", "2");
+        Assert.True(total.ExitCode == 0 && total.Error.Contains("srv/db/dbo.orders: NOT FULLY CHECKED from stream sequence 5: the keys remembered for all tables whose loads had not ended reached 2 (--emptied-keys-total)", StringComparison.Ordinal), total.Output + total.Error);
+        Assert.Equal(2, (await RunAsync("--url", Url, "--stream", "CDC", "--emptied-keys-total", "-1")).ExitCode);
     }
 
     [Fact]
